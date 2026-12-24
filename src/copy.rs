@@ -43,7 +43,7 @@ const PIECE: usize = 4 << 20;
 /// Cada cuánto se apunta por dónde va un archivo grande.
 const MARK: u64 = if cfg!(test) { 8 << 20 } else { 256 << 20 };
 /// Dentro de un mismo disco mecánico se lee y se escribe por tandas: el cabezal va y viene menos.
-const BATCH: usize = 16;
+const BATCH: usize = if cfg!(test) { 2 } else { 16 };
 const SECTOR: usize = 4096;
 /// Lo que obliga a que copie Windows: comprimidos, cifrados, dispersos y los que viven en la nube.
 const ODD: u32 = FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_ENCRYPTED | FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE;
