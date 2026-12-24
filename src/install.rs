@@ -19,7 +19,7 @@ use windows_sys::Win32::{
     },
     UI::{
         Shell::{FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_Programs, SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify, SHDeleteEmptyKeyW},
-        WindowsAndMessaging::{EnumWindows, GetClassNameW, GetWindowThreadProcessId, PostMessageW, WM_CLOSE},
+        WindowsAndMessaging::{EnumWindows, GetClassNameW, GetWindowThreadProcessId, PostMessageW, SMTO_NORMAL, SendMessageTimeoutW, WM_CLOSE},
     },
 };
 
@@ -27,6 +27,7 @@ use crate::{
     folder::wide,
     shell,
     style::text_of,
+    copier, copy,
     window::{CLASS, known_folder},
 };
 
@@ -259,6 +260,12 @@ pub fn uninstall() {
     // Lo primero: sin el programa, las carpetas dejarían de abrirse.
     let _ = set_opens_folders(false);
     unsafe { EnumWindows(Some(close_window), 0) };
+    // Las copias a medias ya no las va a seguir nadie.
+    if let Some(folder) = copy::jobs_folder() {
+        copy::pending(&folder).iter().for_each(|order| order.abandon(&folder));
+        let _ = fs::remove_dir(&folder);
+        let _ = folder.parent().map(fs::remove_dir);
+    }
     for folder in [&FOLDERID_Programs, &FOLDERID_Desktop] {
         if let Some(link) = shortcut(folder) {
             let _ = fs::remove_file(link);
@@ -284,7 +291,8 @@ unsafe extern "system" fn close_window(window: HWND, _: LPARAM) -> i32 {
     unsafe {
         let mut class = [0u16; 32];
         GetClassNameW(window, class.as_mut_ptr(), 32);
-        if text_of(&class) == CLASS {
+        let class = text_of(&class);
+        if class == CLASS || class == copier::CLASS {
             let mut id = 0;
             GetWindowThreadProcessId(window, &mut id);
             let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
@@ -293,7 +301,12 @@ unsafe extern "system" fn close_window(window: HWND, _: LPARAM) -> i32 {
                 let known = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len) != 0;
                 CloseHandle(process);
                 if known && Path::new(&text_of(&path).to_lowercase()).starts_with(home().to_string_lossy().to_lowercase()) {
-                    PostMessageW(window, WM_CLOSE, 0, 0);
+                    if class == copier::CLASS {
+                        // Espera a que suelte los archivos.
+                        SendMessageTimeoutW(window, copier::WM_LEAVE, 0, 0, SMTO_NORMAL, 6000, null_mut());
+                    } else {
+                        PostMessageW(window, WM_CLOSE, 0, 0);
+                    }
                 }
             }
         }

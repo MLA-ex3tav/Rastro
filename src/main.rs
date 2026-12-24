@@ -1,16 +1,21 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod copier;
+mod copy;
 mod document;
+mod drop;
 mod feed;
 mod folder;
 mod index;
+mod measure;
 mod pdf;
 mod picture;
 mod office;
 mod preview;
 mod install;
 mod reader;
+mod rename;
 mod settings;
 mod setup;
 mod shell;
@@ -35,6 +40,8 @@ fn main() {
     }
     let words: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
     match words.as_slice() {
+        ["--copy"] => copier::run(false),
+        ["--copy", "--pending"] => copier::run(true),
         ["--install"] => setup::run(false),
         ["--uninstall"] => setup::run(true),
         ["--install", "--silent"] => {

@@ -4,17 +4,19 @@ use std::cell::RefCell;
 
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, WPARAM},
         System::{
+            DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW},
+            Memory::{GlobalLock, GlobalSize, GlobalUnlock},
             Com::{CLSCTX_ALL, CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IDataObject, IPersistFile},
-            Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, OleFlushClipboard, OleInitialize},
+            Ole::{CF_HDROP, IDropTarget, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, OleFlushClipboard, OleInitialize},
         },
         UI::{
             Shell::{Common::ITEMIDLIST, *},
             WindowsAndMessaging::*,
         },
     },
-    core::{HSTRING, Interface, PCSTR, PCWSTR, PSTR, Result},
+    core::{HSTRING, Interface, PCSTR, PCWSTR, PSTR, Result, w},
 };
 
 const FIRST: u32 = 1;
@@ -73,6 +75,46 @@ fn invoke(menu: &IContextMenu, window: HWND, verb: *const u8, wide: PCWSTR, shif
     unsafe { menu.InvokeCommand((&raw const info).cast()) }
 }
 
+/// Archivos copiados o cortados que esperan en el portapapeles, y si son para mover.
+pub fn clipboard_files() -> Option<(Vec<String>, bool)> {
+    unsafe {
+        OpenClipboard(None).ok()?;
+        let files = GetClipboardData(CF_HDROP.0 as u32).ok().map(|data| dropped(HDROP(data.0)));
+        let effect = GetClipboardData(RegisterClipboardFormatW(w!("Preferred DropEffect"))).ok().and_then(|data| {
+            let memory = HGLOBAL(data.0);
+            let at = GlobalLock(memory).cast::<u32>();
+            let effect = (!at.is_null() && GlobalSize(memory) >= 4).then(|| at.read_unaligned());
+            let _ = GlobalUnlock(memory);
+            effect
+        });
+        let _ = CloseClipboard();
+        // Cortar pide mover y nada más.
+        files.filter(|f| !f.is_empty()).map(|f| (f, effect.is_some_and(|e| e & (DROPEFFECT_MOVE.0 | DROPEFFECT_COPY.0) == DROPEFFECT_MOVE.0)))
+    }
+}
+
+pub fn dropped(files: HDROP) -> Vec<String> {
+    unsafe {
+        let count = DragQueryFileW(files, u32::MAX, None);
+        let name = |i| {
+            let mut name = vec![0u16; DragQueryFileW(files, i, None) as usize + 1];
+            DragQueryFileW(files, i, Some(&mut name));
+            crate::style::text_of(&name)
+        };
+        (0..count).map(name).collect()
+    }
+}
+
+/// Lo cortado ya se ha pegado: que no se pueda pegar otra vez.
+pub fn empty_clipboard(sequence: u32) {
+    unsafe {
+        if GetClipboardSequenceNumber() == sequence && OpenClipboard(None).is_ok() {
+            let _ = EmptyClipboard();
+            let _ = CloseClipboard();
+        }
+    }
+}
+
 /// Ejecuta una orden del menú de Windows ("copy", "cut", "paste", "delete", "properties").
 pub fn verb(window: isize, paths: &[String], verb: &str, shift: bool) -> bool {
     let run = || -> Result<()> {
@@ -93,35 +135,74 @@ pub fn verb(window: isize, paths: &[String], verb: &str, shift: bool) -> bool {
 
 thread_local!(static OPEN_MENU: RefCell<Option<IContextMenu>> = const { RefCell::new(None) });
 
-/// Muestra el menú completo de Windows. Devuelve la orden si le toca a la ventana ("rename", "open").
-pub fn popup(window: isize, paths: &[String], x: i32, y: i32, shift: bool, mine: &[&str]) -> Option<String> {
-    let run = || -> Result<Option<String>> {
+/// Copia o mueve con los avisos de Windows.
+pub fn transfer(window: isize, folder: &str, paths: &[String], cut: bool) -> bool {
+    let run = || -> Result<()> {
+        unsafe {
+            let work: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+            work.SetOwnerWindow(HWND(window as _))?;
+            work.SetOperationFlags(FOF_ALLOWUNDO | FOFX_ADDUNDORECORD | FOF_NOCONFIRMMKDIR)?;
+            let target: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(folder), None)?;
+            let items = items(paths)?;
+            if cut { work.MoveItems(&items, &target)? } else { work.CopyItems(&items, &target)? }
+            work.PerformOperations()
+        }
+    };
+    run().is_ok()
+}
+
+/// Quien recibe en Windows lo que se suelta en una carpeta.
+pub fn drop_target(folder: &str) -> Option<IDropTarget> {
+    unsafe { items(&[folder.to_owned()]).ok()?.BindToHandler(None, &BHID_SFUIObject).ok() }
+}
+
+/// Lo que se eligió en un menú.
+pub enum Chosen {
+    /// Una orden de Windows que le toca a la ventana ("rename", "open").
+    Verb(String),
+    /// Una de las añadidas.
+    Extra(usize),
+    /// Ya está hecho, o no se eligió nada.
+    Handled,
+}
+
+/// Muestra el menú completo de Windows, con algunas entradas propias al final.
+pub fn popup(window: isize, paths: &[String], x: i32, y: i32, shift: bool, mine: &[&str], extras: &[(usize, &str)]) -> Chosen {
+    let run = || -> Result<Chosen> {
         unsafe {
             let window = HWND(window as _);
             let menu: IContextMenu = items(paths)?.BindToHandler(None, &BHID_SFUIObject)?;
             let popup = CreatePopupMenu()?;
             let flags = if mine.contains(&"rename") { CMF_CANRENAME } else { CMF_NORMAL } | if shift { CMF_EXTENDEDVERBS } else { 0 };
             menu.QueryContextMenu(popup, 0, FIRST, LAST, flags).ok()?;
+            if !extras.is_empty() {
+                AppendMenuW(popup, MF_SEPARATOR, 0, None)?;
+            }
+            for (id, text) in extras {
+                AppendMenuW(popup, MF_STRING, LAST as usize + id, &HSTRING::from(*text))?;
+            }
             OPEN_MENU.set(Some(menu.clone()));
             let chosen = TrackPopupMenuEx(popup, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, x, y, window, None).0 as u32;
             OPEN_MENU.set(None);
-            let mut done = Ok(None);
-            if chosen >= FIRST {
+            let mut done = Ok(Chosen::Handled);
+            if chosen > LAST {
+                done = Ok(Chosen::Extra((chosen - LAST) as usize));
+            } else if chosen >= FIRST {
                 let id = (chosen - FIRST) as usize;
                 let mut name = [0u16; 80];
                 let named = menu.GetCommandString(id, VERB_NAME, None, PSTR(name.as_mut_ptr().cast()), 79);
                 let name = String::from_utf16_lossy(&name).trim_end_matches('\0').to_lowercase();
                 done = if named.is_ok() && mine.contains(&name.as_str()) {
-                    Ok(Some(name))
+                    Ok(Chosen::Verb(name))
                 } else {
-                    invoke(&menu, window, id as *const u8, PCWSTR(id as *const u16), shift).map(|()| None)
+                    invoke(&menu, window, id as *const u8, PCWSTR(id as *const u16), shift).map(|()| Chosen::Handled)
                 };
             }
             DestroyMenu(popup)?;
             done
         }
     };
-    run().ok().flatten()
+    run().unwrap_or(Chosen::Handled)
 }
 
 /// Los submenús ("Enviar a", "Abrir con") se dibujan pidiéndoselo a Windows mientras están abiertos.

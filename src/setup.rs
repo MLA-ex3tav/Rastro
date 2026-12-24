@@ -20,7 +20,7 @@ use windows_sys::{
 use crate::{
     folder::wide,
     install::{self, Options, VERSION},
-    style::{self, Theme, draw, fill, rgb, round, text_width},
+    style::{self, Theme, draw, fill, rgb, round},
     update::newer,
     window,
 };
@@ -39,9 +39,9 @@ const CANCEL: usize = 2;
 const DESKTOP: usize = 3;
 const MENU: usize = 4;
 
-const WIDTH: i32 = 500;
-const HEIGHT: i32 = 400;
-const BAND: i32 = 132;
+const WIDTH: i32 = 740;
+const HEIGHT: i32 = 374;
+const BAND: i32 = 238;
 const MARGIN: i32 = 32;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -100,7 +100,7 @@ pub fn run(remove: bool) {
         };
         let checks = [
             button(w!("Acceso directo en el escritorio"), BS_AUTOCHECKBOX, DESKTOP),
-            button(w!("Añadir «Abrir en Rastro» al botón derecho de las carpetas"), BS_AUTOCHECKBOX, MENU),
+            button(w!("Mostrar «Abrir en Rastro» en el menú de las carpetas"), BS_AUTOCHECKBOX, MENU),
         ];
         let options = install::options();
         for (check, on) in checks.iter().zip([options.desktop, options.menu]) {
@@ -160,23 +160,23 @@ impl Setup {
             let font = |size, faces: &[&str]| style::font(self.window, self.px(size), faces);
             let old = self.fonts.replace(Fonts {
                 name: font(34, &["Segoe UI Semibold"]),
-                lead: font(16, &["Segoe UI Semibold"]),
-                text: font(13, &text),
+                lead: font(20, &["Segoe UI Semibold"]),
+                text: font(14, &text),
                 glyph: font(12, &["Segoe Fluent Icons", "Segoe MDL2 Assets"]),
             });
             for font in [old.name, old.lead, old.text, old.glyph] {
                 DeleteObject(font);
             }
-            let side = self.px(68);
+            let side = self.px(136);
             DestroyIcon(self.icon.replace(LoadImageW(GetModuleHandleW(null()), 1 as _, IMAGE_ICON, side, side, 0)));
             let place = |control, x, y, w, h| {
                 SetWindowPos(control, null_mut(), self.px(x), self.px(y), self.px(w), self.px(h), SWP_NOZORDER | SWP_NOACTIVATE);
             };
             for (i, check) in self.checks.iter().enumerate() {
-                place(*check, MARGIN - 4, 234 + i as i32 * 34, WIDTH - MARGIN * 2 + 8, 30);
+                place(*check, BAND + MARGIN - 4, 154 + i as i32 * 40, WIDTH - BAND - MARGIN * 2 + 8, 36);
             }
-            place(self.accept, WIDTH - MARGIN - 140, HEIGHT - 58, 140, 34);
-            place(self.cancel, WIDTH - MARGIN - 140 - 10 - 110, HEIGHT - 58, 110, 34);
+            place(self.accept, WIDTH - MARGIN - 140, HEIGHT - 66, 140, 40);
+            place(self.cancel, WIDTH - MARGIN - 140 - 10 - 110, HEIGHT - 66, 110, 40);
         }
     }
 
@@ -191,11 +191,11 @@ impl Setup {
                     Some(v) if newer(VERSION, v) => (format!("Se actualizará Rastro {v} a la {VERSION}"), "Actualizar"),
                     Some(v) => (format!("Tienes una versión más nueva: la {v}"), "Instalar esta"),
                 };
-                (lead, ["Solo para tu usuario, sin permiso de administrador, en:".into(), home], accept, "Cancelar")
+                (lead, ["Se instalará solo para tu usuario en esta carpeta:".into(), home], accept, "Cancelar")
             }
             Page::Ask => (
-                "¿Usar Rastro como explorador predeterminado?".into(),
-                ["Las carpetas y los discos se abrirán con Rastro en vez del Explorador.".into(), "Puedes cambiarlo cuando quieras en los ajustes de Rastro.".into()],
+                "¿Abrir las carpetas con Rastro?".into(),
+                ["Rastro abrirá las carpetas y los discos de forma predeterminada.".into(), "Puedes cambiarlo cuando quieras en los ajustes de Rastro.".into()],
                 "Sí, usar Rastro",
                 "Ahora no",
             ),
@@ -277,35 +277,39 @@ impl Setup {
             let (t, fonts) = (self.theme, self.fonts.get());
             let mut all: RECT = zeroed();
             GetClientRect(self.window, &mut all);
-            let band = RECT { bottom: self.px(BAND), ..all };
+            let band = RECT { right: self.px(BAND), ..all };
             fill(dc, &band, NAVY);
-            fill(dc, &RECT { top: band.bottom, ..all }, t.bar);
+            fill(dc, &RECT { left: band.right, ..all }, t.bar);
 
-            let side = self.px(68);
-            DrawIconEx(dc, self.px(MARGIN), self.px(28), self.icon.get(), side, side, 0, null_mut(), DI_NORMAL);
-            let left = self.px(MARGIN + 68 + 22);
-            // Bajo el nombre, la estela azul del icono.
-            let name = RECT { left, top: self.px(24), right: all.right, bottom: self.px(68) };
-            let width = text_width(dc, fonts.name, "Rastro");
-            for (from, to, top) in [(0, width, 70), (self.px(14), width * 2 / 3, 76)] {
-                let (top, tall, lean) = (self.px(top), self.px(3), self.px(2));
-                let shape = [(from + lean, top), (to + lean, top), (to, top + tall), (from, top + tall)].map(|(x, y)| POINT { x: left + x, y });
-                let brush = CreateSolidBrush(BLUE);
-                let old = (SelectObject(dc, brush), SelectObject(dc, GetStockObject(NULL_PEN)));
-                Polygon(dc, shape.as_ptr(), 4);
-                SelectObject(dc, old.0);
-                SelectObject(dc, old.1);
+            // Estelas afiladas detrás de la carpeta.
+            let pen = SelectObject(dc, GetStockObject(NULL_PEN));
+            for (x, end, y, h, color) in [
+                (0, 112, 103, 3, rgb(0x26436B)), (16, 99, 120, 5, BLUE),
+                (0, 100, 134, 7, rgb(0x175FA7)), (0, 85, 150, 4, rgb(0x55BDFF)),
+                (20, 98, 165, 5, BLUE), (0, 90, 181, 2, rgb(0x26436B)),
+                (182, 238, 94, 2, rgb(0x26436B)), (202, 238, 168, 3, rgb(0x26436B)),
+            ] {
+                let points = [(x, y + 8), (end, y), (end, y + h)].map(|(x, y)| POINT { x: self.px(x), y: self.px(y) });
+                let brush = CreateSolidBrush(color);
+                let old = SelectObject(dc, brush);
+                Polygon(dc, points.as_ptr(), 3);
+                SelectObject(dc, old);
                 DeleteObject(brush);
             }
-            draw(dc, fonts.name, PAPER, "Rastro", name, DT_LEFT);
-            let line = |y: i32, height: i32| RECT { left: self.px(MARGIN), top: self.px(y), right: all.right - self.px(MARGIN), bottom: self.px(y + height) };
-            draw(dc, fonts.text, PALE, &format!("Explorador de archivos · versión {VERSION}"), RECT { left, ..line(86, 22) }, DT_END_ELLIPSIS);
+            SelectObject(dc, pen);
+            let side = self.px(136);
+            DrawIconEx(dc, self.px(51), self.px(72), self.icon.get(), side, side, 0, null_mut(), DI_NORMAL);
+            let label = |y, h| RECT { top: self.px(y), bottom: self.px(y + h), ..band };
+            draw(dc, fonts.name, PAPER, "Rastro", label(209, 48), DT_CENTER);
+            draw(dc, fonts.text, PALE, &format!("Versión {VERSION}"), label(261, 22), DT_CENTER);
+            let line = |y: i32, height: i32| RECT { left: self.px(BAND + MARGIN), top: self.px(y), right: all.right - self.px(MARGIN), bottom: self.px(y + height) };
+            fill(dc, &line(HEIGHT - 84, 1), t.hot);
 
             let (lead, [first, second], ..) = self.words();
-            draw(dc, fonts.lead, t.text, &lead, line(BAND + 20, 26), DT_END_ELLIPSIS);
-            draw(dc, fonts.text, t.quiet, &first, line(BAND + 50, 20), DT_END_ELLIPSIS);
-            draw(dc, fonts.text, t.quiet, &second, line(BAND + 70, 20), if self.page.get() == Page::Install { DT_PATH_ELLIPSIS } else { DT_END_ELLIPSIS });
-            draw(dc, fonts.text, t.text, &self.problem.borrow(), line(HEIGHT - 92, 24), DT_END_ELLIPSIS);
+            draw(dc, fonts.lead, t.text, &lead, line(40, 32), DT_END_ELLIPSIS);
+            draw(dc, fonts.text, t.quiet, &first, line(84, 22), DT_END_ELLIPSIS);
+            draw(dc, fonts.text, t.quiet, &second, line(108, 22), if self.page.get() == Page::Install { DT_PATH_ELLIPSIS } else { DT_END_ELLIPSIS });
+            draw(dc, fonts.text, t.text, &self.problem.borrow(), line(HEIGHT - 118, 24), DT_END_ELLIPSIS);
             EndPaint(self.window, &paint);
         }
     }

@@ -31,14 +31,16 @@ const ACTION: usize = 3;
 const FIRST: usize = 10;
 
 const WIDTH: i32 = 460;
-const HEIGHT: i32 = 402;
+const HEIGHT: i32 = 496;
 const MARGIN: i32 = 24;
-const FOOT: i32 = 330;
+const FOOT: i32 = 424;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Choice {
     Thumbs,
     Panel,
+    FastCopy,
+    Verify,
     Folders,
     Menu,
     Desktop,
@@ -46,15 +48,17 @@ enum Choice {
 }
 
 /// Cada casilla con su altura en la ventana.
-const CHOICES: [(Choice, &str, i32); 6] = [
+const CHOICES: [(Choice, &str, i32); 8] = [
     (Choice::Thumbs, "Ver los archivos en miniaturas", 42),
     (Choice::Panel, "Mostrar el panel de vista previa", 72),
-    (Choice::Folders, "Abrir las carpetas con Rastro", 136),
-    (Choice::Menu, "«Abrir en Rastro» en el clic derecho de las carpetas", 166),
-    (Choice::Desktop, "Acceso directo en el escritorio", 196),
-    (Choice::AutoCheck, "Buscar versiones nuevas y avisarme", 260),
+    (Choice::FastCopy, "Copiar con Rastro: más rápido, con cola y pausa", 136),
+    (Choice::Verify, "Comprobar cada archivo después de copiarlo (tarda más)", 166),
+    (Choice::Folders, "Abrir las carpetas con Rastro", 230),
+    (Choice::Menu, "«Abrir en Rastro» en el clic derecho de las carpetas", 260),
+    (Choice::Desktop, "Acceso directo en el escritorio", 290),
+    (Choice::AutoCheck, "Buscar versiones nuevas y avisarme", 354),
 ];
-const TITLES: [(&str, i32); 3] = [("Al abrir Rastro", 16), ("Windows", 110), ("Actualizaciones", 234)];
+const TITLES: [(&str, i32); 4] = [("Al abrir Rastro", 16), ("Copiar y mover", 110), ("Windows", 204), ("Actualizaciones", 328)];
 
 /// Qué hace el botón de abajo.
 #[derive(Clone, Copy, PartialEq)]
@@ -73,6 +77,24 @@ pub fn panel() -> bool {
     install::read_number(SETTINGS, "Panel") == Some(1)
 }
 
+/// Ancho del panel, si la persona lo ha cambiado.
+pub fn panel_width() -> Option<i32> {
+    install::read_number(SETTINGS, "PanelWidth").map(|units| units.min(10_000) as i32)
+}
+
+pub fn keep_panel_width(units: i32) {
+    let _ = install::write_number(SETTINGS, "PanelWidth", units.max(0) as u32);
+}
+
+/// Pegar con el motor propio y no con el de Windows.
+pub fn fast_copy() -> bool {
+    install::read_number(SETTINGS, "FastCopy") != Some(0)
+}
+
+pub fn verify() -> bool {
+    install::read_number(SETTINGS, "Verify") == Some(1)
+}
+
 pub fn auto_check() -> bool {
     install::read_number(SETTINGS, "AutoCheck") != Some(0)
 }
@@ -86,7 +108,7 @@ struct Fonts {
 
 struct Settings {
     window: HWND,
-    checks: [HWND; 6],
+    checks: [HWND; 8],
     button: HWND,
     status: RefCell<String>,
     action: Cell<Action>,
@@ -131,11 +153,13 @@ pub fn open(owner: HWND, text: &str, action: Action) {
             CreateWindowExW(0, w!("BUTTON"), wide(text).as_ptr(), style, 0, 0, 0, 0, window, id as HMENU, instance, null())
         };
         let options = install::options();
-        let mut checks = [null_mut(); 6];
+        let mut checks = [null_mut(); 8];
         for (i, (choice, text, _)) in CHOICES.into_iter().enumerate() {
             let (on, usable) = match choice {
                 Choice::Thumbs => (thumbs(), true),
                 Choice::Panel => (panel(), true),
+                Choice::FastCopy => (fast_copy(), true),
+                Choice::Verify => (verify(), fast_copy()),
                 Choice::Folders => (installed && install::opens_folders(), installed),
                 Choice::Menu => (options.menu && installed, installed),
                 Choice::Desktop => (options.desktop && installed, installed),
@@ -244,6 +268,11 @@ impl Settings {
         let done = match CHOICES[at].0 {
             Choice::Thumbs => keep("Thumbs").inspect(|_| window::use_thumbs(on)),
             Choice::Panel => keep("Panel").inspect(|_| window::use_panel(on)),
+            Choice::FastCopy => keep("FastCopy").inspect(|_| unsafe {
+                // Comprobar solo sabe hacerlo el motor propio.
+                EnableWindow(self.checks[at + 1], on as i32);
+            }),
+            Choice::Verify => keep("Verify"),
             Choice::Folders => install::set_opens_folders(on),
             Choice::Menu => install::set_menu(on),
             Choice::Desktop => install::set_desktop(on),

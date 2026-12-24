@@ -22,6 +22,7 @@ use crate::{
     feed,
     folder::{self, Move, Place, Row, wide},
     index::Index,
+    measure,
     picture::{self, Picture},
     update::News,
     wire::Message,
@@ -68,9 +69,13 @@ pub enum Event {
     /// Subcarpetas para el panel lateral: nombre visible y ruta.
     Branch { item: isize, children: Vec<(String, String)> },
     Opened { problem: Option<&'static str> },
+    /// Cómo va un informe.
+    Note { turn: u64, text: String },
     /// Miniatura pedida; `None` si se descartó por ir demasiado atrasada y puede volver a pedirse.
     Thumb { key: ThumbKey, picture: Option<Picture> },
     Update(News),
+    /// Mejor que pegue Windows en esa carpeta.
+    PasteByWindows { folder: String },
 }
 
 /// Ruta y fecha: si el archivo cambia, su miniatura es otra.
@@ -86,6 +91,7 @@ pub struct Query {
 pub struct App {
     index: RwLock<Index>,
     status: Mutex<Status>,
+    known: measure::Known,
     notify: Box<dyn Fn(Event) + Send + Sync>,
 }
 
@@ -103,6 +109,7 @@ impl App {
         Box::leak(Box::new(App {
             index: RwLock::default(),
             status: Mutex::new(Status { phase: Phase::Idle, reading: vec![] }),
+            known: measure::Known::default(),
             notify: Box::new(notify),
         }))
     }
@@ -135,6 +142,50 @@ impl App {
             let rows = folder::read(path, folder::shows_hidden());
             let total = rows.as_ref().map_or(0, Vec::len);
             self.send(Event::Listed { turn, listing: Listing { place, step, choose, rows, total } });
+        });
+    }
+
+    /// Mide o compara sin parar la ventana. Al soltar lo que devuelve, lo deja.
+    pub fn report(&'static self, turn: u64, place: Place, step: Move, choose: Option<String>) -> Watch {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        thread::spawn(move || {
+            let send = |step, choose, rows: io::Result<Vec<Row>>| {
+                let total = rows.as_ref().map_or(0, Vec::len);
+                self.send(Event::Listed { turn, listing: Listing { place: place.clone(), step, choose, rows, total } });
+            };
+            let folder = place.folder().to_owned();
+            let rows = match folder::read(&folder, true) {
+                Ok(rows) => rows,
+                Err(error) => return send(step, None, Err(error)),
+            };
+            if matches!(place, Place::Twins(_)) {
+                send(step, None, Ok(vec![]));
+                self.send(Event::Note { turn, text: "Buscando duplicados…".into() });
+                return measure::twins(&folder, folder::shows_hidden(), &stopped, |rows, text| {
+                    if !rows.is_empty() {
+                        send(Move::Stay, None, Ok(rows));
+                    }
+                    self.send(Event::Note { turn, text });
+                });
+            }
+            send(step, choose, Ok(rows.clone()));
+            let mut rows = rows;
+            measure::sizes(&mut rows, step == Move::Stay, &self.known, &stopped, |rows, text| {
+                send(Move::Stay, None, Ok(rows.to_vec()));
+                self.send(Event::Note { turn, text });
+            });
+        });
+        Watch(stop)
+    }
+
+    /// Mira cuáles de estas filas ya no existen.
+    pub fn still_there(&'static self, turn: u64, rows: Vec<Row>) {
+        thread::spawn(move || {
+            let gone: Vec<u32> = rows.iter().filter(|r| std::fs::symlink_metadata(r.path()).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)).map(|r| r.seq).collect();
+            if !gone.is_empty() {
+                self.send(Event::Details { turn, rows: vec![], gone });
+            }
         });
     }
 

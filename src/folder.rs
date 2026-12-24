@@ -30,15 +30,25 @@ pub enum Place {
     Folder(String),
     /// Resultados dentro de una carpeta; vacía significa todo el equipo.
     Search { folder: String, query: String },
+    /// Qué ocupa espacio en una carpeta.
+    Sizes(String),
+    /// Archivos repetidos dentro de una carpeta.
+    Twins(String),
 }
 
 impl Place {
+    /// Una lista hecha a propósito, que no se actualiza sola como una carpeta.
+    pub fn is_report(&self) -> bool {
+        matches!(self, Place::Sizes(_) | Place::Twins(_))
+    }
+
     /// Carpeta en la que se está, o vacío en "Este equipo".
     pub fn folder(&self) -> &str {
         match self {
             Place::Computer => "",
             Place::Folder(path) => path,
             Place::Search { folder, .. } => folder,
+            Place::Sizes(folder) | Place::Twins(folder) => folder,
         }
     }
 
@@ -51,6 +61,8 @@ impl Place {
             Place::Computer => "Este equipo".into(),
             Place::Folder(path) => crumbs(path).pop().unwrap().0,
             Place::Search { query, .. } => format!("{query}: resultados"),
+            Place::Sizes(folder) => format!("Espacio en {}", crumbs(folder).pop().unwrap().0),
+            Place::Twins(folder) => format!("Duplicados en {}", crumbs(folder).pop().unwrap().0),
         }
     }
 
@@ -58,6 +70,10 @@ impl Place {
         let folder = self.folder();
         if folder.is_empty() {
             return None;
+        }
+        // Desde un informe se sube dentro del informe.
+        if let (Place::Sizes(_), Some(parent)) = (self, Path::new(folder).parent()) {
+            return Some(Place::Sizes(parent.to_string_lossy().into_owned()));
         }
         Some(Path::new(folder).parent().map_or(Place::Computer, |p| Place::Folder(p.to_string_lossy().into_owned())))
     }
@@ -89,7 +105,7 @@ pub struct Row {
     pub hidden: bool,
     /// Nombre visible, solo en los discos.
     pub label: String,
-    /// Espacio libre, solo en los discos.
+    /// Espacio libre en los discos; en los informes, las milésimas del total o el número de grupo.
     pub free: Option<u64>,
     /// Posición original: así se devuelve el orden de relevancia y se casan los datos tardíos.
     pub seq: u32,
@@ -195,6 +211,10 @@ pub enum Key {
     Kind,
     Size,
     Free,
+    /// El tamaño, con carpetas y archivos mezclados.
+    Weight,
+    Share,
+    Group,
 }
 
 /// El orden de Windows: "foto2" va antes que "foto10".
@@ -223,11 +243,13 @@ pub fn sort(rows: &mut Vec<Row>, key: Key, descending: bool) {
         let by_key = match key {
             Key::Folder | Key::Kind => natural(extra_a, extra_b),
             Key::Modified => a.modified.cmp(&b.modified),
-            Key::Size => a.size.cmp(&b.size),
+            Key::Size | Key::Weight | Key::Share => a.size.cmp(&b.size),
             Key::Free => a.free.cmp(&b.free),
+            Key::Group => a.free.cmp(&b.free).then(a.seq.cmp(&b.seq)),
             _ => Ordering::Equal,
         };
-        let order = b.dir.cmp(&a.dir).then(by_key).then_with(|| natural(name_a, name_b)).then(a.seq.cmp(&b.seq));
+        let dirs = if matches!(key, Key::Weight | Key::Share) { Ordering::Equal } else { b.dir.cmp(&a.dir) };
+        let order = dirs.then(by_key).then_with(|| natural(name_a, name_b)).then(a.seq.cmp(&b.seq));
         if descending { order.reverse() } else { order }
     });
     rows.extend(keyed.into_iter().map(|k| k.2));
