@@ -3,7 +3,7 @@
 use std::{
     io,
     ptr::null_mut,
-    sync::{Arc, Mutex, RwLock, atomic::{AtomicBool, Ordering}, mpsc},
+    sync::{Arc, Condvar, Mutex, RwLock, atomic::{AtomicBool, Ordering}, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -22,6 +22,7 @@ use crate::{
     feed,
     folder::{self, Move, Place, Row, wide},
     index::Index,
+    picture::{self, Picture},
     update::News,
     wire::Message,
 };
@@ -67,8 +68,13 @@ pub enum Event {
     /// Subcarpetas para el panel lateral: nombre visible y ruta.
     Branch { item: isize, children: Vec<(String, String)> },
     Opened { problem: Option<&'static str> },
+    /// Miniatura pedida; `None` si se descartó por ir demasiado atrasada y puede volver a pedirse.
+    Thumb { key: ThumbKey, picture: Option<Picture> },
     Update(News),
 }
+
+/// Ruta y fecha: si el archivo cambia, su miniatura es otra.
+pub type ThumbKey = (String, u64);
 
 pub struct Query {
     pub turn: u64,
@@ -197,6 +203,39 @@ impl App {
                 let ok = unsafe { SHGetFileInfoW(wide(&path).as_ptr(), 0, &mut info, size, SHGFI_SYSICONINDEX | SHGFI_SMALLICON) };
                 if ok != 0 {
                     self.send(Event::Icon { path, icon: info.iIcon });
+                }
+            }
+        });
+        send
+    }
+
+    /// Miniaturas: primero las últimas pedidas, que son las que están a la vista.
+    pub fn thumbs(&'static self) -> mpsc::Sender<(ThumbKey, i32)> {
+        let (send, jobs) = mpsc::channel::<(ThumbKey, i32)>();
+        let line = Arc::new((Mutex::new(Vec::<(ThumbKey, i32)>::new()), Condvar::new()));
+        for _ in 0..3 {
+            let line = line.clone();
+            thread::spawn(move || {
+                crate::shell::start();
+                loop {
+                    let (key, side) = {
+                        let mut waiting = line.1.wait_while(line.0.lock().unwrap(), |w| w.is_empty()).unwrap();
+                        waiting.pop().unwrap()
+                    };
+                    let picture = picture::thumbnail(&key.0, side, true).unwrap_or_default();
+                    self.send(Event::Thumb { key, picture: Some(picture) });
+                }
+            });
+        }
+        thread::spawn(move || {
+            for job in jobs {
+                let mut waiting = line.0.lock().unwrap();
+                waiting.push(job);
+                let dropped = if waiting.len() > 300 { Some(waiting.remove(0)) } else { None };
+                drop(waiting);
+                line.1.notify_one();
+                if let Some((key, _)) = dropped {
+                    self.send(Event::Thumb { key, picture: None });
                 }
             }
         });

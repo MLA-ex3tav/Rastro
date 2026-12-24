@@ -25,7 +25,7 @@ use windows_sys::{
     w,
 };
 
-use crate::folder::wide;
+use crate::{folder::wide, picture::Picture};
 
 pub const fn rgb(hex: u32) -> COLORREF {
     (hex >> 16) | (hex & 0xFF00) | ((hex & 0xFF) << 16)
@@ -168,6 +168,18 @@ pub fn draw(dc: HDC, font: HFONT, color: COLORREF, text: &str, mut area: RECT, s
     }
 }
 
+/// Un nombre centrado en dos líneas, partido por donde haga falta.
+pub fn draw_lines(dc: HDC, font: HFONT, color: COLORREF, text: &str, mut area: RECT) {
+    let text = wide(text);
+    unsafe {
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, color);
+        let old = SelectObject(dc, font);
+        DrawTextW(dc, text.as_ptr(), text.len() as i32 - 1, &mut area, DT_CENTER | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS | DT_NOPREFIX);
+        SelectObject(dc, old);
+    }
+}
+
 pub fn text_width(dc: HDC, font: HFONT, text: &str) -> i32 {
     let text = wide(text);
     unsafe {
@@ -227,6 +239,85 @@ pub fn centred_icon(icon: HICON, side: i32, width: i32, height: i32) -> HICON {
         DeleteObject(white);
         DeleteDC(dc);
         out
+    }
+}
+
+/// Una imagen lista para dibujar.
+pub struct Bitmap {
+    handle: HBITMAP,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl Drop for Bitmap {
+    fn drop(&mut self) {
+        unsafe { DeleteObject(self.handle) };
+    }
+}
+
+impl Bitmap {
+    pub fn new(picture: &Picture) -> Option<Bitmap> {
+        let (width, height) = (picture.width as i32, picture.height as i32);
+        if picture.pixels.is_empty() || picture.pixels.len() != picture.width * picture.height {
+            return None;
+        }
+        unsafe {
+            let mut info: BITMAPINFO = zeroed();
+            info.bmiHeader = BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..zeroed()
+            };
+            let mut bits: *mut c_void = null_mut();
+            let handle = CreateDIBSection(null_mut(), &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if handle.is_null() || bits.is_null() {
+                return None;
+            }
+            picture.pixels.as_ptr().copy_to_nonoverlapping(bits.cast(), picture.pixels.len());
+            Some(Bitmap { handle, width, height })
+        }
+    }
+
+    fn with(&self, dc: HDC, act: impl FnOnce(HDC)) {
+        unsafe {
+            let source = CreateCompatibleDC(dc);
+            let old = SelectObject(source, self.handle);
+            act(source);
+            SelectObject(source, old);
+            DeleteDC(source);
+        }
+    }
+
+    /// A tamaño real y con transparencia; `faded` la atenúa.
+    pub fn blend(&self, dc: HDC, x: i32, y: i32, faded: bool) {
+        let how = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: if faded { 120 } else { 255 }, AlphaFormat: AC_SRC_ALPHA as u8 };
+        self.with(dc, |source| unsafe {
+            AlphaBlend(dc, x, y, self.width, self.height, source, 0, 0, self.width, self.height, how);
+        });
+    }
+
+    /// A escala y opaca. Al ampliar mucho solo se dibuja lo que se ve.
+    pub fn stretch(&self, dc: HDC, x: f64, y: f64, scale: f64) {
+        let mut clip: RECT = unsafe { zeroed() };
+        unsafe { GetClipBox(dc, &mut clip) };
+        let first = |at: f64, low: i32| ((low as f64 - at) / scale).floor().max(0.0);
+        let last = |at: f64, high: i32, size: i32| ((high as f64 - at) / scale).ceil().min(size as f64);
+        let (l, t) = (first(x, clip.left), first(y, clip.top));
+        let (r, b) = (last(x, clip.right, self.width), last(y, clip.bottom, self.height));
+        if r <= l || b <= t {
+            return;
+        }
+        let place = |at: f64, value: f64| (at + value * scale).round() as i32;
+        let (left, top) = (place(x, l), place(y, t));
+        self.with(dc, |source| unsafe {
+            SetStretchBltMode(dc, if scale >= 3.0 { COLORONCOLOR } else { HALFTONE });
+            SetBrushOrgEx(dc, 0, 0, null_mut());
+            let (w, h) = ((place(x, r) - left).max(1), (place(y, b) - top).max(1));
+            StretchBlt(dc, left, top, w, h, source, l as i32, t as i32, (r - l) as i32, (b - t) as i32, SRCCOPY);
+        });
     }
 }
 

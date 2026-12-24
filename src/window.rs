@@ -35,10 +35,11 @@ use windows_sys::{
 };
 
 use crate::{
-    app::{App, Event, Listing, Phase, Query, Watch},
+    app::{App, Event, Listing, Phase, Query, ThumbKey, Watch},
     folder::{self, History, Key, Move, Place, Row, crumbs, wide},
     install, shell,
-    style::{self, Theme, draw, fill, round, text_of, text_width, thousands},
+    preview::{Preview, WM_VIEW},
+    style::{self, Bitmap, Theme, draw, fill, round, text_of, text_width, thousands},
     update::{self, News},
 };
 
@@ -50,6 +51,9 @@ const WM_STEM: u32 = WM_APP + 2;
 const TIMER_COUNT: usize = 1;
 const TIMER_RETRY: usize = 2;
 const TIMER_SLOW: usize = 3;
+const TIMER_DELETE: usize = 4;
+/// Lado de las miniaturas.
+const THUMB: i32 = 96;
 const CF_HDROP: u32 = 15;
 
 const ID_ADDRESS: usize = 1;
@@ -67,8 +71,10 @@ const COPY: usize = 16;
 const PASTE: usize = 17;
 const RENAME: usize = 18;
 const DELETE: usize = 19;
-const EVERYWHERE: usize = 20;
-const UPDATE: usize = 21;
+const THUMBS: usize = 20;
+const PANEL: usize = 21;
+const EVERYWHERE: usize = 22;
+const UPDATE: usize = 23;
 // Solo en menús y teclado.
 const TERMINAL: usize = 30;
 const PROPERTIES: usize = 31;
@@ -90,7 +96,7 @@ const fn icon_button(id: usize, glyph: &'static str, name: &'static str, tip: &'
     Button { id, glyph, name, tip, wide: false }
 }
 
-const BUTTONS: [Button; 12] = [
+const BUTTONS: [Button; 14] = [
     icon_button(BACK, "\u{E72B}", "Atrás", "Atrás (Alt+Izquierda)"),
     icon_button(FORWARD, "\u{E72A}", "Adelante", "Adelante (Alt+Derecha)"),
     icon_button(UP, "\u{E74A}", "Subir", "Subir una carpeta (Alt+Arriba)"),
@@ -101,6 +107,8 @@ const BUTTONS: [Button; 12] = [
     icon_button(PASTE, "\u{E77F}", "Pegar", "Pegar (Ctrl+V)"),
     icon_button(RENAME, "\u{E8AC}", "Cambiar nombre", "Cambiar nombre (F2)"),
     icon_button(DELETE, "\u{E74D}", "Eliminar", "Eliminar (Supr)"),
+    icon_button(THUMBS, "\u{E8A9}", "Miniaturas", "Miniaturas o lista (Ctrl+Mayús+2 y Ctrl+Mayús+6)"),
+    icon_button(PANEL, "\u{E89F}", "Vista previa", "Panel de vista previa (Alt+P). Espacio: verlo en grande"),
     Button { id: EVERYWHERE, glyph: "\u{E721}", name: "Buscar en todos los discos", tip: "Pide permiso de administrador para leer los nombres", wide: true },
     Button { id: UPDATE, glyph: "\u{E896}", name: "Actualizar Rastro", tip: "Descarga la versión nueva y vuelve a abrir esta carpeta", wide: true },
 ];
@@ -167,7 +175,12 @@ struct Areas {
     top: i32,
     foot: i32,
     side: i32,
+    /// Ancho del panel de vista previa.
+    panel: i32,
 }
+
+/// Ruta, fecha y tamaño: si algo cambia, se vuelve a leer.
+type Viewed = (String, Option<u64>, Option<u64>);
 
 struct Ui {
     window: HWND,
@@ -181,6 +194,21 @@ struct Ui {
     events: Receiver<Event>,
     searcher: Sender<Query>,
     icon_reader: Sender<String>,
+    thumb_reader: Sender<(ThumbKey, i32)>,
+
+    preview: Preview,
+    /// Panel lateral y vista grande: qué está abierto.
+    panel: Cell<bool>,
+    large: Cell<bool>,
+    /// Lo que se está viendo.
+    viewed: RefCell<Option<Viewed>>,
+    as_thumbs: Cell<bool>,
+    /// `None` mientras se leen.
+    thumbs: RefCell<HashMap<ThumbKey, Option<Bitmap>>>,
+    blank: Cell<HIMAGELIST>,
+    /// Borrado que espera a que un visor suelte el archivo.
+    deleting: RefCell<Option<(Vec<String>, bool)>>,
+    typed_at: Cell<u32>,
 
     rows: RefCell<Vec<Row>>,
     total: Cell<usize>,
@@ -289,9 +317,9 @@ unsafe fn create(start: Place) {
         let search = child(w!("EDIT"), "", WS_VISIBLE | ES_AUTOHSCROLL as u32, ID_SEARCH);
         buttons.extend(BUTTONS[4..].iter().map(|b| child(w!("BUTTON"), b.name, if b.id >= EVERYWHERE { 0 } else { WS_VISIBLE }, b.id)));
         let tree_style = TVS_HASBUTTONS | TVS_LINESATROOT | TVS_SHOWSELALWAYS | TVS_FULLROWSELECT | TVS_NONEVENHEIGHT | TVS_DISABLEDRAGDROP | TVS_NOHSCROLL;
-        let tree = child(WC_TREEVIEWW, "Panel de navegación", WS_VISIBLE | tree_style, ID_TREE);
+        let tree = child(WC_TREEVIEWW, "Panel de navegación", WS_VISIBLE | WS_CLIPSIBLINGS | tree_style, ID_TREE);
         let list_style = LVS_REPORT | LVS_OWNERDATA | LVS_EDITLABELS | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS;
-        let list = child(WC_LISTVIEWW, "Archivos", WS_VISIBLE | list_style, ID_LIST);
+        let list = child(WC_LISTVIEWW, "Archivos", WS_VISIBLE | WS_CLIPSIBLINGS | list_style, ID_LIST);
 
         let extended = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_HEADERDRAGDROP | LVS_EX_LABELTIP;
         SendMessageW(list, LVM_SETEXTENDEDLISTVIEWSTYLE, extended as usize, extended as isize);
@@ -321,6 +349,16 @@ unsafe fn create(start: Place) {
             events,
             searcher: app.searcher(),
             icon_reader: app.icons(),
+            thumb_reader: app.thumbs(),
+            preview: Preview::new(window, style::theme(), dpi),
+            panel: Cell::new(false),
+            large: Cell::new(false),
+            viewed: RefCell::default(),
+            as_thumbs: Cell::new(false),
+            thumbs: RefCell::default(),
+            blank: Cell::new(0),
+            deleting: RefCell::default(),
+            typed_at: Cell::new(0),
             rows: RefCell::default(),
             total: Cell::new(0),
             history: RefCell::new(History::new()),
@@ -430,6 +468,7 @@ impl Ui {
             SendMessageW(self.list, LVM_SETTEXTCOLOR, 0, theme.text as isize);
             SendMessageW(self.tree, TVM_SETBKCOLOR, 0, theme.content as isize);
             SendMessageW(self.tree, TVM_SETTEXTCOLOR, 0, theme.text as isize);
+            self.preview.look(theme, self.dpi.get());
             RedrawWindow(self.window, null(), null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
         }
     }
@@ -462,6 +501,16 @@ impl Ui {
             if old_images != 0 {
                 ImageList_Destroy(old_images);
             }
+            // En miniaturas la lista solo usa esta para las medidas: el dibujo es propio.
+            let blank = ImageList_Create(self.px(THUMB), self.px(THUMB), ILC_COLOR32, 0, 1);
+            SendMessageW(self.list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, blank);
+            let old_blank = self.blank.replace(blank);
+            if old_blank != 0 {
+                ImageList_Destroy(old_blank);
+            }
+            SendMessageW(self.list, LVM_SETICONSPACING, 0, (self.px(THUMB + 46) << 16 | self.px(THUMB + 32)) as isize);
+            self.thumbs.borrow_mut().clear();
+            self.preview.look(self.theme.get(), self.dpi.get());
             self.tree_icons();
             if let Some(kind) = self.columns.take() {
                 self.set_columns(kind);
@@ -479,7 +528,8 @@ impl Ui {
         let search = RECT { left: all.right - gap - search_width, top, right: all.right - gap, bottom };
         let address = RECT { left: self.px(164), top, right: search.left - gap, bottom };
         let side = if all.right < self.px(680) { 0 } else { self.px(220) };
-        Areas { all, address, search, top: self.px(92), foot: all.bottom - self.px(28), side }
+        let panel = if self.panel.get() && all.right > self.px(760) { (all.right * 2 / 5).min(self.px(420)) } else { 0 };
+        Areas { all, address, search, top: self.px(92), foot: all.bottom - self.px(28), side, panel }
     }
 
     fn layout(&self) {
@@ -503,6 +553,11 @@ impl Ui {
                 place(self.button(id), x, top, size, tall);
                 x += self.px(40);
             }
+            x += self.px(13);
+            for id in THUMBS..=PANEL {
+                place(self.button(id), x, top, size, tall);
+                x += self.px(40);
+            }
             let mut right = a.all.right - self.px(8);
             let (update, wanted) = (self.button(UPDATE), self.px(160));
             let updates = self.newer.borrow().is_some() && right - x > wanted;
@@ -519,7 +574,12 @@ impl Ui {
             place(self.tree, self.px(4), first + self.px(6), a.side - self.px(8), height - self.px(6));
             ShowWindow(self.tree, if a.side > 0 { SW_SHOWNA } else { SW_HIDE });
             let left = if a.side > 0 { a.side + 1 } else { 0 };
-            place(self.list, left, first, a.all.right - left, height);
+            place(self.list, left, first, a.all.right - left - a.panel, height);
+            let shown = self.large.get() || a.panel > 0;
+            let from = if self.large.get() { 0 } else { a.all.right - a.panel + 1 };
+            // La vista previa vive en otro hilo: se le pide que se coloque, sin esperarla.
+            let flags = SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS | if shown { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
+            SetWindowPos(self.preview.window, HWND_TOP, from, first, (a.all.right - from).max(0), height.max(0), flags);
             InvalidateRect(self.window, null(), 0);
         }
     }
@@ -549,8 +609,12 @@ impl Ui {
         if a.side > 0 {
             fill(dc, &RECT { left: a.side, top: a.top, right: a.side + 1, bottom: a.foot }, t.line);
         }
-        let split = self.px(144);
-        fill(dc, &RECT { left: split, top: self.px(58), right: split + 1, bottom: self.px(78) }, t.line);
+        if a.panel > 0 {
+            fill(dc, &RECT { left: a.all.right - a.panel, top: a.top, right: a.all.right - a.panel + 1, bottom: a.foot }, t.line);
+        }
+        for split in [self.px(144), self.px(357)] {
+            fill(dc, &RECT { left: split, top: self.px(58), right: split + 1, bottom: self.px(78) }, t.line);
+        }
         for field in [&a.address, &a.search] {
             round(dc, field, self.px(4), t.field, t.line);
         }
@@ -632,6 +696,8 @@ impl Ui {
             _ if disabled => t.bar,
             _ if is(CDIS_SELECTED) => t.pressed,
             _ if is(CDIS_HOT) => t.hot,
+            _ if info.id == THUMBS && self.as_thumbs.get() => t.pressed,
+            _ if info.id == PANEL && (self.panel.get() || self.large.get()) => t.pressed,
             _ => t.bar,
         };
         let border = if is(CDIS_FOCUS) { t.text } else if info.id >= EVERYWHERE { t.line } else { back };
@@ -836,6 +902,16 @@ impl Ui {
                 }
             }
             Event::Branch { item, children } => self.branch(item as usize, children),
+            Event::Thumb { key, picture } => {
+                let bitmap = picture.map(|p| Bitmap::new(&p));
+                match bitmap {
+                    Some(bitmap) => drop(self.thumbs.borrow_mut().insert(key, bitmap)),
+                    None => drop(self.thumbs.borrow_mut().remove(&key)),
+                }
+                if self.as_thumbs.get() {
+                    unsafe { InvalidateRect(self.list, null(), 0) };
+                }
+            }
             Event::Opened { problem: Some(problem) } => self.say(problem),
             Event::Update(news) => self.update_news(news),
             _ => {}
@@ -1175,6 +1251,7 @@ impl Ui {
             self.repaint_bars();
         }
         self.update_buttons();
+        self.view_chosen();
     }
 
     fn allowed(&self, command: usize) -> bool {
@@ -1259,8 +1336,20 @@ impl Ui {
                 shell::verb(window, &self.chosen_paths(), "copyaspath", false);
             }
             DELETE | DELETE_FOREVER => {
-                shell::verb(window, &self.chosen_paths(), "delete", command == DELETE_FOREVER);
-                self.search_again();
+                // Las rutas se fijan ahora, aunque haya que esperar a que el visor suelte el archivo.
+                *self.deleting.borrow_mut() = Some((self.chosen_paths(), command == DELETE_FOREVER));
+                if self.release_viewed() {
+                    unsafe { SetTimer(self.window, TIMER_DELETE, 300, None) };
+                } else {
+                    self.delete_now();
+                }
+            }
+            THUMBS => self.show_thumbs(!self.as_thumbs.get()),
+            PANEL if self.large.get() => self.show_large(false),
+            PANEL => {
+                self.panel.set(!self.panel.get());
+                self.layout();
+                self.view_chosen();
             }
             PROPERTIES => {
                 let mut paths = self.chosen_paths();
@@ -1296,6 +1385,83 @@ impl Ui {
             }
             _ => {}
         }
+    }
+
+    fn delete_now(&self) {
+        if let Some((paths, forever)) = self.deleting.take() {
+            shell::verb(self.window as isize, &paths, "delete", forever);
+            self.search_again();
+        }
+    }
+
+    /// Suelta el archivo si un visor lo tiene abierto. Devuelve si hay que darle un momento.
+    fn release_viewed(&self) -> bool {
+        let held = self.preview.holds.load(std::sync::atomic::Ordering::SeqCst);
+        if held {
+            self.preview.clear("");
+            *self.viewed.borrow_mut() = None;
+        }
+        held
+    }
+
+    /// Lleva a la vista previa lo elegido, si está abierta y ha cambiado.
+    fn view_chosen(&self) {
+        if !(self.panel.get() || self.large.get()) || self.editing() || self.deleting.borrow().is_some() {
+            return;
+        }
+        let row = match self.selected().as_slice() {
+            [one] => self.rows.borrow().get(*one).cloned(),
+            _ => None,
+        };
+        let wanted = row.as_ref().map(|r| (r.path(), r.modified, r.size)).or(Some((String::new(), None, None)));
+        if *self.viewed.borrow() == wanted {
+            return;
+        }
+        *self.viewed.borrow_mut() = wanted;
+        match row {
+            Some(row) => self.preview.show(row),
+            None if self.selected().is_empty() => self.preview.clear("Elige un archivo para verlo"),
+            None => self.preview.clear("Hay varios elegidos: elige uno para verlo"),
+        }
+    }
+
+    fn show_large(&self, on: bool) {
+        if on && self.selected().len() != 1 {
+            let Some(row) = self.focused() else { return };
+            self.pick(row);
+        }
+        self.large.set(on);
+        self.layout();
+        self.view_chosen();
+        if on || self.panel.get() {
+            return;
+        }
+        // Cerrada del todo: que no se quede ningún archivo abierto detrás.
+        self.preview.clear("");
+        *self.viewed.borrow_mut() = None;
+    }
+
+    fn pick(&self, row: usize) {
+        self.set_state(usize::MAX, 0, LVIS_SELECTED | LVIS_FOCUSED);
+        self.set_state(row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        unsafe {
+            SendMessageW(self.list, LVM_SETSELECTIONMARK, 0, row as isize);
+            SendMessageW(self.list, LVM_ENSUREVISIBLE, row, 0);
+        }
+    }
+
+    fn show_thumbs(&self, on: bool) {
+        self.as_thumbs.set(on);
+        unsafe {
+            SendMessageW(self.list, LVM_CANCELEDITLABEL, 0, 0);
+            SendMessageW(self.list, LVM_SETVIEW, if on { LV_VIEW_ICON } else { LV_VIEW_DETAILS } as usize, 0);
+            if let Some(row) = self.focused() {
+                SendMessageW(self.list, LVM_ENSUREVISIBLE, row, 0);
+            }
+            InvalidateRect(self.list, null(), 1);
+        }
+        self.repaint_bars();
+        unsafe { InvalidateRect(self.button(THUMBS), null(), 0) };
     }
 
     /// Los resultados no se vigilan como una carpeta: se repite la búsqueda tras tocar algo.
@@ -1337,6 +1503,7 @@ impl Ui {
     fn start_rename(&self) {
         let row = self.focused().filter(|i| self.selected().contains(i)).or_else(|| self.selected().first().copied());
         if let Some(row) = row {
+            self.release_viewed();
             unsafe {
                 SetFocus(self.list);
                 SendMessageW(self.list, LVM_EDITLABELW, row, 0);
@@ -1361,6 +1528,7 @@ impl Ui {
         if self.dirty.replace(false) {
             self.refresh(None);
         }
+        self.view_chosen();
     }
 
     unsafe fn context_menu(&self, from: HWND, at: LPARAM) {
@@ -1398,6 +1566,7 @@ impl Ui {
             if rows.is_empty() {
                 return self.background_menu(point);
             }
+            self.release_viewed();
             let paths: Vec<String> = rows.iter().map(Row::path).collect();
             let mine: &[&str] = if self.now() == Place::Computer { &["open"] } else { &["rename", "open"] };
             match shell::popup(self.window as isize, &paths, point.x, point.y, shift, mine).as_deref() {
@@ -1450,6 +1619,14 @@ impl Ui {
         if !in_list && !in_text && focus != self.tree && !self.buttons.contains(&focus) {
             return false;
         }
+        // Al escribir para saltar a un nombre, el espacio es una letra más.
+        let typing = message.time.wrapping_sub(self.typed_at.get()) < 1000;
+        if in_list && !control && !alt && (0x30..=0x5A).contains(&key) {
+            self.typed_at.set(message.time);
+        }
+        const P: u16 = b'P' as u16;
+        const ICONS: u16 = b'2' as u16;
+        const DETAILS: u16 = b'6' as u16;
         const D: u16 = b'D' as u16;
         const F: u16 = b'F' as u16;
         const L: u16 = b'L' as u16;
@@ -1464,6 +1641,7 @@ impl Ui {
             VK_UP if alt => self.command(UP),
             VK_RETURN if alt => self.command(PROPERTIES),
             D if alt => self.edit_address(),
+            P if alt => self.command(PANEL),
             _ if alt => return false,
             VK_F5 => self.command(REFRESH),
             L if control => self.edit_address(),
@@ -1499,6 +1677,17 @@ impl Ui {
                 SendMessageW(focus, BM_CLICK, 0, 0);
             },
             _ if !in_list => return false,
+            VK_SPACE if !control && !typing => self.show_large(!self.large.get()),
+            VK_ESCAPE if self.large.get() => self.show_large(false),
+            VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN if self.large.get() => {
+                let count = self.rows.borrow().len();
+                let step = if matches!(key, VK_LEFT | VK_UP) { -1 } else { 1 };
+                if let Some(next) = self.focused().and_then(|at| at.checked_add_signed(step)).filter(|at| *at < count) {
+                    self.pick(next);
+                }
+            }
+            ICONS if control && shift => self.show_thumbs(true),
+            DETAILS if control && shift => self.show_thumbs(false),
             VK_RETURN => self.command(OPEN),
             VK_BACK => self.command(BACK),
             VK_F2 => self.command(RENAME),
@@ -1821,6 +2010,44 @@ impl Ui {
         }
     }
 
+    fn draw_thumb(&self, info: &NMCUSTOMDRAW, theme: Theme) {
+        let index = info.dwItemSpec;
+        let Some(row) = self.rows.borrow().get(index).cloned() else { return };
+        let mut icon = RECT { left: LVIR_ICON as i32, ..unsafe { zeroed() } };
+        unsafe { SendMessageW(self.list, LVM_GETITEMRECT, index, &mut icon as *mut _ as isize) };
+        let (side, middle) = (self.px(THUMB), (icon.left + icon.right) / 2);
+        let cell = RECT { left: middle - self.px(THUMB / 2 + 12), top: icon.top, right: middle + self.px(THUMB / 2 + 12), bottom: icon.top + self.px(THUMB + 42) };
+        let state = unsafe { SendMessageW(self.list, LVM_GETITEMSTATE, index, (LVIS_SELECTED | LVIS_FOCUSED) as isize) } as u32;
+        let (selected, hot) = (state & LVIS_SELECTED != 0, info.uItemState & CDIS_HOT != 0);
+        let focused = !selected && state & LVIS_FOCUSED != 0 && unsafe { GetFocus() } == self.list;
+        let back = match () {
+            _ if selected && hot => theme.selected_hot,
+            _ if selected => theme.selected,
+            _ if hot => theme.row_hot,
+            _ => theme.content,
+        };
+        fill(info.hdc, &cell, theme.content);
+        round(info.hdc, &cell, self.px(4), back, if focused { theme.quiet } else { back });
+
+        let faded = row.hidden || self.cut.borrow().1.contains(&row.path());
+        let key = (row.path(), row.modified.unwrap_or(0));
+        let known = self.thumbs.borrow().contains_key(&key);
+        if !known {
+            let mut thumbs = self.thumbs.borrow_mut();
+            // Con miles de fotos no se guardan todas: las que falten se vuelven a pedir.
+            if thumbs.len() > 800 {
+                thumbs.retain(|_, bitmap| bitmap.is_none());
+            }
+            thumbs.insert(key.clone(), None);
+            let _ = self.thumb_reader.send((key.clone(), side));
+        }
+        if let Some(Some(thumb)) = self.thumbs.borrow().get(&key) {
+            thumb.blend(info.hdc, middle - thumb.width / 2, icon.top + self.px(4) + (side - thumb.height) / 2, faded);
+        }
+        let label = RECT { left: cell.left + self.px(4), top: icon.top + self.px(THUMB + 6), right: cell.right - self.px(4), bottom: cell.bottom - self.px(2) };
+        style::draw_lines(info.hdc, self.fonts().text, theme.text, row.shown(), label);
+    }
+
     /// Las mismas líneas, por debajo de la última fila.
     fn hide_column_lines(&self, dc: HDC) {
         let count = self.rows.borrow().len();
@@ -1847,6 +2074,10 @@ impl Ui {
         let theme = self.theme.get();
         (match info.nmcd.dwDrawStage {
             CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT,
+            CDDS_ITEMPREPAINT if self.as_thumbs.get() => {
+                self.draw_thumb(&info.nmcd, theme);
+                CDRF_SKIPDEFAULT
+            }
             CDDS_ITEMPREPAINT => {
                 self.draw_row_back(&info.nmcd, theme);
                 // El fondo ya está puesto: que el tema no dibuje el suyo encima.
@@ -1859,7 +2090,9 @@ impl Ui {
                 CDRF_DODEFAULT
             }
             CDDS_POSTPAINT => {
-                self.hide_column_lines(info.nmcd.hdc);
+                if !self.as_thumbs.get() {
+                    self.hide_column_lines(info.nmcd.hdc);
+                }
                 if !self.rows.borrow().is_empty() || self.loading.get() {
                     return CDRF_DODEFAULT as LRESULT;
                 }
@@ -1971,11 +2204,16 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             }
             WM_TASK => ui.run_tasks(),
             WM_STEM => ui.select_stem(),
+            WM_VIEW => {
+                SetFocus(ui.list);
+                ui.show_large(wparam == 1 && !ui.large.get());
+            }
             WM_TIMER => {
                 KillTimer(window, wparam);
                 match wparam {
                     TIMER_COUNT => ui.count(),
                     TIMER_SLOW => ui.still_opening(),
+                    TIMER_DELETE => ui.delete_now(),
                     TIMER_RETRY if matches!(ui.now(), Place::Search { .. }) => ui.refresh(None),
                     _ => {}
                 }

@@ -17,6 +17,9 @@ puede avisar, y se continúa con «Más información» y «Ejecutar de todas for
 - `style.rs`: colores, fuentes e iconos según el tema del sistema.
 - `folder.rs`: lectura, orden e historial de carpetas. Cada disco se consulta aparte: uno dormido no retrasa a los demás.
 - `shell.rs`: copiar, pegar, eliminar, renombrar y el menú contextual. Lo hace Windows, con su papelera y sus avisos.
+- `preview.rs`: panel de vista previa y vista grande, en su propio hilo. Los visores instalados (PDF, Office) corren en otro
+  proceso, y no se usan con archivos marcados como descargados de Internet.
+- `picture.rs`: fotos y miniaturas, con los códecs y extensiones de Windows.
 - `app.rs`: hilos de lectura, vigilancia de la carpeta a la vista y búsqueda.
 - `index.rs`: nombres en memoria, sin tildes ni mayúsculas. Se llena la primera vez que se busca.
 - `feed.rs`: llena el índice. Sin permiso, recorre la carpeta personal.
@@ -38,7 +41,8 @@ GitHub compila, prueba y publica el instalador. Las copias instaladas lo ofrecen
 ## Atajos
 
 Los del Explorador: Alt+flechas, Retroceso, F2, F5, Supr, Mayús+Supr, Ctrl+C/X/V/A, Ctrl+Mayús+N, Ctrl+N, Ctrl+L, Ctrl+F.
-Ctrl+Mayús+C copia la ruta y Alt+Entrar abre las propiedades.
+Espacio ve en grande lo elegido (flechas para pasar, rueda para ampliar, Esc para cerrar) y Alt+P abre el panel de vista previa.
+Ctrl+Mayús+2 muestra miniaturas y Ctrl+Mayús+6 la lista. Ctrl+Mayús+C copia la ruta y Alt+Entrar abre las propiedades.
 
 ## Comprobar
 
@@ -47,7 +51,7 @@ Ctrl+Mayús+C copia la ruta y Alt+Entrar abre las propiedades.
 
 ## Límites
 
-- Sin pestañas, miniaturas ni panel de vista previa. Se puede arrastrar hacia fuera, pero no soltar dentro.
+- Sin pestañas. Los GIF se ven quietos. Se puede arrastrar hacia fuera, pero no soltar dentro.
 - El permiso para buscar en todos los discos se pide en cada ventana. Un servicio de Windows lo evitaría.
 - Con solo la carpeta personal, los archivos nuevos aparecen en la búsqueda al pulsar F5.
 - Una ventana abierta en un disco USB puede impedir expulsarlo.

@@ -1,6 +1,6 @@
 [package]
 name = "rastro"
-version = "0.1.0"
+version = "0.2.0"
 description = "Explorador de archivos rápido para Windows"
 edition = "2024"
 
@@ -14,8 +14,9 @@ rustc-hash = "2"
 unicode-normalization = "0.1"
 # Solo para las interfaces COM del shell; el resto usa windows-sys.
 windows = { version = "0.61", features = [
-  "Win32_Foundation", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Registry", "Win32_UI_Shell",
-  "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging",
+  "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Imaging", "Win32_System_Com", "Win32_System_Com_StructuredStorage",
+  "Win32_System_Ole", "Win32_System_Registry", "Win32_System_Variant", "Win32_UI_Shell", "Win32_UI_Shell_Common",
+  "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging",
 ] }
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Networking_WinHttp", "Win32_Security", "Win32_Security_Cryptography",

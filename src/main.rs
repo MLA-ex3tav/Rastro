@@ -4,6 +4,8 @@ mod app;
 mod feed;
 mod folder;
 mod index;
+mod picture;
+mod preview;
 mod install;
 mod reader;
 mod setup;
