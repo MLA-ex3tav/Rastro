@@ -25,12 +25,13 @@ use crate::{
     window,
 };
 
-const NAVY: COLORREF = rgb(0x1B2540);
+const NAVY: COLORREF = rgb(0x181C28);
 const PAPER: COLORREF = rgb(0xF8F9FF);
 const PALE: COLORREF = rgb(0xB9C1D9);
-const MARKER: COLORREF = rgb(0xFFDD3C);
-const MARKER_HOT: COLORREF = rgb(0xFFE566);
-const MARKER_PRESSED: COLORREF = rgb(0xEBC92B);
+const BLUE: COLORREF = rgb(0x0085FF);
+const MARKER: COLORREF = rgb(0xFFCC05);
+const MARKER_HOT: COLORREF = rgb(0xFFD83D);
+const MARKER_PRESSED: COLORREF = rgb(0xE8B900);
 
 // Los números que Windows usa para Entrar y Escape.
 const ACCEPT: usize = 1;
@@ -267,13 +268,22 @@ impl Setup {
             let side = self.px(68);
             DrawIconEx(dc, self.px(MARGIN), self.px(28), self.icon.get(), side, side, 0, null_mut(), DI_NORMAL);
             let left = self.px(MARGIN + 68 + 22);
-            // El nombre lleva el mismo trazo de marcador que el icono.
-            let name = RECT { left, top: self.px(26), right: all.right, bottom: self.px(70) };
+            // Bajo el nombre, la estela azul del icono.
+            let name = RECT { left, top: self.px(24), right: all.right, bottom: self.px(68) };
             let width = text_width(dc, fonts.name, "Rastro");
-            fill(dc, &RECT { left: left - self.px(3), top: self.px(52), right: left + width + self.px(5), bottom: self.px(64) }, rgb(0x6B6440));
+            for (from, to, top) in [(0, width, 70), (self.px(14), width * 2 / 3, 76)] {
+                let (top, tall, lean) = (self.px(top), self.px(3), self.px(2));
+                let shape = [(from + lean, top), (to + lean, top), (to, top + tall), (from, top + tall)].map(|(x, y)| POINT { x: left + x, y });
+                let brush = CreateSolidBrush(BLUE);
+                let old = (SelectObject(dc, brush), SelectObject(dc, GetStockObject(NULL_PEN)));
+                Polygon(dc, shape.as_ptr(), 4);
+                SelectObject(dc, old.0);
+                SelectObject(dc, old.1);
+                DeleteObject(brush);
+            }
             draw(dc, fonts.name, PAPER, "Rastro", name, DT_LEFT);
             let line = |y: i32, height: i32| RECT { left: self.px(MARGIN), top: self.px(y), right: all.right - self.px(MARGIN), bottom: self.px(y + height) };
-            draw(dc, fonts.text, PALE, &format!("Explorador de archivos · versión {VERSION}"), RECT { left, ..line(74, 22) }, DT_END_ELLIPSIS);
+            draw(dc, fonts.text, PALE, &format!("Explorador de archivos · versión {VERSION}"), RECT { left, ..line(86, 22) }, DT_END_ELLIPSIS);
 
             let (lead, [first, second], ..) = self.words();
             draw(dc, fonts.lead, t.text, &lead, line(BAND + 20, 26), DT_END_ELLIPSIS);

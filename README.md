@@ -1,3 +1,5 @@
+<img src="logo.png" width="128" alt="">
+
 # Rastro
 
 Explorador de archivos rápido para Windows. Rust y Win32, un solo `.exe` sin dependencias.
