@@ -47,6 +47,8 @@ const MARGIN: i32 = 32;
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Install,
+    /// Solo la primera vez: si las carpetas se abren con Rastro.
+    Ask,
     Installed,
     Remove,
     Removed,
@@ -191,6 +193,12 @@ impl Setup {
                 };
                 (lead, ["Solo para tu usuario, sin permiso de administrador, en:".into(), home], accept, "Cancelar")
             }
+            Page::Ask => (
+                "¿Usar Rastro como explorador predeterminado?".into(),
+                ["Las carpetas y los discos se abrirán con Rastro en vez del Explorador.".into(), "Puedes cambiarlo cuando quieras en los ajustes de Rastro.".into()],
+                "Sí, usar Rastro",
+                "Ahora no",
+            ),
             Page::Installed => (
                 "Rastro está instalado".into(),
                 ["Lo encontrarás en el menú Inicio.".into(), "Cuando haya una versión nueva, te avisará en la propia ventana.".into()],
@@ -231,6 +239,7 @@ impl Setup {
                 let done = install::install(Options { desktop: on(0), menu: on(1) });
                 unsafe { SetCursor(wait) };
                 match done {
+                    Ok(()) if self.before.is_none() && !install::opens_folders() => self.show(Page::Ask),
                     Ok(()) => self.show(Page::Installed),
                     Err(error) => {
                         *self.problem.borrow_mut() = format!("No se pudo instalar: {error}");
@@ -238,6 +247,13 @@ impl Setup {
                     }
                 }
             }
+            Page::Ask => match install::set_opens_folders(true) {
+                Ok(()) => self.show(Page::Installed),
+                Err(_) => {
+                    *self.problem.borrow_mut() = "No se pudo cambiar. Prueba más tarde en los ajustes de Rastro.".into();
+                    self.show(Page::Installed);
+                }
+            },
             Page::Installed => {
                 let _ = std::process::Command::new(install::home().join("rastro.exe")).spawn();
                 self.close();
@@ -340,6 +356,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             WM_ERASEBKGND => return 1,
             WM_COMMAND => match wparam & 0xFFFF {
                 ACCEPT => setup.accept(),
+                CANCEL if setup.page.get() == Page::Ask => setup.show(Page::Installed),
                 CANCEL => setup.close(),
                 _ => {}
             },

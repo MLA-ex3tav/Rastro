@@ -29,7 +29,7 @@ puede avisar, y se continúa con «Más información» y «Ejecutar de todas for
 - `reader.rs`: el mismo `.exe`, abierto como administrador al pulsar «Buscar en todos los discos», lee la MFT de los
   discos NTFS y sigue su diario de cambios (USN). Solo envía nombres por una tubería; no escribe en disco ni recibe órdenes.
 - `install.rs` y `setup.rs`: el instalador es el mismo `.exe` con otro nombre. Se copia a `%LOCALAPPDATA%\Programs\Rastro`,
-  crea los accesos y se quita desde «Aplicaciones instaladas». Sin ventanas: `--install --silent` y `--uninstall --silent`.
+  crea los accesos, pregunta la primera vez si las carpetas se abren con Rastro y se quita desde «Aplicaciones instaladas». Sin ventanas: `--install --silent` y `--uninstall --silent`.
 - `update.rs`: la copia instalada consulta GitHub al abrirse y mientras sigue abierta, como mucho una vez por hora. Si hay versión
   nueva sale un aviso con «Actualizar ahora»: la descarga, comprueba su SHA-256, la cambia y vuelve a abrir la carpeta.
   «Más tarde» lo calla un día; el botón «Actualizar Rastro» de la barra sigue ahí.
