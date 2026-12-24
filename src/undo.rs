@@ -378,7 +378,8 @@ mod tests {
         fs::write(folder.join("a/x ñ.txt"), "equis").unwrap();
         fs::write(folder.join("a/dentro/y.txt"), "i griega").unwrap();
         fs::write(folder.join("b/dentro/suyo.txt"), "de antes").unwrap();
-        folder
+        // En Windows CI `temp_dir` puede llevar ruta corta 8.3 (RUNNER~1), mientras el shell devuelve la larga.
+        PathBuf::from(crate::copy::plain(&fs::canonicalize(&folder).unwrap()))
     }
 
     fn text(path: &Path) -> String {

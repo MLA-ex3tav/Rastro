@@ -56,14 +56,18 @@ jobs:
       - name: Ejecutar bot de rendimiento
         shell: pwsh
         run: |
-          $argsList = @("-ThresholdPct", "35", "-SkipBinarySize")
+          $params = @{
+            ThresholdPct   = 35
+            IoThresholdPct = 60
+            SkipBinarySize = $true
+          }
           if ("${{ inputs.filter }}" -ne "") {
-            $argsList += @("-Filter", "${{ inputs.filter }}")
+            $params.Filter = "${{ inputs.filter }}"
           }
           if ("${{ inputs.fail_on_regression }}" -eq "true") {
-            $argsList += "-FailOnRegression"
+            $params.FailOnRegression = $true
           }
-          & .\scripts\perf-bot.ps1 @argsList
+          & .\scripts\perf-bot.ps1 @params
 
       - name: Publicar resumen en GitHub
         if: always() && hashFiles('perf/latest-report.md') != ''
