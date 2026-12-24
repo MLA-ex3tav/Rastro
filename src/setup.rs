@@ -1,0 +1,352 @@
+//! La ventana del instalador y del desinstalador, con los colores del icono de Rastro.
+
+use std::{
+    cell::{Cell, OnceCell, RefCell},
+    ffi::c_void,
+    mem::{size_of, zeroed},
+    ptr::{null, null_mut},
+};
+
+use windows_sys::{
+    Win32::{
+        Foundation::*,
+        Graphics::{Dwm::*, Gdi::*},
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    },
+    w,
+};
+
+use crate::{
+    folder::wide,
+    install::{self, Options, VERSION},
+    style::{self, Theme, draw, fill, rgb, round, text_width},
+    update::newer,
+    window,
+};
+
+const NAVY: COLORREF = rgb(0x1B2540);
+const PAPER: COLORREF = rgb(0xF8F9FF);
+const PALE: COLORREF = rgb(0xB9C1D9);
+const MARKER: COLORREF = rgb(0xFFDD3C);
+const MARKER_HOT: COLORREF = rgb(0xFFE566);
+const MARKER_PRESSED: COLORREF = rgb(0xEBC92B);
+
+// Los números que Windows usa para Entrar y Escape.
+const ACCEPT: usize = 1;
+const CANCEL: usize = 2;
+const DESKTOP: usize = 3;
+const MENU: usize = 4;
+
+const WIDTH: i32 = 500;
+const HEIGHT: i32 = 400;
+const BAND: i32 = 132;
+const MARGIN: i32 = 32;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    Install,
+    Installed,
+    Remove,
+    Removed,
+}
+
+#[derive(Clone, Copy)]
+struct Fonts {
+    name: HFONT,
+    lead: HFONT,
+    text: HFONT,
+    glyph: HFONT,
+}
+
+struct Setup {
+    window: HWND,
+    accept: HWND,
+    cancel: HWND,
+    checks: [HWND; 2],
+    page: Cell<Page>,
+    problem: RefCell<String>,
+    before: Option<String>,
+    theme: Theme,
+    dpi: Cell<u32>,
+    fonts: Cell<Fonts>,
+    icon: Cell<HICON>,
+}
+
+thread_local!(static SETUP: OnceCell<&'static Setup> = const { OnceCell::new() });
+
+pub fn run(remove: bool) {
+    unsafe {
+        let instance = GetModuleHandleW(null());
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(procedure),
+            hInstance: instance,
+            hIcon: LoadIconW(instance, 1 as _),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            lpszClassName: w!("RastroInstalador"),
+            ..zeroed()
+        };
+        RegisterClassExW(&class);
+        let title = if remove { w!("Desinstalar Rastro") } else { w!("Instalar Rastro") };
+        let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+        let window = CreateWindowExW(0, class.lpszClassName, title, style, CW_USEDEFAULT, CW_USEDEFAULT, 100, 100, null_mut(), null_mut(), instance, null());
+        assert!(!window.is_null(), "no se pudo crear la ventana");
+        let button = |text, style: i32, id: usize| {
+            CreateWindowExW(0, w!("BUTTON"), text, WS_CHILD | WS_TABSTOP | style as u32, 0, 0, 0, 0, window, id as HMENU, instance, null())
+        };
+        let checks = [
+            button(w!("Acceso directo en el escritorio"), BS_AUTOCHECKBOX, DESKTOP),
+            button(w!("Añadir «Abrir en Rastro» al botón derecho de las carpetas"), BS_AUTOCHECKBOX, MENU),
+        ];
+        let options = install::options();
+        for (check, on) in checks.iter().zip([options.desktop, options.menu]) {
+            SendMessageW(*check, BM_SETCHECK, on as usize, 0);
+        }
+        let dpi = GetDpiForWindow(window);
+        let setup: &'static Setup = Box::leak(Box::new(Setup {
+            window,
+            checks,
+            accept: button(w!(""), BS_DEFPUSHBUTTON, ACCEPT),
+            cancel: button(w!(""), BS_PUSHBUTTON, CANCEL),
+            page: Cell::new(Page::Install),
+            problem: RefCell::default(),
+            before: install::installed_version(),
+            theme: style::theme(),
+            dpi: Cell::new(dpi),
+            fonts: Cell::new(zeroed()),
+            icon: Cell::new(null_mut()),
+        }));
+        SETUP.with(|s| s.set(setup).ok().unwrap());
+        // La barra de título continúa la franja del icono.
+        for (what, value) in [(DWMWA_USE_IMMERSIVE_DARK_MODE, 1), (DWMWA_CAPTION_COLOR, NAVY), (DWMWA_TEXT_COLOR, PALE)] {
+            DwmSetWindowAttribute(window, what as u32, &value as *const _ as *const c_void, 4);
+        }
+        setup.scale();
+        let mut area = RECT { left: 0, top: 0, right: setup.px(WIDTH), bottom: setup.px(HEIGHT) };
+        AdjustWindowRectExForDpi(&mut area, style, 0, 0, dpi);
+        let (wide, tall) = (area.right - area.left, area.bottom - area.top);
+        let mut screen = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..zeroed() };
+        GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &mut screen);
+        let work = screen.rcWork;
+        SetWindowPos(window, null_mut(), (work.left + work.right - wide) / 2, (work.top + work.bottom - tall) / 2, wide, tall, SWP_NOZORDER);
+        setup.show(if remove { Page::Remove } else { Page::Install });
+        ShowWindow(window, SW_SHOWNORMAL);
+
+        let mut message: MSG = zeroed();
+        while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+            if IsDialogMessageW(window, &message) == 0 {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+        if setup.page.get() == Page::Removed {
+            install::erase();
+        }
+    }
+}
+
+impl Setup {
+    fn px(&self, units: i32) -> i32 {
+        units * self.dpi.get() as i32 / 96
+    }
+
+    unsafe fn scale(&self) {
+        unsafe {
+            let text = ["Segoe UI Variable Text", "Segoe UI"];
+            let font = |size, faces: &[&str]| style::font(self.window, self.px(size), faces);
+            let old = self.fonts.replace(Fonts {
+                name: font(34, &["Segoe UI Semibold"]),
+                lead: font(16, &["Segoe UI Semibold"]),
+                text: font(13, &text),
+                glyph: font(12, &["Segoe Fluent Icons", "Segoe MDL2 Assets"]),
+            });
+            for font in [old.name, old.lead, old.text, old.glyph] {
+                DeleteObject(font);
+            }
+            let side = self.px(68);
+            DestroyIcon(self.icon.replace(LoadImageW(GetModuleHandleW(null()), 1 as _, IMAGE_ICON, side, side, 0)));
+            let place = |control, x, y, w, h| {
+                SetWindowPos(control, null_mut(), self.px(x), self.px(y), self.px(w), self.px(h), SWP_NOZORDER | SWP_NOACTIVATE);
+            };
+            for (i, check) in self.checks.iter().enumerate() {
+                place(*check, MARGIN - 4, 234 + i as i32 * 34, WIDTH - MARGIN * 2 + 8, 30);
+            }
+            place(self.accept, WIDTH - MARGIN - 140, HEIGHT - 58, 140, 34);
+            place(self.cancel, WIDTH - MARGIN - 140 - 10 - 110, HEIGHT - 58, 110, 34);
+        }
+    }
+
+    /// Título, explicación y botones de cada paso.
+    fn words(&self) -> (String, [String; 2], &'static str, &'static str) {
+        let home = install::home().display().to_string();
+        match self.page.get() {
+            Page::Install => {
+                let (lead, accept) = match &self.before {
+                    None => ("Listo para instalar".into(), "Instalar"),
+                    Some(v) if v == VERSION => (format!("Rastro {v} ya está instalado"), "Reinstalar"),
+                    Some(v) if newer(VERSION, v) => (format!("Se actualizará Rastro {v} a la {VERSION}"), "Actualizar"),
+                    Some(v) => (format!("Tienes una versión más nueva: la {v}"), "Instalar esta"),
+                };
+                (lead, ["Solo para tu usuario, sin permiso de administrador, en:".into(), home], accept, "Cancelar")
+            }
+            Page::Installed => (
+                "Rastro está instalado".into(),
+                ["Lo encontrarás en el menú Inicio.".into(), "Cuando haya una versión nueva, te avisará en la propia ventana.".into()],
+                "Abrir Rastro",
+                "Cerrar",
+            ),
+            Page::Remove => (
+                "¿Quitar Rastro de este equipo?".into(),
+                ["Se cerrarán sus ventanas. Tus archivos no se tocan.".into(), String::new()],
+                "Desinstalar",
+                "Cancelar",
+            ),
+            Page::Removed => ("Rastro se ha desinstalado".into(), ["Ya puedes cerrar esta ventana.".into(), String::new()], "Cerrar", ""),
+        }
+    }
+
+    fn show(&self, page: Page) {
+        self.page.set(page);
+        let (_, _, accept, cancel) = self.words();
+        unsafe {
+            for (button, text) in [(self.accept, accept), (self.cancel, cancel)] {
+                SetWindowTextW(button, wide(text).as_ptr());
+                ShowWindow(button, if text.is_empty() { SW_HIDE } else { SW_SHOWNA });
+            }
+            for check in self.checks {
+                ShowWindow(check, if page == Page::Install { SW_SHOWNA } else { SW_HIDE });
+            }
+            SetFocus(self.accept);
+            RedrawWindow(self.window, null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
+        }
+    }
+
+    fn accept(&self) {
+        match self.page.get() {
+            Page::Install => {
+                let on = |i: usize| unsafe { SendMessageW(self.checks[i], BM_GETCHECK, 0, 0) == BST_CHECKED as isize };
+                let wait = unsafe { SetCursor(LoadCursorW(null_mut(), IDC_WAIT)) };
+                let done = install::install(Options { desktop: on(0), menu: on(1) });
+                unsafe { SetCursor(wait) };
+                match done {
+                    Ok(()) => self.show(Page::Installed),
+                    Err(error) => {
+                        *self.problem.borrow_mut() = format!("No se pudo instalar: {error}");
+                        unsafe { InvalidateRect(self.window, null(), 0) };
+                    }
+                }
+            }
+            Page::Installed => {
+                let _ = std::process::Command::new(install::home().join("rastro.exe")).spawn();
+                self.close();
+            }
+            Page::Remove => {
+                install::uninstall();
+                self.show(Page::Removed);
+            }
+            Page::Removed => self.close(),
+        }
+    }
+
+    fn close(&self) {
+        unsafe { DestroyWindow(self.window) };
+    }
+
+    unsafe fn paint(&self) {
+        unsafe {
+            let mut paint: PAINTSTRUCT = zeroed();
+            let dc = BeginPaint(self.window, &mut paint);
+            let (t, fonts) = (self.theme, self.fonts.get());
+            let mut all: RECT = zeroed();
+            GetClientRect(self.window, &mut all);
+            let band = RECT { bottom: self.px(BAND), ..all };
+            fill(dc, &band, NAVY);
+            fill(dc, &RECT { top: band.bottom, ..all }, t.bar);
+
+            let side = self.px(68);
+            DrawIconEx(dc, self.px(MARGIN), self.px(28), self.icon.get(), side, side, 0, null_mut(), DI_NORMAL);
+            let left = self.px(MARGIN + 68 + 22);
+            // El nombre lleva el mismo trazo de marcador que el icono.
+            let name = RECT { left, top: self.px(26), right: all.right, bottom: self.px(70) };
+            let width = text_width(dc, fonts.name, "Rastro");
+            fill(dc, &RECT { left: left - self.px(3), top: self.px(52), right: left + width + self.px(5), bottom: self.px(64) }, rgb(0x6B6440));
+            draw(dc, fonts.name, PAPER, "Rastro", name, DT_LEFT);
+            let line = |y: i32, height: i32| RECT { left: self.px(MARGIN), top: self.px(y), right: all.right - self.px(MARGIN), bottom: self.px(y + height) };
+            draw(dc, fonts.text, PALE, &format!("Explorador de archivos · versión {VERSION}"), RECT { left, ..line(74, 22) }, DT_END_ELLIPSIS);
+
+            let (lead, [first, second], ..) = self.words();
+            draw(dc, fonts.lead, t.text, &lead, line(BAND + 20, 26), DT_END_ELLIPSIS);
+            draw(dc, fonts.text, t.quiet, &first, line(BAND + 50, 20), DT_END_ELLIPSIS);
+            draw(dc, fonts.text, t.quiet, &second, line(BAND + 70, 20), if self.page.get() == Page::Install { DT_PATH_ELLIPSIS } else { DT_END_ELLIPSIS });
+            draw(dc, fonts.text, t.text, &self.problem.borrow(), line(HEIGHT - 92, 24), DT_END_ELLIPSIS);
+            EndPaint(self.window, &paint);
+        }
+    }
+
+    unsafe fn paint_button(&self, info: &NMCUSTOMDRAW) {
+        let (t, fonts, dc, area) = (self.theme, self.fonts.get(), info.hdc, info.rc);
+        let is = |state| info.uItemState & state != 0;
+        let button = info.hdr.hwndFrom;
+        // El borde del foco solo aparece si se usa el teclado, como en el resto de Windows.
+        let focus = is(CDIS_FOCUS) && unsafe { SendMessageW(button, WM_QUERYUISTATE, 0, 0) } as u32 & UISF_HIDEFOCUS == 0;
+        fill(dc, &area, t.bar);
+        let text = window::text_in(button);
+        if self.checks.contains(&button) {
+            let on = unsafe { SendMessageW(button, BM_GETCHECK, 0, 0) } == BST_CHECKED as isize;
+            if focus {
+                round(dc, &area, self.px(4), t.bar, t.text);
+            }
+            let (side, left) = (self.px(18), area.left + self.px(4));
+            let top = (area.top + area.bottom - side) / 2;
+            let square = RECT { left, top, right: left + side, bottom: top + side };
+            let back = if on { MARKER } else if is(CDIS_HOT) { t.hot } else { t.field };
+            round(dc, &square, self.px(4), back, if on { MARKER } else { t.quiet });
+            if on {
+                draw(dc, fonts.glyph, NAVY, "\u{E73E}", square, DT_CENTER);
+            }
+            return draw(dc, fonts.text, t.text, &text, RECT { left: square.right + self.px(10), ..area }, DT_END_ELLIPSIS);
+        }
+        let main = button == self.accept;
+        let back = match (main, is(CDIS_SELECTED), is(CDIS_HOT)) {
+            (true, true, _) => MARKER_PRESSED,
+            (true, _, true) => MARKER_HOT,
+            (true, ..) => MARKER,
+            (_, true, _) => t.pressed,
+            (_, _, true) => t.hot,
+            _ => t.field,
+        };
+        let border = if focus { t.text } else if main { back } else { t.line };
+        round(dc, &area, self.px(4), back, border);
+        draw(dc, fonts.text, if main { NAVY } else { t.text }, &text, area, DT_CENTER);
+    }
+}
+
+unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        let Some(setup) = SETUP.with(|s| s.get().copied()) else { return DefWindowProcW(window, message, wparam, lparam) };
+        match message {
+            WM_PAINT => setup.paint(),
+            WM_ERASEBKGND => return 1,
+            WM_COMMAND => match wparam & 0xFFFF {
+                ACCEPT => setup.accept(),
+                CANCEL => setup.close(),
+                _ => {}
+            },
+            WM_NOTIFY if (*(lparam as *const NMHDR)).code == NM_CUSTOMDRAW => {
+                setup.paint_button(&*(lparam as *const NMCUSTOMDRAW));
+                return CDRF_SKIPDEFAULT as LRESULT;
+            }
+            WM_DPICHANGED => {
+                setup.dpi.set(wparam as u32 & 0xFFFF);
+                let r = &*(lparam as *const RECT);
+                SetWindowPos(window, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                setup.scale();
+                InvalidateRect(window, null(), 0);
+            }
+            WM_DESTROY => PostQuitMessage(0),
+            _ => return DefWindowProcW(window, message, wparam, lparam),
+        }
+        0
+    }
+}

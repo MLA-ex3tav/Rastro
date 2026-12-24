@@ -1,0 +1,2125 @@
+//! La ventana del explorador, con controles del propio Windows. Aquí nunca se espera al disco.
+
+use std::{
+    cell::{Cell, OnceCell, RefCell},
+    collections::{HashMap, HashSet},
+    ffi::c_void,
+    io,
+    mem::{size_of, zeroed},
+    path::Path,
+    ptr::{null, null_mut},
+    sync::mpsc::{Receiver, Sender, channel},
+    thread,
+};
+
+use windows_sys::{
+    Win32::{
+        Foundation::*,
+        Graphics::{Dwm::*, Gdi::*},
+        Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL},
+        System::{
+            Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree},
+            DataExchange::{AddClipboardFormatListener, GetClipboardSequenceNumber, IsClipboardFormatAvailable, RegisterClipboardFormatW},
+            LibraryLoader::GetModuleHandleW,
+        },
+        UI::{
+            Controls::*,
+            HiDpi::GetDpiForWindow,
+            Input::KeyboardAndMouse::*,
+            Shell::*,
+            WindowsAndMessaging::*,
+        },
+    },
+    core::{GUID, PCWSTR},
+    w,
+};
+
+use crate::{
+    app::{App, Event, Listing, Phase, Query, Watch},
+    folder::{self, History, Key, Move, Place, Row, crumbs, wide},
+    install, shell,
+    style::{self, Theme, draw, fill, round, text_of, text_width, thousands},
+    update::{self, News},
+};
+
+pub const CLASS: &str = "RastroVentana";
+const WM_EVENT: u32 = WM_APP;
+/// Cambios de nombre pendientes: se hacen fuera del aviso de la lista.
+const WM_TASK: u32 = WM_APP + 1;
+const WM_STEM: u32 = WM_APP + 2;
+const TIMER_COUNT: usize = 1;
+const TIMER_RETRY: usize = 2;
+const TIMER_SLOW: usize = 3;
+const CF_HDROP: u32 = 15;
+
+const ID_ADDRESS: usize = 1;
+const ID_SEARCH: usize = 2;
+const ID_LIST: usize = 3;
+const ID_TREE: usize = 4;
+
+const BACK: usize = 10;
+const FORWARD: usize = 11;
+const UP: usize = 12;
+const REFRESH: usize = 13;
+const NEW_FOLDER: usize = 14;
+const CUT: usize = 15;
+const COPY: usize = 16;
+const PASTE: usize = 17;
+const RENAME: usize = 18;
+const DELETE: usize = 19;
+const EVERYWHERE: usize = 20;
+const UPDATE: usize = 21;
+// Solo en menús y teclado.
+const TERMINAL: usize = 30;
+const PROPERTIES: usize = 31;
+const DELETE_FOREVER: usize = 32;
+const COPY_PATH: usize = 33;
+const OPEN: usize = 34;
+const CHECK_UPDATE: usize = 35;
+
+struct Button {
+    id: usize,
+    glyph: &'static str,
+    name: &'static str,
+    tip: &'static str,
+    /// Con el nombre escrito al lado del icono.
+    wide: bool,
+}
+
+const fn icon_button(id: usize, glyph: &'static str, name: &'static str, tip: &'static str) -> Button {
+    Button { id, glyph, name, tip, wide: false }
+}
+
+const BUTTONS: [Button; 12] = [
+    icon_button(BACK, "\u{E72B}", "Atrás", "Atrás (Alt+Izquierda)"),
+    icon_button(FORWARD, "\u{E72A}", "Adelante", "Adelante (Alt+Derecha)"),
+    icon_button(UP, "\u{E74A}", "Subir", "Subir una carpeta (Alt+Arriba)"),
+    icon_button(REFRESH, "\u{E72C}", "Actualizar", "Actualizar (F5)"),
+    Button { id: NEW_FOLDER, glyph: "\u{E8F4}", name: "Nueva carpeta", tip: "Nueva carpeta (Ctrl+Mayús+N)", wide: true },
+    icon_button(CUT, "\u{E8C6}", "Cortar", "Cortar (Ctrl+X)"),
+    icon_button(COPY, "\u{E8C8}", "Copiar", "Copiar (Ctrl+C)"),
+    icon_button(PASTE, "\u{E77F}", "Pegar", "Pegar (Ctrl+V)"),
+    icon_button(RENAME, "\u{E8AC}", "Cambiar nombre", "Cambiar nombre (F2)"),
+    icon_button(DELETE, "\u{E74D}", "Eliminar", "Eliminar (Supr)"),
+    Button { id: EVERYWHERE, glyph: "\u{E721}", name: "Buscar en todos los discos", tip: "Pide permiso de administrador para leer los nombres", wide: true },
+    Button { id: UPDATE, glyph: "\u{E896}", name: "Actualizar Rastro", tip: "Descarga la versión nueva y vuelve a abrir esta carpeta", wide: true },
+];
+
+struct Column {
+    key: Key,
+    title: &'static str,
+    width: i32,
+    right: bool,
+}
+
+const fn column(key: Key, title: &'static str, width: i32, right: bool) -> Column {
+    Column { key, title, width, right }
+}
+
+/// Columnas de una carpeta, de una búsqueda y de "Este equipo".
+const COLUMNS: [&[Column]; 3] = [
+    &[
+        column(Key::Name, "Nombre", 360, false),
+        column(Key::Modified, "Fecha de modificación", 150, false),
+        column(Key::Kind, "Tipo", 190, false),
+        column(Key::Size, "Tamaño", 100, true),
+    ],
+    &[
+        column(Key::Name, "Nombre", 270, false),
+        column(Key::Folder, "Carpeta", 270, false),
+        column(Key::Modified, "Fecha de modificación", 140, false),
+        column(Key::Size, "Tamaño", 90, true),
+    ],
+    &[
+        column(Key::Name, "Nombre", 360, false),
+        column(Key::Size, "Tamaño total", 130, true),
+        column(Key::Free, "Espacio disponible", 150, true),
+    ],
+];
+
+fn layout_of(place: &Place) -> usize {
+    match place {
+        Place::Folder(_) => 0,
+        Place::Search { .. } => 1,
+        Place::Computer => 2,
+    }
+}
+
+struct Node {
+    path: String,
+    label: String,
+    item: HTREEITEM,
+    parent: Option<usize>,
+    loaded: bool,
+}
+
+struct Fonts {
+    text: HFONT,
+    glyph: HFONT,
+    small: HFONT,
+}
+
+struct Areas {
+    all: RECT,
+    address: RECT,
+    search: RECT,
+    /// Donde acaban las barras y empieza el contenido.
+    top: i32,
+    foot: i32,
+    side: i32,
+}
+
+struct Ui {
+    window: HWND,
+    address: HWND,
+    search: HWND,
+    list: HWND,
+    header: HWND,
+    tree: HWND,
+    buttons: Vec<HWND>,
+    app: &'static App,
+    events: Receiver<Event>,
+    searcher: Sender<Query>,
+    icon_reader: Sender<String>,
+
+    rows: RefCell<Vec<Row>>,
+    total: Cell<usize>,
+    history: RefCell<History>,
+    sorts: Cell<[(Key, bool); 3]>,
+    widths: RefCell<[Vec<i32>; 3]>,
+    columns: Cell<Option<usize>>,
+    note: RefCell<String>,
+    count_text: RefCell<String>,
+    crumbs: RefCell<Vec<(RECT, String)>>,
+    hot_crumb: Cell<Option<usize>>,
+
+    turn: Cell<u64>,
+    loading: Cell<bool>,
+    /// Hubo cambios mientras no se podía releer.
+    dirty: Cell<bool>,
+    /// Qué se está abriendo y si ya se avisó de que tarda.
+    opening: RefCell<String>,
+    slow: Cell<bool>,
+    watch: RefCell<Option<Watch>>,
+    watched: Cell<u64>,
+    next_watch: RefCell<Option<Watch>>,
+    /// El texto lo cambia el programa, no la persona.
+    quiet: Cell<bool>,
+
+    renaming: RefCell<Option<Row>>,
+    tasks: RefCell<Vec<(Row, String)>>,
+    name_next: Cell<bool>,
+    cut: RefCell<(u32, HashSet<String>)>,
+    last_focus: Cell<HWND>,
+    /// Versión nueva disponible, y si ya se está descargando.
+    newer: RefCell<Option<String>>,
+    updating: Cell<bool>,
+
+    nodes: RefCell<Vec<Option<Node>>>,
+    computer: Cell<usize>,
+
+    kinds: RefCell<HashMap<String, (i32, String)>>,
+    /// Iconos propios de cada archivo. `None` mientras se leen.
+    own_icons: RefCell<HashMap<String, Option<i32>>>,
+    images: Cell<HIMAGELIST>,
+    image_of: RefCell<HashMap<i32, i32>>,
+
+    fonts: Cell<Option<&'static Fonts>>,
+    field: Cell<HBRUSH>,
+    theme: Cell<Theme>,
+    dpi: Cell<u32>,
+}
+
+thread_local!(static UI: OnceCell<&'static Ui> = const { OnceCell::new() });
+
+fn ui() -> Option<&'static Ui> {
+    UI.with(|u| u.get().copied())
+}
+
+fn pressed(key: u16) -> bool {
+    unsafe { GetKeyState(key as i32) < 0 }
+}
+
+pub fn run(start: Option<&str>) {
+    unsafe {
+        shell::start();
+        style::allow_dark_menus();
+        let controls = INITCOMMONCONTROLSEX {
+            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_LISTVIEW_CLASSES | ICC_TREEVIEW_CLASSES | ICC_BAR_CLASSES | ICC_STANDARD_CLASSES,
+        };
+        InitCommonControlsEx(&controls);
+        create(start.map_or(Place::Computer, |p| Place::of(&folder::typed_path(p))));
+        let mut message: MSG = zeroed();
+        while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+            if !ui().is_some_and(|ui| ui.key(&message)) {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+        shell::finish();
+    }
+}
+
+unsafe fn create(start: Place) {
+    unsafe {
+        let instance = GetModuleHandleW(null());
+        let name = wide(CLASS);
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(procedure),
+            hInstance: instance,
+            hIcon: LoadIconW(instance, 1 as _),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            lpszClassName: name.as_ptr(),
+            ..zeroed()
+        };
+        RegisterClassExW(&class);
+        let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+        let window =
+            CreateWindowExW(0, class.lpszClassName, w!("Rastro"), style, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, null_mut(), null_mut(), instance, null());
+        assert!(!window.is_null(), "no se pudo crear la ventana");
+        let dpi = GetDpiForWindow(window);
+        let child = |class: PCWSTR, text: &str, style: u32, id: usize| {
+            CreateWindowExW(0, class, wide(text).as_ptr(), WS_CHILD | WS_TABSTOP | style, 0, 0, 0, 0, window, id as HMENU, instance, null())
+        };
+        // El orden de creación es el de la tecla Tab.
+        let mut buttons: Vec<HWND> = BUTTONS[..4].iter().map(|b| child(w!("BUTTON"), b.name, WS_VISIBLE, b.id)).collect();
+        let address = child(w!("EDIT"), "", ES_AUTOHSCROLL as u32, ID_ADDRESS);
+        let search = child(w!("EDIT"), "", WS_VISIBLE | ES_AUTOHSCROLL as u32, ID_SEARCH);
+        buttons.extend(BUTTONS[4..].iter().map(|b| child(w!("BUTTON"), b.name, if b.id >= EVERYWHERE { 0 } else { WS_VISIBLE }, b.id)));
+        let tree_style = TVS_HASBUTTONS | TVS_LINESATROOT | TVS_SHOWSELALWAYS | TVS_FULLROWSELECT | TVS_NONEVENHEIGHT | TVS_DISABLEDRAGDROP | TVS_NOHSCROLL;
+        let tree = child(WC_TREEVIEWW, "Panel de navegación", WS_VISIBLE | tree_style, ID_TREE);
+        let list_style = LVS_REPORT | LVS_OWNERDATA | LVS_EDITLABELS | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS;
+        let list = child(WC_LISTVIEWW, "Archivos", WS_VISIBLE | list_style, ID_LIST);
+
+        let extended = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_HEADERDRAGDROP | LVS_EX_LABELTIP;
+        SendMessageW(list, LVM_SETEXTENDEDLISTVIEWSTYLE, extended as usize, extended as isize);
+        SendMessageW(list, LVM_SETCALLBACKMASK, LVIS_CUT as usize, 0);
+        let extended = TVS_EX_DOUBLEBUFFER | TVS_EX_FADEINOUTEXPANDOS | TVS_EX_AUTOHSCROLL;
+        SendMessageW(tree, TVM_SETEXTENDEDSTYLE, extended as usize, extended as isize);
+        // Sugiere, pero no completa sola: "C:\" y Entrar va a C:\, no a la primera carpeta que haya.
+        SHAutoComplete(address, SHACF_FILESYS_DIRS | SHACF_AUTOSUGGEST_FORCE_ON | SHACF_AUTOAPPEND_FORCE_OFF);
+
+        let target = window as isize;
+        let (send, events) = channel();
+        let app = App::new(move |event| {
+            // El mensaje es solo el timbre: así ningún otro programa puede colar un puntero.
+            if send.send(event).is_ok() {
+                PostMessageW(target as HWND, WM_EVENT, 0, 0);
+            }
+        });
+        let ui: &'static Ui = Box::leak(Box::new(Ui {
+            window,
+            address,
+            search,
+            list,
+            header: SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND,
+            tree,
+            buttons,
+            app,
+            events,
+            searcher: app.searcher(),
+            icon_reader: app.icons(),
+            rows: RefCell::default(),
+            total: Cell::new(0),
+            history: RefCell::new(History::new()),
+            sorts: Cell::new([(Key::Name, false), (Key::Relevance, false), (Key::Name, false)]),
+            widths: RefCell::new(COLUMNS.map(|c| c.iter().map(|c| c.width).collect())),
+            columns: Cell::new(None),
+            note: RefCell::default(),
+            count_text: RefCell::default(),
+            crumbs: RefCell::default(),
+            hot_crumb: Cell::new(None),
+            turn: Cell::new(0),
+            loading: Cell::new(false),
+            dirty: Cell::new(false),
+            opening: RefCell::default(),
+            slow: Cell::new(false),
+            watch: RefCell::default(),
+            watched: Cell::new(0),
+            next_watch: RefCell::default(),
+            quiet: Cell::new(false),
+            renaming: RefCell::default(),
+            tasks: RefCell::default(),
+            name_next: Cell::new(false),
+            cut: RefCell::default(),
+            last_focus: Cell::new(list),
+            newer: RefCell::default(),
+            updating: Cell::new(false),
+            nodes: RefCell::default(),
+            computer: Cell::new(0),
+            kinds: RefCell::default(),
+            own_icons: RefCell::default(),
+            images: Cell::new(0),
+            image_of: RefCell::default(),
+            fonts: Cell::new(None),
+            field: Cell::new(null_mut()),
+            theme: Cell::new(style::theme()),
+            dpi: Cell::new(dpi),
+        }));
+        UI.with(|u| u.set(ui).ok().unwrap());
+
+        SetWindowSubclass(list, Some(list_procedure), 1, 0);
+        ui.tooltips();
+        ui.apply_theme();
+        ui.apply_dpi();
+        ui.fill_tree();
+        AddClipboardFormatListener(window);
+        let mut r: RECT = zeroed();
+        GetWindowRect(window, &mut r);
+        SetWindowPos(window, null_mut(), r.left, r.top, ui.px(1120), ui.px(700), SWP_NOZORDER | SWP_NOACTIVATE);
+        ui.update_buttons();
+        ui.navigate(start, Move::New, None);
+        ShowWindow(window, SW_SHOWNORMAL);
+        SetFocus(list);
+        // Una copia suelta o en desarrollo no se actualiza sola.
+        if install::is_installed_copy() {
+            update::check(app, false);
+        }
+    }
+}
+
+// Aspecto y disposición.
+impl Ui {
+    fn px(&self, units: i32) -> i32 {
+        units * self.dpi.get() as i32 / 96
+    }
+
+    fn fonts(&self) -> &'static Fonts {
+        self.fonts.get().unwrap()
+    }
+
+    fn button(&self, id: usize) -> HWND {
+        self.buttons[id - BACK]
+    }
+
+    unsafe fn tooltips(&self) {
+        unsafe {
+            let tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, null(), WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, 0, 0, 0, 0, self.window, null_mut(), null_mut(), null());
+            for (button, info) in self.buttons.iter().zip(&BUTTONS) {
+                let mut text = wide(info.tip);
+                let tool = TTTOOLINFOW {
+                    cbSize: size_of::<TTTOOLINFOW>() as u32,
+                    uFlags: TTF_IDISHWND | TTF_SUBCLASS,
+                    hwnd: self.window,
+                    uId: *button as usize,
+                    lpszText: text.as_mut_ptr(),
+                    ..zeroed()
+                };
+                SendMessageW(tip, TTM_ADDTOOLW, 0, &tool as *const _ as isize);
+            }
+            style::dress(tip, self.theme.get().dark, (w!("DarkMode_Explorer"), w!("Explorer")));
+        }
+    }
+
+    fn apply_theme(&self) {
+        let theme = style::theme();
+        self.theme.set(theme);
+        unsafe {
+            DeleteObject(self.field.replace(CreateSolidBrush(theme.field)));
+            let dark = theme.dark as i32;
+            DwmSetWindowAttribute(self.window, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, &dark as *const _ as *const c_void, 4);
+            DwmSetWindowAttribute(self.window, DWMWA_CAPTION_COLOR as u32, &theme.bar as *const _ as *const c_void, 4);
+            for control in [self.list, self.tree, self.address, self.search] {
+                style::dress(control, theme.dark, (w!("DarkMode_Explorer"), w!("Explorer")));
+            }
+            style::dress(self.header, theme.dark, (w!("DarkMode_ItemsView"), w!("ItemsView")));
+            SendMessageW(self.list, LVM_SETBKCOLOR, 0, theme.content as isize);
+            SendMessageW(self.list, LVM_SETTEXTBKCOLOR, 0, CLR_NONE as isize);
+            SendMessageW(self.list, LVM_SETTEXTCOLOR, 0, theme.text as isize);
+            SendMessageW(self.tree, TVM_SETBKCOLOR, 0, theme.content as isize);
+            SendMessageW(self.tree, TVM_SETTEXTCOLOR, 0, theme.text as isize);
+            RedrawWindow(self.window, null(), null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+        }
+    }
+
+    fn apply_dpi(&self) {
+        unsafe {
+            let faces = ["Segoe UI Variable Text", "Segoe UI"];
+            let glyphs = ["Segoe Fluent Icons", "Segoe MDL2 Assets"];
+            let fonts: &'static Fonts = Box::leak(Box::new(Fonts {
+                text: style::font(self.window, self.px(12), &faces),
+                glyph: style::font(self.window, self.px(16), &glyphs),
+                small: style::font(self.window, self.px(9), &glyphs),
+            }));
+            let old_fonts = self.fonts.replace(Some(fonts));
+            for control in [self.list, self.tree, self.address, self.search].iter().chain(&self.buttons) {
+                SendMessageW(*control, WM_SETFONT, fonts.text as usize, 1);
+            }
+            // La lista toma la altura de fila de sus imágenes.
+            let images = ImageList_Create(self.px(20), self.px(28), ILC_COLOR32 | ILC_MASK, 32, 64);
+            let old_images = self.images.replace(images);
+            self.image_of.borrow_mut().clear();
+            SendMessageW(self.list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, images);
+            SendMessageW(self.tree, TVM_SETIMAGELIST, TVSIL_NORMAL as usize, images);
+            SendMessageW(self.tree, TVM_SETITEMHEIGHT, self.px(30) as usize, 0);
+            if let Some(old) = old_fonts {
+                for font in [old.text, old.glyph, old.small] {
+                    DeleteObject(font);
+                }
+            }
+            if old_images != 0 {
+                ImageList_Destroy(old_images);
+            }
+            self.tree_icons();
+            if let Some(kind) = self.columns.take() {
+                self.set_columns(kind);
+            }
+            self.layout();
+        }
+    }
+
+    fn areas(&self) -> Areas {
+        let mut all: RECT = unsafe { zeroed() };
+        unsafe { GetClientRect(self.window, &mut all) };
+        let gap = self.px(8);
+        let search_width = self.px(260).min(all.right / 3);
+        let (top, bottom) = (gap, self.px(40));
+        let search = RECT { left: all.right - gap - search_width, top, right: all.right - gap, bottom };
+        let address = RECT { left: self.px(164), top, right: search.left - gap, bottom };
+        let side = if all.right < self.px(680) { 0 } else { self.px(220) };
+        Areas { all, address, search, top: self.px(92), foot: all.bottom - self.px(28), side }
+    }
+
+    fn layout(&self) {
+        unsafe {
+            let a = self.areas();
+            let place = |control, x, y, w: i32, h: i32| {
+                SetWindowPos(control, null_mut(), x, y, w.max(0), h.max(0), SWP_NOZORDER | SWP_NOACTIVATE);
+            };
+            let (size, tall, top) = (self.px(36), self.px(32), self.px(52));
+            for (i, button) in self.buttons[..4].iter().enumerate() {
+                place(*button, self.px(8) + i as i32 * self.px(38), self.px(8), size, tall);
+            }
+            let line = self.px(18);
+            let inside = |r: &RECT| r.top + (r.bottom - r.top - line) / 2;
+            place(self.address, a.address.left + self.px(10), inside(&a.address), a.address.right - a.address.left - self.px(20), line);
+            place(self.search, a.search.left + self.px(34), inside(&a.search), a.search.right - a.search.left - self.px(44), line);
+            let mut x = self.px(8);
+            place(self.button(NEW_FOLDER), x, top, self.px(130), tall);
+            x += self.px(130) + self.px(13);
+            for id in CUT..=DELETE {
+                place(self.button(id), x, top, size, tall);
+                x += self.px(40);
+            }
+            let mut right = a.all.right - self.px(8);
+            let (update, wanted) = (self.button(UPDATE), self.px(160));
+            let updates = self.newer.borrow().is_some() && right - x > wanted;
+            place(update, right - wanted, top, wanted, tall);
+            ShowWindow(update, if updates { SW_SHOWNA } else { SW_HIDE });
+            if updates {
+                right -= wanted + self.px(8);
+            }
+            let (ask, wanted) = (self.button(EVERYWHERE), self.px(210));
+            let asks = self.app.status().phase == Phase::Limited && right - x > wanted + self.px(8);
+            place(ask, right - wanted, top, wanted, tall);
+            ShowWindow(ask, if asks { SW_SHOWNA } else { SW_HIDE });
+            let (first, height) = (a.top + 1, a.foot - a.top - 2);
+            place(self.tree, self.px(4), first + self.px(6), a.side - self.px(8), height - self.px(6));
+            ShowWindow(self.tree, if a.side > 0 { SW_SHOWNA } else { SW_HIDE });
+            let left = if a.side > 0 { a.side + 1 } else { 0 };
+            place(self.list, left, first, a.all.right - left, height);
+            InvalidateRect(self.window, null(), 0);
+        }
+    }
+
+    unsafe fn paint(&self) {
+        unsafe {
+            let mut paint: PAINTSTRUCT = zeroed();
+            let target = BeginPaint(self.window, &mut paint);
+            let a = self.areas();
+            let mut dc: HDC = null_mut();
+            let buffer = BeginBufferedPaint(target, &a.all, BPBF_COMPATIBLEBITMAP, null(), &mut dc);
+            self.paint_bars(if buffer == 0 { target } else { dc }, &a);
+            if buffer != 0 {
+                EndBufferedPaint(buffer, 1);
+            }
+            EndPaint(self.window, &paint);
+        }
+    }
+
+    fn paint_bars(&self, dc: HDC, a: &Areas) {
+        let (t, fonts) = (self.theme.get(), self.fonts());
+        fill(dc, &a.all, t.bar);
+        fill(dc, &RECT { top: a.top, bottom: a.foot, ..a.all }, t.content);
+        for y in [a.top, a.foot - 1] {
+            fill(dc, &RECT { top: y, bottom: y + 1, ..a.all }, t.line);
+        }
+        if a.side > 0 {
+            fill(dc, &RECT { left: a.side, top: a.top, right: a.side + 1, bottom: a.foot }, t.line);
+        }
+        let split = self.px(144);
+        fill(dc, &RECT { left: split, top: self.px(58), right: split + 1, bottom: self.px(78) }, t.line);
+        for field in [&a.address, &a.search] {
+            round(dc, field, self.px(4), t.field, t.line);
+        }
+        let lens = RECT { left: a.search.left + self.px(8), right: a.search.left + self.px(30), ..a.search };
+        draw(dc, fonts.glyph, t.quiet, "\u{E721}", RECT { ..lens }, DT_CENTER);
+        if unsafe { IsWindowVisible(self.address) } == 0 {
+            self.paint_crumbs(dc, a);
+        }
+
+        let foot = RECT { left: self.px(14), top: a.foot, right: a.all.right - self.px(14), bottom: a.all.bottom };
+        let note = self.note.borrow();
+        let left = if note.is_empty() { self.count_text.borrow().clone() } else { note.clone() };
+        draw(dc, fonts.text, if note.is_empty() { t.quiet } else { t.text }, &left, foot, DT_END_ELLIPSIS);
+        let status = self.app.status();
+        let right = match status.phase {
+            Phase::Idle => String::new(),
+            Phase::Asking => "Windows te pide permiso para leer los nombres de tus discos".into(),
+            Phase::Reading if status.reading.is_empty() => "Leyendo tu carpeta personal para buscar…".into(),
+            Phase::Reading => format!("Leyendo {}…", status.reading.iter().map(|r| &r[..2]).collect::<Vec<_>>().join(", ")),
+            Phase::Ready => "Búsqueda lista en todos los discos".into(),
+            Phase::Limited => "Búsqueda lista en tu carpeta personal".into(),
+        };
+        if text_width(dc, fonts.text, &left) + text_width(dc, fonts.text, &right) + self.px(24) < foot.right - foot.left {
+            draw(dc, fonts.text, t.quiet, &right, foot, DT_RIGHT);
+        }
+    }
+
+    fn paint_crumbs(&self, dc: HDC, a: &Areas) {
+        let (t, fonts) = (self.theme.get(), self.fonts());
+        let (mut steps, searching) = {
+            let history = self.history.borrow();
+            (crumbs(history.now.folder()), matches!(history.now, Place::Search { .. }))
+        };
+        for step in &mut steps {
+            if let Some(label) = self.nodes.borrow().iter().flatten().find(|n| !step.1.is_empty() && n.path.eq_ignore_ascii_case(&step.1)).map(|n| n.label.clone()) {
+                step.0 = label;
+            }
+        }
+        if searching {
+            steps.push(("Resultados".into(), steps.last().unwrap().1.clone()));
+        }
+        let (pad, arrow) = (self.px(8), self.px(16));
+        let widths: Vec<i32> = steps.iter().map(|s| text_width(dc, fonts.text, &s.0) + pad * 2).collect();
+        // Siempre queda un hueco a la derecha para pulsar y escribir la ruta.
+        let room = a.address.right - a.address.left - self.px(48);
+        // Si no cabe, se ven los últimos tramos.
+        let mut first = steps.len() - 1;
+        let mut used = widths[first] + arrow;
+        while first > 0 && used + widths[first - 1] + arrow <= room {
+            first -= 1;
+            used += widths[first] + arrow;
+        }
+        let mut x = a.address.left + self.px(4);
+        let mut areas = Vec::new();
+        for i in first..steps.len() {
+            if i > 0 {
+                let glyph = if i == first { "\u{E712}" } else { "\u{E76C}" };
+                draw(dc, fonts.small, t.quiet, glyph, RECT { left: x, right: x + arrow, ..a.address }, DT_CENTER);
+                x += arrow;
+            }
+            let area = RECT { left: x, top: a.address.top + self.px(3), right: (x + widths[i]).min(a.address.right - self.px(4)), bottom: a.address.bottom - self.px(3) };
+            if self.hot_crumb.get() == Some(areas.len()) {
+                round(dc, &area, self.px(4), t.hot, t.hot);
+            }
+            draw(dc, fonts.text, t.text, &steps[i].0, RECT { left: area.left + pad, right: area.right - pad / 2, ..area }, DT_END_ELLIPSIS);
+            x = area.right;
+            areas.push((area, steps[i].1.clone()));
+        }
+        *self.crumbs.borrow_mut() = areas;
+    }
+
+    unsafe fn paint_button(&self, draw_info: &NMCUSTOMDRAW) {
+        let Some(info) = BUTTONS.get(draw_info.hdr.idFrom.wrapping_sub(BACK)) else { return };
+        let (t, fonts, dc, area) = (self.theme.get(), self.fonts(), draw_info.hdc, draw_info.rc);
+        let is = |state| draw_info.uItemState & state != 0;
+        fill(dc, &area, t.bar);
+        let disabled = is(CDIS_DISABLED);
+        let back = match () {
+            _ if disabled => t.bar,
+            _ if is(CDIS_SELECTED) => t.pressed,
+            _ if is(CDIS_HOT) => t.hot,
+            _ => t.bar,
+        };
+        let border = if is(CDIS_FOCUS) { t.text } else if info.id >= EVERYWHERE { t.line } else { back };
+        round(dc, &area, self.px(4), back, border);
+        let color = if disabled { t.disabled } else { t.text };
+        if info.wide {
+            let icon = RECT { left: area.left + self.px(8), right: area.left + self.px(28), ..area };
+            draw(dc, fonts.glyph, color, info.glyph, icon, DT_CENTER);
+            draw(dc, fonts.text, color, info.name, RECT { left: area.left + self.px(36), ..area }, DT_END_ELLIPSIS);
+        } else {
+            draw(dc, fonts.glyph, color, info.glyph, area, DT_CENTER);
+        }
+    }
+
+    fn repaint_bars(&self) {
+        let a = self.areas();
+        for area in [RECT { bottom: a.top, ..a.all }, RECT { top: a.foot, ..a.all }] {
+            unsafe { InvalidateRect(self.window, &area, 0) };
+        }
+    }
+
+    /// Un disco mecánico dormido tarda segundos en arrancar: se dice, y se puede seguir usando la ventana.
+    fn still_opening(&self) {
+        if !self.loading.get() {
+            return;
+        }
+        let name = self.opening.borrow().clone();
+        if self.slow.replace(true) {
+            self.say(&format!("Abriendo «{name}»… El disco tarda en responder; puedes seguir usando Rastro mientras tanto"));
+        } else {
+            self.say(&format!("Abriendo «{name}»…"));
+            unsafe { SetTimer(self.window, TIMER_SLOW, 1500, None) };
+        }
+    }
+
+    fn say(&self, note: &str) {
+        *self.note.borrow_mut() = note.to_owned();
+        self.repaint_bars();
+    }
+}
+
+// Iconos.
+impl Ui {
+    /// Posición en la lista de imágenes propia de un icono del sistema.
+    fn image(&self, system: i32) -> i32 {
+        if let Some(image) = self.image_of.borrow().get(&system) {
+            return *image;
+        }
+        let side = self.px(16);
+        let image = unsafe {
+            let mut info: SHFILEINFOW = zeroed();
+            let mut lists = [SHGFI_SMALLICON, SHGFI_LARGEICON]
+                .map(|size| SHGetFileInfoW(w!("a"), FILE_ATTRIBUTE_NORMAL, &mut info, size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES | size) as HIMAGELIST);
+            let (mut wide, mut tall) = (0, 0);
+            ImageList_GetIconSize(lists[0], &mut wide, &mut tall);
+            if wide < side {
+                lists.swap(0, 1);
+            }
+            let icon = ImageList_GetIcon(lists[0], system, ILD_TRANSPARENT);
+            let ready = style::centred_icon(icon, side, self.px(20), self.px(28));
+            let image = ImageList_ReplaceIcon(self.images.get(), -1, ready);
+            DestroyIcon(icon);
+            DestroyIcon(ready);
+            image
+        };
+        self.image_of.borrow_mut().insert(system, image);
+        image
+    }
+
+    /// Icono del sistema y nombre del tipo, sin tocar el disco.
+    fn kind(&self, row: &Row) -> (i32, String) {
+        let key = if row.dir { "/".to_owned() } else { row.extension() };
+        if let Some(kind) = self.kinds.borrow().get(&key) {
+            return kind.clone();
+        }
+        let kind = unsafe {
+            let mut info: SHFILEINFOW = zeroed();
+            let (name, attributes) = match key.as_str() {
+                "/" => ("carpeta".to_owned(), FILE_ATTRIBUTE_DIRECTORY),
+                "" => ("archivo".to_owned(), FILE_ATTRIBUTE_NORMAL),
+                _ => (format!("a.{key}"), FILE_ATTRIBUTE_NORMAL),
+            };
+            let flags = SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES | SHGFI_TYPENAME;
+            SHGetFileInfoW(wide(&name).as_ptr(), attributes, &mut info, size_of::<SHFILEINFOW>() as u32, flags);
+            (info.iIcon, text_of(&info.szTypeName))
+        };
+        self.kinds.borrow_mut().insert(key, kind.clone());
+        kind
+    }
+
+    /// El icono propio si ya se leyó; si no, lo pide y deja el genérico mientras.
+    fn own_icon(&self, path: &str) -> Option<i32> {
+        let mut icons = self.own_icons.borrow_mut();
+        if let Some(icon) = icons.get(path) {
+            return *icon;
+        }
+        if icons.len() > 20_000 {
+            icons.clear();
+        }
+        icons.insert(path.to_owned(), None);
+        let _ = self.icon_reader.send(path.to_owned());
+        None
+    }
+
+    fn row_image(&self, row: &Row) -> i32 {
+        let own = !row.label.is_empty() || (!row.dir && matches!(row.extension().as_str(), "exe" | "ico" | "lnk" | "url" | "scr" | "cur" | "appref-ms"));
+        let system = if own { self.own_icon(&row.path()) } else { None };
+        self.image(system.unwrap_or_else(|| self.kind(row).0))
+    }
+}
+
+// Navegación.
+impl Ui {
+    fn now(&self) -> Place {
+        self.history.borrow().now.clone()
+    }
+
+    fn navigate(&self, place: Place, step: Move, choose: Option<String>) {
+        let turn = self.turn.get() + 1;
+        self.turn.set(turn);
+        self.loading.set(true);
+        // Al subir o volver, queda elegida la carpeta de la que se viene.
+        let choose = choose.or_else(|| {
+            let steps = crumbs(self.history.borrow().now.folder());
+            let at = steps.iter().position(|s| s.1.eq_ignore_ascii_case(place.folder()))?;
+            (step != Move::Stay).then(|| steps.get(at + 1).map(|s| s.1.clone())).flatten()
+        });
+        if step != Move::Stay {
+            self.note.borrow_mut().clear();
+            self.slow.set(false);
+            *self.opening.borrow_mut() = self.title(&place);
+            if !matches!(place, Place::Search { .. }) {
+                unsafe { SetTimer(self.window, TIMER_SLOW, 300, None) };
+            }
+            *self.next_watch.borrow_mut() = match &place {
+                Place::Folder(path) => Some(self.app.watch(turn, path)),
+                _ => None,
+            };
+        }
+        match place {
+            Place::Search { folder, query } => {
+                self.app_index();
+                let _ = self.searcher.send(Query { turn, step, folder, text: query });
+            }
+            place => self.app.list(turn, place, step, choose),
+        }
+    }
+
+    /// El índice se prepara la primera vez que alguien va a buscar.
+    fn app_index(&self) {
+        if self.app.status().phase == Phase::Idle {
+            self.app.start_index();
+        }
+    }
+
+    fn go(&self, step: Move) {
+        let place = self.history.borrow().peek(step).cloned();
+        if let Some(place) = place {
+            self.navigate(place, step, None);
+        }
+    }
+
+    fn refresh(&self, choose: Option<String>) {
+        if choose.is_none() && (self.loading.get() || self.editing()) {
+            self.dirty.set(true);
+        } else {
+            self.navigate(self.now(), Move::Stay, choose);
+        }
+    }
+
+    fn event(&self, event: Event) {
+        match event {
+            Event::Status => {
+                self.layout();
+                if matches!(self.now(), Place::Search { .. }) && !self.loading.get() {
+                    self.refresh(None);
+                }
+            }
+            Event::Listed { turn, listing } if turn == self.turn.get() => {
+                self.loading.set(false);
+                unsafe { KillTimer(self.window, TIMER_SLOW) };
+                if self.slow.take() {
+                    self.note.borrow_mut().clear();
+                    self.repaint_bars();
+                }
+                self.listed(turn, listing);
+                if self.dirty.get() && !self.editing() && !self.loading.get() {
+                    self.dirty.set(false);
+                    self.refresh(None);
+                }
+            }
+            Event::Details { turn, rows, gone } if turn == self.turn.get() => self.details(rows, gone),
+            Event::Changed { turn } if turn == self.watched.get() || turn == self.turn.get() => self.refresh(None),
+            Event::Icon { path, icon } => {
+                let known = self.own_icons.borrow_mut().insert(path.clone(), Some(icon)) == Some(Some(icon));
+                if !known {
+                    let node = self.nodes.borrow().iter().flatten().find(|n| n.path == path).map(|n| n.item);
+                    if let Some(item) = node {
+                        self.set_tree_image(item, self.image(icon));
+                    }
+                    unsafe { InvalidateRect(self.list, null(), 0) };
+                }
+            }
+            Event::Branch { item, children } => self.branch(item as usize, children),
+            Event::Opened { problem: Some(problem) } => self.say(problem),
+            Event::Update(news) => self.update_news(news),
+            _ => {}
+        }
+    }
+
+    fn update_news(&self, news: News) {
+        match news {
+            News::Available(version) => {
+                if self.newer.borrow().as_ref() != Some(&version) {
+                    self.say(&format!("Hay una versión nueva de Rastro: la {version}"));
+                }
+                *self.newer.borrow_mut() = Some(version);
+                self.layout();
+            }
+            News::UpToDate => self.say(&format!("Tienes la última versión de Rastro: la {}", install::VERSION)),
+            News::Installed => {
+                if new_window(self.now().folder()).is_ok() {
+                    unsafe { PostMessageW(self.window, WM_CLOSE, 0, 0) };
+                } else {
+                    self.say("Rastro se ha actualizado: ciérralo y vuelve a abrirlo");
+                }
+            }
+            News::Failed(problem) => {
+                self.updating.set(false);
+                self.update_buttons();
+                self.say(problem);
+            }
+        }
+    }
+
+    fn listed(&self, turn: u64, listing: Listing) {
+        let Listing { place, step, choose, rows, total } = listing;
+        if self.editing() {
+            if step == Move::Stay {
+                return self.dirty.set(true);
+            }
+            unsafe { SendMessageW(self.list, LVM_CANCELEDITLABEL, 0, 0) };
+        }
+        let mut rows = match rows {
+            Ok(rows) => {
+                if matches!(place, Place::Search { .. }) {
+                    self.note.borrow_mut().clear();
+                }
+                rows
+            }
+            Err(_) if matches!(place, Place::Search { .. }) => {
+                *self.note.borrow_mut() = match self.app.status().phase {
+                    Phase::Limited => "Esa carpeta aún no se puede buscar: pulsa «Buscar en todos los discos»".into(),
+                    _ => "Preparando la búsqueda…".into(),
+                };
+                vec![]
+            }
+            Err(error) => return self.failed(place, step, error),
+        };
+        let kind = layout_of(&place);
+        let same = self.history.borrow().now == place && self.columns.get().is_some();
+        let kept = if same { self.selection() } else { (HashSet::new(), None, 0) };
+        let (key, down) = self.sorts.get()[kind];
+        folder::sort(&mut rows, key, down);
+
+        self.history.borrow_mut().commit(step, place.clone());
+        if step != Move::Stay {
+            *self.watch.borrow_mut() = self.next_watch.take();
+            self.watched.set(turn);
+        }
+        let count = rows.len();
+        *self.rows.borrow_mut() = rows;
+        self.total.set(total);
+        unsafe {
+            if !same {
+                self.set_columns(kind);
+            }
+            let flags = if same { LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL } else { 0 };
+            SendMessageW(self.list, LVM_SETITEMCOUNT, count, flags as isize);
+            self.restore(kept, choose.as_deref(), !same);
+            InvalidateRect(self.list, null(), 0);
+        }
+        if !same {
+            unsafe { SetWindowTextW(self.window, wide(&self.title(&place)).as_ptr()) };
+            self.set_search_text(&place);
+            self.mark_in_tree(&place);
+        }
+        self.count();
+        self.repaint_bars();
+        if self.name_next.take() && choose.is_some() {
+            self.start_rename();
+        }
+    }
+
+    fn failed(&self, place: Place, step: Move, error: io::Error) {
+        self.next_watch.take();
+        self.name_next.set(false);
+        let missing = error.kind() == io::ErrorKind::NotFound;
+        match place {
+            // Han escrito la ruta de un archivo.
+            Place::Folder(path) if error.kind() == io::ErrorKind::NotADirectory => self.open(vec![(path, false)]),
+            // La carpeta a la vista ha desaparecido: se sube a la primera que siga ahí.
+            place if step == Move::Stay && missing => {
+                self.navigate(place.up().unwrap_or(Place::Computer), Move::New, None);
+                self.say("La carpeta en la que estabas ya no existe");
+            }
+            place => {
+                let name = place.title();
+                self.say(&match error.kind() {
+                    io::ErrorKind::PermissionDenied => format!("Windows no te da permiso para entrar en «{name}»"),
+                    io::ErrorKind::NotFound => format!("No se encuentra «{name}»"),
+                    _ => format!("No se pudo abrir «{name}»"),
+                });
+                let now = self.now();
+                self.set_search_text(&now);
+                self.mark_in_tree(&now);
+            }
+        }
+    }
+
+    fn details(&self, fresh: Vec<Row>, gone: Vec<u32>) {
+        let mut rows = self.rows.borrow().clone();
+        let at: HashMap<u32, usize> = rows.iter().enumerate().map(|(i, r)| (r.seq, i)).collect();
+        for row in fresh {
+            if let Some(i) = at.get(&row.seq) {
+                rows[*i] = row;
+            }
+        }
+        let (key, down) = self.sorts.get()[1];
+        let moves = !gone.is_empty() || matches!(key, Key::Modified | Key::Size);
+        if moves && !self.editing() {
+            rows.retain(|r| !gone.contains(&r.seq));
+            self.total.set(self.total.get().saturating_sub(gone.len()));
+            self.replace_rows(rows, key, down);
+            self.count();
+        } else {
+            *self.rows.borrow_mut() = rows;
+            unsafe { InvalidateRect(self.list, null(), 0) };
+        }
+    }
+
+    /// Cambia las filas o su orden sin perder lo elegido.
+    fn replace_rows(&self, mut rows: Vec<Row>, key: Key, down: bool) {
+        let kept = self.selection();
+        folder::sort(&mut rows, key, down);
+        let count = rows.len();
+        *self.rows.borrow_mut() = rows;
+        unsafe {
+            SendMessageW(self.list, LVM_SETITEMCOUNT, count, (LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL) as isize);
+            self.restore(kept, None, false);
+            InvalidateRect(self.list, null(), 0);
+        }
+    }
+
+    fn sort_by(&self, column: usize) {
+        let Some(kind) = self.columns.get() else { return };
+        let key = COLUMNS[kind][column].key;
+        let mut sorts = self.sorts.get();
+        // Lo más reciente y lo más grande primero, como el Explorador.
+        sorts[kind] = (key, if sorts[kind].0 == key { !sorts[kind].1 } else { matches!(key, Key::Modified | Key::Size | Key::Free) });
+        self.sorts.set(sorts);
+        unsafe { SendMessageW(self.list, LVM_CANCELEDITLABEL, 0, 0) };
+        let rows = self.rows.borrow().clone();
+        self.replace_rows(rows, key, sorts[kind].1);
+        self.sort_arrows();
+    }
+
+    fn sort_arrows(&self) {
+        let Some(kind) = self.columns.get() else { return };
+        let (key, down) = self.sorts.get()[kind];
+        for (i, column) in COLUMNS[kind].iter().enumerate() {
+            unsafe {
+                let mut item: HDITEMW = zeroed();
+                item.mask = HDI_FORMAT;
+                SendMessageW(self.header, HDM_GETITEMW, i, &mut item as *mut _ as isize);
+                item.fmt &= !(HDF_SORTUP | HDF_SORTDOWN);
+                if column.key == key {
+                    item.fmt |= if down { HDF_SORTDOWN } else { HDF_SORTUP };
+                }
+                SendMessageW(self.header, HDM_SETITEMW, i, &item as *const _ as isize);
+            }
+        }
+    }
+
+    fn set_columns(&self, kind: usize) {
+        let old = self.columns.replace(Some(kind));
+        if old == Some(kind) {
+            return;
+        }
+        let widths = self.widths.borrow()[kind].clone();
+        unsafe {
+            while SendMessageW(self.list, LVM_DELETECOLUMN, 0, 0) != 0 {}
+            for (i, column) in COLUMNS[kind].iter().enumerate() {
+                let mut title = wide(column.title);
+                let info = LVCOLUMNW {
+                    mask: LVCF_WIDTH | LVCF_TEXT | LVCF_FMT,
+                    fmt: if column.right { LVCFMT_RIGHT } else { LVCFMT_LEFT },
+                    cx: self.px(widths[i]),
+                    pszText: title.as_mut_ptr(),
+                    ..zeroed()
+                };
+                SendMessageW(self.list, LVM_INSERTCOLUMNW, i, &info as *const _ as isize);
+            }
+        }
+        self.sort_arrows();
+    }
+
+    /// Los discos se llaman por su nombre: "Datos (D:)" en vez de "D:".
+    fn title(&self, place: &Place) -> String {
+        let nodes = self.nodes.borrow();
+        let drive = nodes.iter().flatten().find(|n| n.path.len() == 3 && matches!(place, Place::Folder(p) if n.path.eq_ignore_ascii_case(p)));
+        drive.map_or_else(|| place.title(), |n| n.label.clone())
+    }
+
+    fn set_search_text(&self, place: &Place) {
+        let (text, cue) = match place {
+            Place::Search { query, folder } => (query.clone(), self.title(&Place::of(folder))),
+            place => (String::new(), self.title(place)),
+        };
+        if text != text_in(self.search) {
+            self.quiet.set(true);
+            unsafe { SetWindowTextW(self.search, wide(&text).as_ptr()) };
+            self.quiet.set(false);
+        }
+        unsafe { SendMessageW(self.search, EM_SETCUEBANNER, 1, wide(&format!("Buscar en {cue}")).as_ptr() as isize) };
+    }
+
+    fn search_typed(&self) {
+        if self.quiet.get() {
+            return;
+        }
+        let (text, now) = (text_in(self.search), self.now());
+        let folder = now.folder().to_owned();
+        if !text.trim().is_empty() {
+            self.navigate(Place::Search { folder, query: text }, Move::New, None);
+        } else if matches!(now, Place::Search { .. }) || self.loading.get() {
+            self.navigate(Place::of(&folder), Move::New, None);
+        }
+    }
+
+    fn edit_address(&self) {
+        unsafe {
+            SetWindowTextW(self.address, wide(self.now().folder()).as_ptr());
+            ShowWindow(self.address, SW_SHOW);
+            SetFocus(self.address);
+            SendMessageW(self.address, EM_SETSEL, 0, -1);
+        }
+        self.repaint_bars();
+    }
+
+    fn crumb_at(&self, at: LPARAM) -> Option<usize> {
+        let (x, y) = (at as i16 as i32, (at >> 16) as i16 as i32);
+        self.crumbs.borrow().iter().position(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+    }
+}
+
+// Selección.
+impl Ui {
+    fn selected(&self) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut at = usize::MAX;
+        loop {
+            let next = unsafe { SendMessageW(self.list, LVM_GETNEXTITEM, at, LVNI_SELECTED as isize) };
+            let Ok(next) = usize::try_from(next) else { return out };
+            out.push(next);
+            at = next;
+        }
+    }
+
+    fn focused(&self) -> Option<usize> {
+        usize::try_from(unsafe { SendMessageW(self.list, LVM_GETNEXTITEM, usize::MAX, LVNI_FOCUSED as isize) }).ok()
+    }
+
+    /// Copia de las filas elegidas: lo que se va a tocar no cambia aunque la lista se recargue.
+    fn chosen(&self) -> Vec<Row> {
+        let selected = self.selected();
+        let rows = self.rows.borrow();
+        selected.into_iter().filter_map(|i| rows.get(i).cloned()).collect()
+    }
+
+    fn chosen_paths(&self) -> Vec<String> {
+        self.chosen().iter().map(Row::path).collect()
+    }
+
+    /// La lista recuerda números de fila; aquí se guardan rutas.
+    fn selection(&self) -> (HashSet<String>, Option<String>, usize) {
+        let focus = self.focused();
+        let path = focus.and_then(|i| self.rows.borrow().get(i).map(Row::path));
+        (self.chosen_paths().into_iter().collect(), path, focus.unwrap_or(0))
+    }
+
+    fn set_state(&self, row: usize, state: u32, mask: u32) {
+        let item = LVITEMW { state, stateMask: mask, ..unsafe { zeroed() } };
+        unsafe { SendMessageW(self.list, LVM_SETITEMSTATE, row, &item as *const _ as isize) };
+    }
+
+    fn restore(&self, (chosen, focus, near): (HashSet<String>, Option<String>, usize), choose: Option<&str>, top: bool) {
+        let (selected, focus, count) = {
+            let rows = self.rows.borrow();
+            let find = |path: &str| rows.iter().position(|r| r.path().eq_ignore_ascii_case(path));
+            match choose.and_then(find) {
+                Some(row) => (vec![row], Some(row), rows.len()),
+                None => {
+                    let selected = if chosen.is_empty() { vec![] } else { (0..rows.len()).filter(|i| chosen.contains(&rows[*i].path())).collect() };
+                    (selected, focus.as_deref().and_then(find), rows.len())
+                }
+            }
+        };
+        self.set_state(usize::MAX, 0, LVIS_SELECTED | LVIS_FOCUSED);
+        if count == 0 {
+            return;
+        }
+        for row in selected {
+            self.set_state(row, LVIS_SELECTED, LVIS_SELECTED);
+        }
+        let row = focus.unwrap_or(near.min(count - 1));
+        self.set_state(row, LVIS_FOCUSED, LVIS_FOCUSED);
+        unsafe { SendMessageW(self.list, LVM_SETSELECTIONMARK, 0, row as isize) };
+        if top || choose.is_some() {
+            unsafe { SendMessageW(self.list, LVM_ENSUREVISIBLE, row, 0) };
+        }
+    }
+
+    fn count(&self) {
+        let (chosen, now) = (self.chosen(), self.now());
+        let count = self.rows.borrow().len();
+        let plural = |n: usize, one: &str, many: &str| format!("{} {}", thousands(n), if n == 1 { one } else { many });
+        let mut text = match now {
+            Place::Search { .. } if self.total.get() > count => format!("{} de {} resultados", thousands(count), thousands(self.total.get())),
+            Place::Search { .. } => plural(count, "resultado", "resultados"),
+            _ => plural(count, "elemento", "elementos"),
+        };
+        if !chosen.is_empty() {
+            text += &format!("     {}", plural(chosen.len(), "elemento seleccionado", "elementos seleccionados"));
+            if now != Place::Computer && chosen.iter().all(|r| !r.dir) {
+                text += &format!("  {}", style::short_size(chosen.iter().filter_map(|r| r.size).sum()));
+            }
+        }
+        if *self.count_text.borrow() != text {
+            *self.count_text.borrow_mut() = text;
+            self.repaint_bars();
+        }
+        self.update_buttons();
+    }
+
+    fn allowed(&self, command: usize) -> bool {
+        let history = self.history.borrow();
+        let files = history.now != Place::Computer;
+        match command {
+            BACK => history.peek(Move::Back).is_some(),
+            FORWARD => history.peek(Move::Forward).is_some(),
+            UP => history.now.up().is_some(),
+            NEW_FOLDER | TERMINAL => matches!(history.now, Place::Folder(_)),
+            PASTE => {
+                let ready = unsafe { IsClipboardFormatAvailable(CF_HDROP) != 0 || IsClipboardFormatAvailable(RegisterClipboardFormatW(w!("FileGroupDescriptorW"))) != 0 };
+                matches!(history.now, Place::Folder(_)) && ready
+            }
+            CUT | DELETE | DELETE_FOREVER | RENAME => files && unsafe { SendMessageW(self.list, LVM_GETSELECTEDCOUNT, 0, 0) } > 0,
+            UPDATE => !self.updating.get(),
+            COPY | COPY_PATH | OPEN => unsafe { SendMessageW(self.list, LVM_GETSELECTEDCOUNT, 0, 0) > 0 },
+            _ => true,
+        }
+    }
+
+    fn update_buttons(&self) {
+        for (button, info) in self.buttons.iter().zip(&BUTTONS) {
+            unsafe {
+                let on = self.allowed(info.id) as i32;
+                if IsWindowEnabled(*button) != on {
+                    if on == 0 && GetFocus() == *button {
+                        SetFocus(self.list);
+                    }
+                    EnableWindow(*button, on);
+                }
+            }
+        }
+    }
+}
+
+// Órdenes.
+impl Ui {
+    fn command(&self, command: usize) {
+        if !self.allowed(command) {
+            return;
+        }
+        let window = self.window as isize;
+        match command {
+            BACK => self.go(Move::Back),
+            FORWARD => self.go(Move::Forward),
+            UP => {
+                if let Some(place) = self.now().up() {
+                    self.navigate(place, Move::New, None);
+                }
+            }
+            REFRESH => {
+                if matches!(self.now(), Place::Search { .. }) {
+                    self.app.start_index();
+                }
+                self.own_icons.borrow_mut().clear();
+                self.refresh(None);
+            }
+            NEW_FOLDER => {
+                let folder = self.now().folder().to_owned();
+                let name = folder::free_name(&folder, "Nueva carpeta");
+                if !shell::new_folder(window, &folder, &name) || self.now().folder() != folder {
+                    return self.say("No se pudo crear la carpeta");
+                }
+                self.name_next.set(true);
+                self.refresh(Some(Path::new(&folder).join(&name).to_string_lossy().into_owned()));
+            }
+            CUT | COPY => {
+                let paths = self.chosen_paths();
+                let done = shell::verb(window, &paths, if command == CUT { "cut" } else { "copy" }, false);
+                let cut = if done && command == CUT { paths.into_iter().collect() } else { HashSet::new() };
+                *self.cut.borrow_mut() = (unsafe { GetClipboardSequenceNumber() }, cut);
+                unsafe { InvalidateRect(self.list, null(), 0) };
+                if !done {
+                    self.say("Windows no pudo copiarlo");
+                }
+            }
+            PASTE => {
+                shell::verb(window, &[self.now().folder().to_owned()], "paste", false);
+            }
+            COPY_PATH => {
+                shell::verb(window, &self.chosen_paths(), "copyaspath", false);
+            }
+            DELETE | DELETE_FOREVER => {
+                shell::verb(window, &self.chosen_paths(), "delete", command == DELETE_FOREVER);
+                self.search_again();
+            }
+            PROPERTIES => {
+                let mut paths = self.chosen_paths();
+                if paths.is_empty() && !self.now().folder().is_empty() {
+                    paths.push(self.now().folder().to_owned());
+                }
+                if !paths.is_empty() {
+                    shell::verb(window, &paths, "properties", false);
+                }
+            }
+            RENAME => self.start_rename(),
+            OPEN => self.open(self.chosen().iter().map(|r| (r.path(), r.dir)).collect()),
+            TERMINAL => {
+                let folder = self.now().folder().to_owned();
+                let app = self.app;
+                thread::spawn(move || {
+                    // Con "." y la carpeta aparte, ningún nombre raro se interpreta como argumento.
+                    if !execute("wt.exe", "-d .", &folder) && !execute("powershell.exe", "", &folder) {
+                        app.send(Event::Opened { problem: Some("No se pudo abrir la terminal") });
+                    }
+                });
+            }
+            EVERYWHERE => self.app.index_everything(),
+            UPDATE => {
+                self.updating.set(true);
+                self.update_buttons();
+                self.say("Descargando la versión nueva de Rastro…");
+                update::install(self.app);
+            }
+            CHECK_UPDATE => {
+                self.say("Buscando actualizaciones…");
+                update::check(self.app, true);
+            }
+            _ => {}
+        }
+    }
+
+    /// Los resultados no se vigilan como una carpeta: se repite la búsqueda tras tocar algo.
+    fn search_again(&self) {
+        if matches!(self.now(), Place::Search { .. }) {
+            unsafe { SetTimer(self.window, TIMER_RETRY, 700, None) };
+        }
+    }
+
+    fn open(&self, targets: Vec<(String, bool)>) {
+        if let [(path, true)] = targets.as_slice() {
+            return self.navigate(Place::of(path), Move::New, None);
+        }
+        if targets.len() > 15 {
+            return self.say("Son demasiados para abrirlos a la vez: elige 15 como mucho");
+        }
+        let app = self.app;
+        // Fuera del hilo de la ventana: un disco dormido puede tardar segundos en responder.
+        thread::spawn(move || {
+            unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
+            for (path, dir) in targets {
+                let problem = if std::fs::symlink_metadata(&path).is_err() {
+                    Some("Ese archivo ya no está ahí")
+                } else if dir {
+                    new_window(&path).err().map(|_| "No se pudo abrir otra ventana")
+                } else {
+                    let folder = Path::new(&path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+                    (!execute(&path, "", &folder)).then_some("Windows no pudo abrirlo")
+                };
+                app.send(Event::Opened { problem });
+            }
+        });
+    }
+
+    fn editing(&self) -> bool {
+        unsafe { SendMessageW(self.list, LVM_GETEDITCONTROL, 0, 0) != 0 }
+    }
+
+    fn start_rename(&self) {
+        let row = self.focused().filter(|i| self.selected().contains(i)).or_else(|| self.selected().first().copied());
+        if let Some(row) = row {
+            unsafe {
+                SetFocus(self.list);
+                SendMessageW(self.list, LVM_EDITLABELW, row, 0);
+            }
+        }
+    }
+
+    fn run_tasks(&self) {
+        let tasks = self.tasks.take();
+        for (row, name) in tasks {
+            if name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
+                self.say("Un nombre no puede llevar ninguno de estos caracteres:  \\ / : * ? \" < > |");
+                continue;
+            }
+            if shell::rename(self.window as isize, &row.path(), &name) && self.now() != Place::Computer {
+                self.search_again();
+                if matches!(self.now(), Place::Folder(_)) {
+                    self.refresh(Some(row.folder + &name));
+                }
+            }
+        }
+        if self.dirty.replace(false) {
+            self.refresh(None);
+        }
+    }
+
+    unsafe fn context_menu(&self, from: HWND, at: LPARAM) {
+        unsafe {
+            let mut point = POINT { x: at as i16 as i32, y: (at >> 16) as i16 as i32 };
+            let shift = pressed(VK_SHIFT);
+            if from == self.tree {
+                let mut hit = TVHITTESTINFO { pt: point, ..zeroed() };
+                ScreenToClient(self.tree, &mut hit.pt);
+                SendMessageW(self.tree, TVM_HITTEST, 0, &mut hit as *mut _ as isize);
+                let path = self.nodes.borrow().iter().flatten().find(|n| n.item == hit.hItem && hit.hItem != 0).map(|n| n.path.clone());
+                let Some(path) = path.filter(|p| !p.is_empty()) else { return };
+                if shell::popup(self.window as isize, std::slice::from_ref(&path), point.x, point.y, shift, &["open"]).is_some() {
+                    self.navigate(Place::of(&path), Move::New, None);
+                }
+                return;
+            }
+            let rows = self.chosen();
+            if at == -1 {
+                // Desde el teclado: junto a la fila activa.
+                let mut area: RECT = zeroed();
+                if let Some(row) = self.focused() {
+                    area.left = LVIR_LABEL as i32;
+                    SendMessageW(self.list, LVM_GETITEMRECT, row, &mut area as *mut _ as isize);
+                }
+                point = POINT { x: area.left + self.px(24), y: area.bottom };
+                ClientToScreen(self.list, &mut point);
+            } else {
+                let mut head: RECT = zeroed();
+                GetWindowRect(self.header, &mut head);
+                if point.y < head.bottom {
+                    return;
+                }
+            }
+            if rows.is_empty() {
+                return self.background_menu(point);
+            }
+            let paths: Vec<String> = rows.iter().map(Row::path).collect();
+            let mine: &[&str] = if self.now() == Place::Computer { &["open"] } else { &["rename", "open"] };
+            match shell::popup(self.window as isize, &paths, point.x, point.y, shift, mine).as_deref() {
+                Some("rename") => self.start_rename(),
+                Some(_) => self.open(rows.iter().map(|r| (r.path(), r.dir)).collect()),
+                None => self.search_again(),
+            }
+        }
+    }
+
+    unsafe fn background_menu(&self, at: POINT) {
+        unsafe {
+            let menu = CreatePopupMenu();
+            let entries = [
+                (NEW_FOLDER, "Nueva carpeta\tCtrl+Mayús+N"),
+                (PASTE, "Pegar\tCtrl+V"),
+                (0, ""),
+                (REFRESH, "Actualizar\tF5"),
+                (TERMINAL, "Abrir terminal aquí"),
+                (0, ""),
+                (PROPERTIES, "Propiedades\tAlt+Entrar"),
+            ];
+            for (id, text) in entries {
+                let grey = if id == 0 || self.allowed(id) { 0 } else { MF_GRAYED };
+                AppendMenuW(menu, if id == 0 { MF_SEPARATOR } else { MF_STRING | grey }, id, wide(text).as_ptr());
+            }
+            if install::is_installed_copy() {
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                AppendMenuW(menu, MF_STRING, CHECK_UPDATE, w!("Buscar actualizaciones de Rastro"));
+            }
+            let command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, 0, self.window, null()) as usize;
+            DestroyMenu(menu);
+            self.command(command);
+        }
+    }
+
+    /// Atajos de teclado y botones laterales del ratón. Devuelve si el mensaje ya está atendido.
+    fn key(&self, message: &MSG) -> bool {
+        if message.message == WM_XBUTTONUP {
+            self.command(if message.wParam >> 16 == 1 { BACK } else { FORWARD });
+            return true;
+        }
+        if !matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN) {
+            return false;
+        }
+        let (key, control, shift, alt) = (message.wParam as u16, pressed(VK_CONTROL), pressed(VK_SHIFT), pressed(VK_MENU));
+        let focus = unsafe { GetFocus() };
+        let (in_list, in_text) = (focus == self.list, focus == self.address || focus == self.search);
+        // Mientras se escribe un nombre, todo es para ese cuadro.
+        if !in_list && !in_text && focus != self.tree && !self.buttons.contains(&focus) {
+            return false;
+        }
+        const D: u16 = b'D' as u16;
+        const F: u16 = b'F' as u16;
+        const L: u16 = b'L' as u16;
+        const N: u16 = b'N' as u16;
+        const A: u16 = b'A' as u16;
+        const C: u16 = b'C' as u16;
+        const V: u16 = b'V' as u16;
+        const X: u16 = b'X' as u16;
+        match key {
+            VK_LEFT if alt => self.command(BACK),
+            VK_RIGHT if alt => self.command(FORWARD),
+            VK_UP if alt => self.command(UP),
+            VK_RETURN if alt => self.command(PROPERTIES),
+            D if alt => self.edit_address(),
+            _ if alt => return false,
+            VK_F5 => self.command(REFRESH),
+            L if control => self.edit_address(),
+            F if control => self.focus_search(),
+            VK_F3 => self.focus_search(),
+            N if control && shift => self.command(NEW_FOLDER),
+            N if control => {
+                let _ = new_window(self.now().folder());
+            }
+            VK_TAB => unsafe {
+                let next = GetNextDlgTabItem(self.window, focus, shift as i32);
+                SetFocus(next);
+            },
+            VK_RETURN if focus == self.address => {
+                let path = folder::typed_path(&text_in(self.address));
+                unsafe { SetFocus(self.list) };
+                self.navigate(Place::of(&path), Move::New, None);
+            }
+            VK_ESCAPE if focus == self.address => unsafe {
+                SetFocus(self.list);
+            },
+            VK_ESCAPE if focus == self.search => unsafe {
+                SetWindowTextW(self.search, w!(""));
+                SetFocus(self.list);
+            },
+            VK_RETURN | VK_DOWN if focus == self.search => {
+                if self.selected().is_empty() && !self.rows.borrow().is_empty() {
+                    self.set_state(0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+                }
+                unsafe { SetFocus(self.list) };
+            }
+            VK_RETURN if self.buttons.contains(&focus) => unsafe {
+                SendMessageW(focus, BM_CLICK, 0, 0);
+            },
+            _ if !in_list => return false,
+            VK_RETURN => self.command(OPEN),
+            VK_BACK => self.command(BACK),
+            VK_F2 => self.command(RENAME),
+            VK_DELETE => self.command(if shift { DELETE_FOREVER } else { DELETE }),
+            VK_ESCAPE => self.set_state(usize::MAX, 0, LVIS_SELECTED),
+            A if control => self.set_state(usize::MAX, LVIS_SELECTED, LVIS_SELECTED),
+            C if control && shift => self.command(COPY_PATH),
+            C if control => self.command(COPY),
+            X if control => self.command(CUT),
+            V if control => self.command(PASTE),
+            _ => return false,
+        }
+        true
+    }
+
+    fn focus_search(&self) {
+        unsafe {
+            SetFocus(self.search);
+            SendMessageW(self.search, EM_SETSEL, 0, -1);
+        }
+    }
+}
+
+// Panel de navegación.
+impl Ui {
+    fn fill_tree(&self) {
+        let known: [(&str, &GUID); 6] = [
+            ("Escritorio", &FOLDERID_Desktop),
+            ("Descargas", &FOLDERID_Downloads),
+            ("Documentos", &FOLDERID_Documents),
+            ("Imágenes", &FOLDERID_Pictures),
+            ("Música", &FOLDERID_Music),
+            ("Vídeos", &FOLDERID_Videos),
+        ];
+        // Por su identidad y no por su ruta: si no, a veces sale como una carpeta corriente.
+        if let (Some(path), Some(icon)) = (known_folder(&FOLDERID_Desktop), desktop_icon()) {
+            self.own_icons.borrow_mut().insert(path, Some(icon));
+        }
+        for (label, id) in known {
+            if let Some(path) = known_folder(id) {
+                self.add_node(None, label, path, false);
+            }
+        }
+        let computer = self.add_node(None, "Este equipo", String::new(), true);
+        self.computer.set(computer);
+        self.app.branch(computer as isize, String::new());
+        self.tree_icons();
+    }
+
+    fn add_node(&self, parent: Option<usize>, label: &str, path: String, children: bool) -> usize {
+        let index = self.nodes.borrow().len();
+        let above = parent.and_then(|p| self.nodes.borrow()[p].as_ref().map(|n| n.item)).unwrap_or(TVI_ROOT);
+        let image = self.image(self.node_icon(&path));
+        let mut text = wide(label);
+        let item = unsafe {
+            let mut insert: TVINSERTSTRUCTW = zeroed();
+            insert.hParent = above;
+            insert.hInsertAfter = TVI_LAST;
+            insert.Anonymous.item = TVITEMW {
+                mask: TVIF_TEXT | TVIF_IMAGE | TVIF_SELECTEDIMAGE | TVIF_PARAM | TVIF_CHILDREN,
+                pszText: text.as_mut_ptr(),
+                iImage: image,
+                iSelectedImage: image,
+                cChildren: children as i32,
+                lParam: index as isize,
+                ..zeroed()
+            };
+            SendMessageW(self.tree, TVM_INSERTITEMW, 0, &insert as *const _ as isize)
+        };
+        self.nodes.borrow_mut().push(Some(Node { path, label: label.to_owned(), item, parent, loaded: false }));
+        index
+    }
+
+    /// Las carpetas conocidas y los discos tienen icono propio; las demás, el de carpeta.
+    fn node_icon(&self, path: &str) -> i32 {
+        if path.is_empty() {
+            return unsafe {
+                let mut info: SHSTOCKICONINFO = zeroed();
+                info.cbSize = size_of::<SHSTOCKICONINFO>() as u32;
+                SHGetStockIconInfo(SIID_DESKTOPPC, SHGSI_SYSICONINDEX | SHGSI_SMALLICON, &mut info);
+                info.iSysImageIndex
+            };
+        }
+        let special = path.len() == 3 || self.nodes.borrow().iter().flatten().any(|n| n.parent.is_none() && n.path == path) || self.computer.get() == 0;
+        let own = if special { self.own_icon(path) } else { None };
+        own.unwrap_or_else(|| self.kind(&Row { dir: true, ..Default::default() }).0)
+    }
+
+    fn set_tree_image(&self, item: HTREEITEM, image: i32) {
+        let info = TVITEMW { mask: TVIF_IMAGE | TVIF_SELECTEDIMAGE, hItem: item, iImage: image, iSelectedImage: image, ..unsafe { zeroed() } };
+        unsafe { SendMessageW(self.tree, TVM_SETITEMW, 0, &info as *const _ as isize) };
+    }
+
+    /// Al cambiar la escala, la lista de imágenes es otra.
+    fn tree_icons(&self) {
+        let nodes: Vec<_> = self.nodes.borrow().iter().flatten().map(|n| (n.item, n.path.clone())).collect();
+        for (item, path) in nodes {
+            self.set_tree_image(item, self.image(self.node_icon(&path)));
+        }
+    }
+
+    /// Pone su nombre a los discos que tardaron en decirlo.
+    fn relabel(&self, parent: usize, fresh: &[(String, String)]) {
+        let mut renamed = Vec::new();
+        for node in self.nodes.borrow_mut().iter_mut().flatten().filter(|n| n.parent == Some(parent)) {
+            if let Some((label, _)) = fresh.iter().find(|(label, path)| *path == node.path && *label != node.label) {
+                node.label = label.clone();
+                renamed.push((node.item, label.clone()));
+            }
+        }
+        for (item, label) in &renamed {
+            let mut text = wide(label);
+            let info = TVITEMW { mask: TVIF_TEXT, hItem: *item, pszText: text.as_mut_ptr(), ..unsafe { zeroed() } };
+            unsafe { SendMessageW(self.tree, TVM_SETITEMW, 0, &info as *const _ as isize) };
+        }
+        if !renamed.is_empty() {
+            self.repaint_bars();
+        }
+    }
+
+    fn branch(&self, node: usize, children: Vec<(String, String)>) {
+        if self.nodes.borrow().get(node).and_then(|n| n.as_ref()).is_some_and(|n| n.loaded) {
+            return self.relabel(node, &children);
+        }
+        let Some(item) = self.nodes.borrow().get(node).and_then(|n| n.as_ref()).filter(|n| !n.loaded).map(|n| n.item) else { return };
+        unsafe {
+            SendMessageW(self.tree, WM_SETREDRAW, 0, 0);
+            let some = !children.is_empty();
+            for (label, path) in children {
+                self.add_node(Some(node), &label, path, true);
+            }
+            self.set_children(item, some);
+            if let Some(Some(node)) = self.nodes.borrow_mut().get_mut(node) {
+                node.loaded = true;
+            }
+            if some {
+                SendMessageW(self.tree, TVM_EXPAND, TVE_EXPAND as usize, item);
+            }
+            SendMessageW(self.tree, WM_SETREDRAW, 1, 0);
+            InvalidateRect(self.tree, null(), 1);
+        }
+        self.mark_in_tree(&self.now());
+        self.repaint_bars();
+    }
+
+    fn set_children(&self, item: HTREEITEM, some: bool) {
+        let info = TVITEMW { mask: TVIF_CHILDREN, hItem: item, cChildren: some as i32, ..unsafe { zeroed() } };
+        unsafe { SendMessageW(self.tree, TVM_SETITEMW, 0, &info as *const _ as isize) };
+    }
+
+    /// Olvida lo que cuelga de un nodo: al volver a abrirlo se lee de nuevo.
+    fn prune(&self, node: usize) {
+        let mut nodes = self.nodes.borrow_mut();
+        let mut gone = HashSet::from([node]);
+        // Los hijos siempre se añaden después que su padre.
+        for i in node + 1..nodes.len() {
+            if nodes[i].as_ref().and_then(|n| n.parent).is_some_and(|p| gone.contains(&p)) {
+                gone.insert(i);
+                nodes[i] = None;
+            }
+        }
+        if let Some(node) = &mut nodes[node] {
+            node.loaded = false;
+        }
+    }
+
+    fn reload_drives(&self) {
+        let computer = self.computer.get();
+        let Some(item) = self.nodes.borrow()[computer].as_ref().map(|n| n.item) else { return };
+        self.prune(computer);
+        unsafe { SendMessageW(self.tree, TVM_EXPAND, (TVE_COLLAPSE | TVE_COLLAPSERESET) as usize, item) };
+        self.set_children(item, true);
+        self.app.branch(computer as isize, String::new());
+        if self.now() == Place::Computer {
+            self.refresh(None);
+        }
+    }
+
+    fn mark_in_tree(&self, place: &Place) {
+        let item = self.nodes.borrow().iter().flatten().find(|n| n.path.eq_ignore_ascii_case(place.folder())).map_or(0, |n| n.item);
+        unsafe { SendMessageW(self.tree, TVM_SELECTITEM, TVGN_CARET as usize, item) };
+    }
+
+    unsafe fn tree_notify(&self, header: *const NMHDR) -> LRESULT {
+        unsafe {
+            let info = &*(header as *const NMTREEVIEWW);
+            match (*header).code {
+                TVN_ITEMEXPANDINGW if info.action & TVE_EXPAND != 0 => {
+                    let node = info.itemNew.lParam as usize;
+                    let path = self.nodes.borrow().get(node).and_then(|n| n.as_ref()).filter(|n| !n.loaded).map(|n| n.path.clone());
+                    if let Some(path) = path {
+                        self.app.branch(node as isize, path);
+                        return 1;
+                    }
+                }
+                TVN_ITEMEXPANDEDW if info.action & 3 == TVE_COLLAPSE && info.action & TVE_COLLAPSERESET == 0 => {
+                    let node = info.itemNew.lParam as usize;
+                    self.prune(node);
+                    SendMessageW(self.tree, TVM_EXPAND, (TVE_COLLAPSE | TVE_COLLAPSERESET) as usize, info.itemNew.hItem);
+                    self.set_children(info.itemNew.hItem, true);
+                }
+                // Sin acción de la persona, la selección solo refleja dónde se está.
+                TVN_SELCHANGEDW if info.action == TVC_BYMOUSE || info.action == TVC_BYKEYBOARD => {
+                    let path = self.nodes.borrow().get(info.itemNew.lParam as usize).and_then(|n| n.as_ref()).map(|n| n.path.clone());
+                    if let Some(path) = path {
+                        self.navigate(Place::of(&path), Move::New, None);
+                    }
+                }
+                _ => {}
+            }
+            0
+        }
+    }
+}
+
+// Avisos de los controles.
+impl Ui {
+    fn cell(&self, row: &Row, column: usize) -> String {
+        let Some(column) = self.columns.get().and_then(|kind| COLUMNS[kind].get(column)) else { return String::new() };
+        match column.key {
+            Key::Name => row.shown().to_owned(),
+            Key::Folder if row.folder.len() > 3 => row.folder.trim_end_matches('\\').to_owned(),
+            Key::Folder => row.folder.clone(),
+            Key::Modified => row.modified.map(style::date).unwrap_or_default(),
+            Key::Kind => self.kind(row).1,
+            Key::Size if row.label.is_empty() => row.size.map(style::kilobytes).unwrap_or_default(),
+            Key::Size => row.size.map(style::short_size).unwrap_or_default(),
+            Key::Free => row.free.map(style::short_size).unwrap_or_default(),
+            Key::Relevance => String::new(),
+        }
+    }
+
+    unsafe fn list_notify(&self, header: *const NMHDR) -> LRESULT {
+        unsafe {
+            match (*header).code {
+                LVN_GETDISPINFOW => {
+                    let item = &mut (*(header as *mut NMLVDISPINFOW)).item;
+                    let Some(row) = self.rows.borrow().get(item.iItem as usize).cloned() else { return 0 };
+                    if item.mask & LVIF_TEXT != 0 && item.cchTextMax > 0 {
+                        let mut text = wide(&self.cell(&row, item.iSubItem as usize));
+                        text.truncate(item.cchTextMax as usize);
+                        *text.last_mut().unwrap() = 0;
+                        text.as_ptr().copy_to(item.pszText, text.len());
+                    }
+                    if item.mask & LVIF_IMAGE != 0 {
+                        item.iImage = self.row_image(&row);
+                    }
+                    if item.mask & LVIF_STATE != 0 && item.stateMask & LVIS_CUT != 0 {
+                        // Ocultos y cortados se ven atenuados.
+                        let faded = row.hidden || self.cut.borrow().1.contains(&row.path());
+                        item.state = if faded { item.state | LVIS_CUT } else { item.state & !LVIS_CUT };
+                    }
+                }
+                LVN_ODFINDITEMW => {
+                    let find = &*(header as *const NMLVFINDITEMW);
+                    if find.lvfi.flags & (LVFI_STRING | LVFI_PARTIAL) == 0 || find.lvfi.psz.is_null() {
+                        return -1;
+                    }
+                    let typed = text_at(find.lvfi.psz).to_lowercase();
+                    let rows = self.rows.borrow();
+                    let start = (find.iStart.max(0) as usize).min(rows.len());
+                    let found = (start..rows.len()).chain(0..start).find(|i| rows[*i].shown().to_lowercase().starts_with(&typed));
+                    return found.map_or(-1, |i| i as isize);
+                }
+                LVN_COLUMNCLICK => self.sort_by((*(header as *const NMLISTVIEW)).iSubItem as usize),
+                LVN_ITEMCHANGED | LVN_ODSTATECHANGED => {
+                    // Elegir mil filas avisa mil veces: se cuenta una sola.
+                    SetTimer(self.window, TIMER_COUNT, 30, None);
+                }
+                LVN_BEGINLABELEDITW => {
+                    let item = &(*(header as *const NMLVDISPINFOW)).item;
+                    let row = self.rows.borrow().get(item.iItem as usize).filter(|r| !r.folder.is_empty()).cloned();
+                    let refused = row.is_none();
+                    *self.renaming.borrow_mut() = row;
+                    PostMessageW(self.window, WM_STEM, 0, 0);
+                    return refused as isize;
+                }
+                LVN_ENDLABELEDITW => {
+                    let item = &(*(header as *const NMLVDISPINFOW)).item;
+                    if let Some(row) = self.renaming.take()
+                        && !item.pszText.is_null()
+                    {
+                        let name = text_at(item.pszText).trim().trim_end_matches('.').to_owned();
+                        if !name.is_empty() && name != row.name {
+                            self.tasks.borrow_mut().push((row, name));
+                        }
+                    }
+                    PostMessageW(self.window, WM_TASK, 0, 0);
+                }
+                LVN_BEGINDRAG => {
+                    let paths = self.chosen_paths();
+                    if self.now() != Place::Computer && !paths.is_empty() {
+                        shell::drag(self.window as isize, &paths);
+                        self.search_again();
+                    }
+                }
+                NM_DBLCLK if (*(header as *const NMITEMACTIVATE)).iItem >= 0 => self.command(OPEN),
+                NM_CUSTOMDRAW => return self.draw_list(&mut *(header as *mut NMLVCUSTOMDRAW)),
+                _ => {}
+            }
+            0
+        }
+    }
+
+    /// Fondo de fila como en Windows 11. Tapa también las líneas entre columnas que pone el tema.
+    fn draw_row_back(&self, info: &NMCUSTOMDRAW, theme: Theme) {
+        fill(info.hdc, &info.rc, theme.content);
+        let state = unsafe { SendMessageW(self.list, LVM_GETITEMSTATE, info.dwItemSpec, (LVIS_SELECTED | LVIS_FOCUSED) as isize) } as u32;
+        let (selected, hot) = (state & LVIS_SELECTED != 0, info.uItemState & CDIS_HOT != 0);
+        let focused = !selected && state & LVIS_FOCUSED != 0 && unsafe { GetFocus() } == self.list;
+        let back = match () {
+            _ if selected && hot => theme.selected_hot,
+            _ if selected => theme.selected,
+            _ if hot => theme.row_hot,
+            _ => theme.content,
+        };
+        if selected || hot || focused {
+            let area = RECT { left: info.rc.left + self.px(4), top: info.rc.top + 1, bottom: info.rc.bottom, ..info.rc };
+            round(info.hdc, &area, self.px(4), back, if focused { theme.quiet } else { back });
+        }
+    }
+
+    /// Las mismas líneas, por debajo de la última fila.
+    fn hide_column_lines(&self, dc: HDC) {
+        let count = self.rows.borrow().len();
+        let (mut area, mut last, mut head): (RECT, RECT, RECT) = unsafe { zeroed() };
+        unsafe {
+            GetClientRect(self.list, &mut area);
+            GetClientRect(self.header, &mut head);
+            if count > 0 {
+                last.left = LVIR_BOUNDS as i32;
+                SendMessageW(self.list, LVM_GETITEMRECT, count - 1, &mut last as *mut _ as isize);
+            }
+            area.top = last.bottom.max(head.bottom);
+            let mut x = -GetScrollPos(self.list, SB_HORZ);
+            for i in 0..self.columns.get().map_or(0, |kind| COLUMNS[kind].len()) {
+                x += SendMessageW(self.list, LVM_GETCOLUMNWIDTH, i, 0) as i32;
+                if area.top < area.bottom {
+                    fill(dc, &RECT { left: x - 3, right: x + 1, ..area }, self.theme.get().content);
+                }
+            }
+        }
+    }
+
+    unsafe fn draw_list(&self, info: &mut NMLVCUSTOMDRAW) -> LRESULT {
+        let theme = self.theme.get();
+        (match info.nmcd.dwDrawStage {
+            CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT,
+            CDDS_ITEMPREPAINT => {
+                self.draw_row_back(&info.nmcd, theme);
+                // El fondo ya está puesto: que el tema no dibuje el suyo encima.
+                info.nmcd.uItemState &= !(CDIS_SELECTED | CDIS_HOT | CDIS_FOCUS);
+                CDRF_NOTIFYSUBITEMDRAW
+            }
+            stage if stage == CDDS_ITEMPREPAINT | CDDS_SUBITEM => {
+                info.clrText = if info.iSubItem == 0 { theme.text } else { theme.quiet };
+                info.clrTextBk = CLR_NONE as COLORREF;
+                CDRF_DODEFAULT
+            }
+            CDDS_POSTPAINT => {
+                self.hide_column_lines(info.nmcd.hdc);
+                if !self.rows.borrow().is_empty() || self.loading.get() {
+                    return CDRF_DODEFAULT as LRESULT;
+                }
+                let text = match self.now() {
+                    Place::Search { .. } if self.app.status().phase == Phase::Reading => "Buscando…",
+                    Place::Search { .. } => "Ningún nombre contiene esas palabras.",
+                    _ => "Esta carpeta está vacía.",
+                };
+                let mut area: RECT = unsafe { zeroed() };
+                unsafe { GetClientRect(self.list, &mut area) };
+                area.top = self.px(48);
+                area.bottom = area.top + self.px(40);
+                if self.note.borrow().is_empty() {
+                    draw(info.nmcd.hdc, self.fonts().text, theme.quiet, text, area, DT_CENTER);
+                }
+                CDRF_DODEFAULT
+            }
+            _ => CDRF_DODEFAULT,
+        }) as LRESULT
+    }
+
+    unsafe fn notify(&self, header: *const NMHDR) -> LRESULT {
+        unsafe {
+            let from = (*header).hwndFrom;
+            if from == self.list {
+                return self.list_notify(header);
+            }
+            if from == self.tree {
+                return self.tree_notify(header);
+            }
+            if (*header).code == NM_CUSTOMDRAW && self.buttons.contains(&from) {
+                self.paint_button(&*(header as *const NMCUSTOMDRAW));
+                return CDRF_SKIPDEFAULT as LRESULT;
+            }
+            0
+        }
+    }
+
+    /// Selecciona el nombre sin la extensión, como hace el Explorador.
+    fn select_stem(&self) {
+        let edit = unsafe { SendMessageW(self.list, LVM_GETEDITCONTROL, 0, 0) } as HWND;
+        let stem = self.renaming.borrow().as_ref().filter(|r| !r.dir).and_then(|r| Path::new(&r.name).file_stem().map(|s| s.to_string_lossy().encode_utf16().count()));
+        if let (false, Some(stem)) = (edit.is_null(), stem) {
+            unsafe { SendMessageW(edit, EM_SETSEL, 0, stem as isize) };
+        }
+    }
+}
+
+/// La cabecera avisa a la lista, no a la ventana: aquí se le pone el color del texto.
+unsafe extern "system" fn list_procedure(list: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, _: usize, _: usize) -> LRESULT {
+    unsafe {
+        if let Some(ui) = ui() {
+            match message {
+                WM_NOTIFY => {
+                    let header = lparam as *const NMHDR;
+                    if (*header).hwndFrom == ui.header && (*header).code == NM_CUSTOMDRAW {
+                        let info = &*(header as *const NMCUSTOMDRAW);
+                        match info.dwDrawStage {
+                            CDDS_PREPAINT => return CDRF_NOTIFYITEMDRAW as LRESULT,
+                            CDDS_ITEMPREPAINT => {
+                                SetTextColor(info.hdc, ui.theme.get().quiet);
+                                return CDRF_DODEFAULT as LRESULT;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if (*header).code == HDN_ENDTRACKW
+                        && let Some(kind) = ui.columns.get()
+                    {
+                        let info = &*(header as *const NMHEADERW);
+                        if !info.pitem.is_null() && (*info.pitem).mask & HDI_WIDTH != 0 {
+                            let width = (*info.pitem).cxy * 96 / ui.dpi.get() as i32;
+                            if let Some(kept) = ui.widths.borrow_mut()[kind].get_mut(info.iItem as usize) {
+                                *kept = width;
+                            }
+                        }
+                    }
+                }
+                WM_CTLCOLOREDIT => return ui.color_field(wparam as HDC),
+                _ => {}
+            }
+        }
+        DefSubclassProc(list, message, wparam, lparam)
+    }
+}
+
+impl Ui {
+    fn color_field(&self, dc: HDC) -> LRESULT {
+        let theme = self.theme.get();
+        unsafe {
+            SetTextColor(dc, theme.text);
+            SetBkColor(dc, theme.field);
+        }
+        self.field.get() as LRESULT
+    }
+}
+
+unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        let Some(ui) = ui() else { return DefWindowProcW(window, message, wparam, lparam) };
+        match message {
+            WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR => {
+                return shell::menu_message(message, wparam, lparam).unwrap_or_else(|| DefWindowProcW(window, message, wparam, lparam));
+            }
+            WM_EVENT => {
+                while let Ok(event) = ui.events.try_recv() {
+                    ui.event(event);
+                }
+            }
+            WM_TASK => ui.run_tasks(),
+            WM_STEM => ui.select_stem(),
+            WM_TIMER => {
+                KillTimer(window, wparam);
+                match wparam {
+                    TIMER_COUNT => ui.count(),
+                    TIMER_SLOW => ui.still_opening(),
+                    TIMER_RETRY if matches!(ui.now(), Place::Search { .. }) => ui.refresh(None),
+                    _ => {}
+                }
+            }
+            WM_COMMAND => {
+                let (id, code) = (wparam & 0xFFFF, (wparam >> 16) as u32);
+                match (id, code) {
+                    (ID_SEARCH, EN_CHANGE) => ui.search_typed(),
+                    (ID_SEARCH, EN_SETFOCUS) => ui.app_index(),
+                    (ID_ADDRESS, EN_KILLFOCUS) => {
+                        ShowWindow(ui.address, SW_HIDE);
+                        ui.repaint_bars();
+                    }
+                    (BACK..=UPDATE, BN_CLICKED) => {
+                        SetFocus(ui.list);
+                        ui.command(id);
+                    }
+                    _ => {}
+                }
+            }
+            WM_NOTIFY => return ui.notify(lparam as *const NMHDR),
+            WM_CONTEXTMENU if wparam as HWND == ui.list || wparam as HWND == ui.tree => ui.context_menu(wparam as HWND, lparam),
+            WM_CTLCOLOREDIT => return ui.color_field(wparam as HDC),
+            WM_ERASEBKGND => return 1,
+            WM_PAINT => ui.paint(),
+            WM_MOUSEMOVE => {
+                let hot = if IsWindowVisible(ui.address) == 0 { ui.crumb_at(lparam) } else { None };
+                if ui.hot_crumb.replace(hot) != hot {
+                    ui.repaint_bars();
+                }
+                let mut track = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: window, dwHoverTime: 0 };
+                TrackMouseEvent(&mut track);
+            }
+            WM_MOUSELEAVE => {
+                if ui.hot_crumb.take().is_some() {
+                    ui.repaint_bars();
+                }
+            }
+            WM_LBUTTONDOWN => {
+                let a = ui.areas();
+                let (x, y) = (lparam as i16 as i32, (lparam >> 16) as i16 as i32);
+                let inside = |r: &RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+                let target = ui.crumb_at(lparam).map(|i| ui.crumbs.borrow()[i].1.clone());
+                if let Some(target) = target {
+                    SetFocus(ui.list);
+                    ui.navigate(Place::of(&target), Move::New, None);
+                } else if inside(&a.address) {
+                    ui.edit_address();
+                } else if inside(&a.search) {
+                    SetFocus(ui.search);
+                }
+            }
+            WM_ACTIVATE if wparam & 0xFFFF == WA_INACTIVE as usize => {
+                let focus = GetFocus();
+                if IsChild(window, focus) != 0 && GetParent(focus) == window {
+                    ui.last_focus.set(focus);
+                }
+            }
+            WM_SETFOCUS => {
+                let last = ui.last_focus.get();
+                SetFocus(if IsWindowVisible(last) != 0 && IsWindowEnabled(last) != 0 { last } else { ui.list });
+            }
+            WM_SIZE if wparam != SIZE_MINIMIZED as usize => ui.layout(),
+            WM_GETMINMAXINFO => {
+                let info = &mut *(lparam as *mut MINMAXINFO);
+                info.ptMinTrackSize = POINT { x: ui.px(520), y: ui.px(320) };
+            }
+            WM_DPICHANGED => {
+                ui.dpi.set(wparam as u32 & 0xFFFF);
+                let r = &*(lparam as *const RECT);
+                SetWindowPos(window, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                ui.apply_dpi();
+            }
+            WM_SETTINGCHANGE => {
+                if style::theme().dark != ui.theme.get().dark {
+                    ui.apply_theme();
+                }
+            }
+            WM_CLIPBOARDUPDATE => {
+                if ui.cut.borrow().0 != GetClipboardSequenceNumber() {
+                    ui.cut.borrow_mut().1.clear();
+                    InvalidateRect(ui.list, null(), 0);
+                }
+                ui.update_buttons();
+            }
+            // Se ha conectado o quitado un disco.
+            WM_DEVICECHANGE if matches!(wparam, 0x8000 | 0x8004) => ui.reload_drives(),
+            WM_DESTROY => PostQuitMessage(0),
+            _ => return DefWindowProcW(window, message, wparam, lparam),
+        }
+        0
+    }
+}
+
+pub fn text_in(control: HWND) -> String {
+    unsafe {
+        let mut text = vec![0u16; GetWindowTextLengthW(control) as usize + 1];
+        GetWindowTextW(control, text.as_mut_ptr(), text.len() as i32);
+        text_of(&text)
+    }
+}
+
+/// Texto terminado en NUL que presta Windows durante un aviso.
+unsafe fn text_at(text: PCWSTR) -> String {
+    unsafe {
+        let mut len = 0;
+        while *text.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(text, len))
+    }
+}
+
+pub fn known_folder(id: &GUID) -> Option<String> {
+    unsafe {
+        let mut path = null_mut();
+        let ok = SHGetKnownFolderPath(id, 0, null_mut(), &mut path) >= 0;
+        let text = ok.then(|| text_at(path));
+        CoTaskMemFree(path as *const c_void);
+        text
+    }
+}
+
+fn desktop_icon() -> Option<i32> {
+    unsafe {
+        let mut id = null_mut();
+        if SHGetKnownFolderIDList(&FOLDERID_Desktop, 0, null_mut(), &mut id) < 0 {
+            return None;
+        }
+        let mut info: SHFILEINFOW = zeroed();
+        let ok = SHGetFileInfoW(id as PCWSTR, 0, &mut info, size_of::<SHFILEINFOW>() as u32, SHGFI_PIDL | SHGFI_SYSICONINDEX | SHGFI_SMALLICON);
+        CoTaskMemFree(id as *const c_void);
+        (ok != 0).then_some(info.iIcon)
+    }
+}
+
+fn execute(file: &str, arguments: &str, folder: &str) -> bool {
+    unsafe { ShellExecuteW(null_mut(), null(), wide(file).as_ptr(), wide(arguments).as_ptr(), wide(folder).as_ptr(), SW_SHOWNORMAL) as isize > 32 }
+}
+
+fn new_window(folder: &str) -> io::Result<()> {
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    if !folder.is_empty() {
+        command.arg(folder);
+    }
+    command.spawn().map(|_| ())
+}

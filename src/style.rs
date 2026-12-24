@@ -1,0 +1,314 @@
+//! Colores, fuentes, iconos y textos con el aspecto del Explorador de Windows 11.
+
+use std::{
+    ffi::c_void,
+    mem::{size_of, zeroed},
+    ptr::{null, null_mut},
+};
+
+use windows_sys::{
+    Win32::{
+        Foundation::*,
+        Globalization::*,
+        Graphics::Gdi::*,
+        System::{
+            LibraryLoader::{GetProcAddress, LoadLibraryW},
+            Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
+            Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
+        },
+        UI::{
+            Controls::*,
+            Shell::{StrFormatByteSizeW, StrFormatKBSizeW},
+            WindowsAndMessaging::*,
+        },
+    },
+    w,
+};
+
+use crate::folder::wide;
+
+pub const fn rgb(hex: u32) -> COLORREF {
+    (hex >> 16) | (hex & 0xFF00) | ((hex & 0xFF) << 16)
+}
+
+#[derive(Clone, Copy)]
+pub struct Theme {
+    pub dark: bool,
+    pub bar: COLORREF,
+    pub content: COLORREF,
+    pub field: COLORREF,
+    pub line: COLORREF,
+    pub text: COLORREF,
+    pub quiet: COLORREF,
+    pub disabled: COLORREF,
+    pub hot: COLORREF,
+    pub pressed: COLORREF,
+    pub row_hot: COLORREF,
+    pub selected: COLORREF,
+    pub selected_hot: COLORREF,
+}
+
+const LIGHT: Theme = Theme {
+    dark: false,
+    bar: rgb(0xF3F3F3),
+    content: rgb(0xFFFFFF),
+    field: rgb(0xFFFFFF),
+    line: rgb(0xE1E1E1),
+    text: rgb(0x1A1A1A),
+    quiet: rgb(0x5D5D5D),
+    disabled: rgb(0xA3A3A3),
+    hot: rgb(0xE6E6E6),
+    pressed: rgb(0xDCDCDC),
+    row_hot: rgb(0xF2F2F2),
+    selected: rgb(0xCCE8FF),
+    selected_hot: rgb(0xBDE0FB),
+};
+const DARK: Theme = Theme {
+    dark: true,
+    bar: rgb(0x202020),
+    content: rgb(0x191919),
+    field: rgb(0x2D2D2D),
+    line: rgb(0x383838),
+    text: rgb(0xFFFFFF),
+    quiet: rgb(0xB8B8B8),
+    disabled: rgb(0x6B6B6B),
+    hot: rgb(0x343434),
+    pressed: rgb(0x2B2B2B),
+    row_hot: rgb(0x2A2A2A),
+    selected: rgb(0x3F3F3F),
+    selected_hot: rgb(0x4A4A4A),
+};
+
+/// El tema que la persona eligió en Windows.
+pub fn theme() -> Theme {
+    let (mut light, mut size) = (1u32, 4u32);
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            &mut light as *mut _ as *mut c_void,
+            &mut size,
+        );
+    }
+    if light == 0 { DARK } else { LIGHT }
+}
+
+/// Los menús siguen el tema del sistema. La función solo existe por número, sin nombre público.
+pub fn allow_dark_menus() {
+    unsafe {
+        let library = LoadLibraryW(w!("uxtheme.dll"));
+        if let Some(set) = GetProcAddress(library, 135 as *const u8) {
+            let set: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(set);
+            set(1);
+        }
+    }
+}
+
+/// La primera fuente de la lista que esté instalada.
+pub fn font(window: HWND, height: i32, faces: &[&str]) -> HFONT {
+    unsafe {
+        let mut font = null_mut();
+        for face in faces {
+            DeleteObject(font);
+            font = CreateFontW(
+                -height, 0, 0, 0, FW_NORMAL as i32, 0, 0, 0,
+                DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32,
+                0, wide(face).as_ptr(),
+            );
+            let dc = GetDC(window);
+            let old = SelectObject(dc, font);
+            let mut got = [0u16; 64];
+            GetTextFaceW(dc, 64, got.as_mut_ptr());
+            SelectObject(dc, old);
+            ReleaseDC(window, dc);
+            if text_of(&got).eq_ignore_ascii_case(face) {
+                break;
+            }
+        }
+        font
+    }
+}
+
+pub fn text_of(buffer: &[u16]) -> String {
+    String::from_utf16_lossy(buffer.split(|c| *c == 0).next().unwrap_or_default())
+}
+
+pub fn fill(dc: HDC, area: &RECT, color: COLORREF) {
+    unsafe {
+        let brush = CreateSolidBrush(color);
+        FillRect(dc, area, brush);
+        DeleteObject(brush);
+    }
+}
+
+pub fn round(dc: HDC, area: &RECT, radius: i32, color: COLORREF, border: COLORREF) {
+    unsafe {
+        let (brush, pen) = (CreateSolidBrush(color), CreatePen(PS_SOLID, 1, border));
+        let old = (SelectObject(dc, brush), SelectObject(dc, pen));
+        RoundRect(dc, area.left, area.top, area.right, area.bottom, radius * 2, radius * 2);
+        SelectObject(dc, old.0);
+        SelectObject(dc, old.1);
+        DeleteObject(brush);
+        DeleteObject(pen);
+    }
+}
+
+pub fn draw(dc: HDC, font: HFONT, color: COLORREF, text: &str, mut area: RECT, style: u32) {
+    // Con el NUL final: DrawTextW lee el primer carácter aunque la longitud sea 0.
+    let text = wide(text);
+    unsafe {
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, color);
+        let old = SelectObject(dc, font);
+        DrawTextW(dc, text.as_ptr(), text.len() as i32 - 1, &mut area, style | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        SelectObject(dc, old);
+    }
+}
+
+pub fn text_width(dc: HDC, font: HFONT, text: &str) -> i32 {
+    let text = wide(text);
+    unsafe {
+        let mut size: SIZE = zeroed();
+        let old = SelectObject(dc, font);
+        GetTextExtentPoint32W(dc, text.as_ptr(), text.len() as i32 - 1, &mut size);
+        SelectObject(dc, old);
+        size.cx
+    }
+}
+
+/// Copia un icono centrado en un lienzo de `width` x `height`, sin estirarlo.
+///
+/// Se dibuja sobre negro y sobre blanco: la diferencia da la transparencia, tenga o no canal alfa.
+pub fn centred_icon(icon: HICON, side: i32, width: i32, height: i32) -> HICON {
+    unsafe {
+        let mut info: BITMAPINFO = zeroed();
+        info.bmiHeader = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..zeroed()
+        };
+        let count = (width * height) as usize;
+        let dc = CreateCompatibleDC(null_mut());
+        let canvas = |back: u32| {
+            let mut bits: *mut c_void = null_mut();
+            let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if !bitmap.is_null() {
+                let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), count);
+                pixels.fill(back);
+                let old = SelectObject(dc, bitmap);
+                DrawIconEx(dc, (width - side) / 2, (height - side) / 2, icon, side, side, 0, null_mut(), DI_NORMAL);
+                GdiFlush();
+                SelectObject(dc, old);
+            }
+            (bitmap, bits.cast::<u32>())
+        };
+        let ((black, on_black), (white, on_white)) = (canvas(0), canvas(0xFF_FFFF));
+        let mut out = null_mut();
+        if !on_black.is_null() && !on_white.is_null() {
+            let pixels = std::slice::from_raw_parts_mut(on_black, count);
+            for (pixel, light) in pixels.iter_mut().zip(std::slice::from_raw_parts(on_white, count)) {
+                let part = |value: u32, shift: u32| (value >> shift) & 0xFF;
+                let alpha = 255 - part(*light, 8).saturating_sub(part(*pixel, 8));
+                let straight = |shift| ((part(*pixel, shift) * 255 + alpha / 2).checked_div(alpha).unwrap_or(0)).min(255) << shift;
+                *pixel = alpha << 24 | straight(16) | straight(8) | straight(0);
+            }
+            let zeros = vec![0u8; ((width as usize).div_ceil(16) * 2) * height as usize];
+            let mask = CreateBitmap(width, height, 1, 1, zeros.as_ptr().cast());
+            out = CreateIconIndirect(&ICONINFO { fIcon: 1, xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: black });
+            DeleteObject(mask);
+        }
+        DeleteObject(black);
+        DeleteObject(white);
+        DeleteDC(dc);
+        out
+    }
+}
+
+/// Los colores de cada control: barras de desplazamiento, selección y cabeceras.
+pub fn dress(control: HWND, dark: bool, name: (windows_sys::core::PCWSTR, windows_sys::core::PCWSTR)) {
+    unsafe { SetWindowTheme(control, if dark { name.0 } else { name.1 }, null()) };
+}
+
+pub fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push('.');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// "12 KB", como la columna de tamaño del Explorador.
+pub fn kilobytes(bytes: u64) -> String {
+    let mut out = [0u16; 40];
+    unsafe { StrFormatKBSizeW(bytes as i64, out.as_mut_ptr(), 40) };
+    text_of(&out)
+}
+
+/// "1,4 GB".
+pub fn short_size(bytes: u64) -> String {
+    let mut out = [0u16; 40];
+    unsafe { StrFormatByteSizeW(bytes as i64, out.as_mut_ptr(), 40) };
+    text_of(&out)
+}
+
+/// Fecha y hora con el formato regional de la persona.
+pub fn date(ticks: u64) -> String {
+    let time = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    let (mut day, mut hour) = ([0u16; 40], [0u16; 40]);
+    unsafe {
+        let (mut utc, mut local): (SYSTEMTIME, SYSTEMTIME) = (zeroed(), zeroed());
+        if ticks == 0 || FileTimeToSystemTime(&time, &mut utc) == 0 || SystemTimeToTzSpecificLocalTime(null(), &utc, &mut local) == 0 {
+            return String::new();
+        }
+        GetDateFormatEx(null(), DATE_SHORTDATE, &local, null(), day.as_mut_ptr(), 40, null());
+        GetTimeFormatEx(null(), TIME_NOSECONDS, &local, null(), hour.as_mut_ptr(), 40);
+    }
+    format!("{} {}", text_of(&day), text_of(&hour))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_and_dates_read_well() {
+        assert_eq!([0, 999, 1000, 1_893_437].map(thousands), ["0", "999", "1.000", "1.893.437"]);
+        assert!(date(133_444_736_000_000_000).contains("23"));
+        assert_eq!(date(0), "");
+        assert!(kilobytes(1500).starts_with('2') && short_size(1536).starts_with('1'));
+    }
+
+    #[test]
+    fn empty_text_is_safe_to_draw() {
+        unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            draw(dc, GetStockObject(DEFAULT_GUI_FONT), 0, "", RECT { left: 0, top: 0, right: 50, bottom: 20 }, DT_RIGHT);
+            assert_eq!(text_width(dc, GetStockObject(DEFAULT_GUI_FONT), ""), 0);
+            DeleteDC(dc);
+        }
+    }
+
+    #[test]
+    fn icons_keep_their_transparency() {
+        unsafe {
+            let icon = centred_icon(LoadIconW(null_mut(), IDI_WARNING), 16, 20, 28);
+            assert!(!icon.is_null());
+            let mut info: ICONINFO = zeroed();
+            GetIconInfo(icon, &mut info);
+            let mut bitmap: BITMAP = zeroed();
+            GetObjectW(info.hbmColor, size_of::<BITMAP>() as i32, &mut bitmap as *mut _ as *mut c_void);
+            assert_eq!((bitmap.bmWidth, bitmap.bmHeight), (20, 28));
+            DestroyIcon(icon);
+        }
+    }
+}

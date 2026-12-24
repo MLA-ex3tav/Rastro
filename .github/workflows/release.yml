@@ -1,0 +1,30 @@
+# Publica una versión al subir una etiqueta: git tag v0.2.0 && git push origin v0.2.0
+name: Publicar
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: La etiqueta coincide con Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
+          test "v$version" = "$GITHUB_REF_NAME"
+          echo "version=$version" >> "$GITHUB_ENV"
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - name: Publicar
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp target/release/rastro.exe Rastro-Instalador.exe
+          echo "$version $(sha256sum < Rastro-Instalador.exe | cut -d' ' -f1)" > version.txt
+          # Con los dos archivos ya dentro: nadie ve una publicación a medias.
+          gh release create "$GITHUB_REF_NAME" Rastro-Instalador.exe version.txt --title "Rastro $version" --generate-notes
