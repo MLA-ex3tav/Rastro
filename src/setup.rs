@@ -25,13 +25,13 @@ use crate::{
     window,
 };
 
-const NAVY: COLORREF = rgb(0x181C28);
+const NAVY: COLORREF = rgb(0x0C192E);
 const PAPER: COLORREF = rgb(0xF8F9FF);
 const PALE: COLORREF = rgb(0xB9C1D9);
 const BLUE: COLORREF = rgb(0x0085FF);
-const MARKER: COLORREF = rgb(0xFFCC05);
-const MARKER_HOT: COLORREF = rgb(0xFFD83D);
-const MARKER_PRESSED: COLORREF = rgb(0xE8B900);
+const PRIMARY: COLORREF = rgb(0x0867D5);
+const PRIMARY_HOT: COLORREF = rgb(0x0872E4);
+const PRIMARY_PRESSED: COLORREF = rgb(0x064FA9);
 
 // Los números que Windows usa para Entrar y Escape.
 const ACCEPT: usize = 1;
@@ -40,7 +40,7 @@ const DESKTOP: usize = 3;
 const MENU: usize = 4;
 
 const WIDTH: i32 = 740;
-const HEIGHT: i32 = 374;
+const HEIGHT: i32 = 392;
 const BAND: i32 = 238;
 const MARGIN: i32 = 32;
 
@@ -99,8 +99,8 @@ pub fn run(remove: bool) {
             CreateWindowExW(0, w!("BUTTON"), text, WS_CHILD | WS_TABSTOP | style as u32, 0, 0, 0, 0, window, id as HMENU, instance, null())
         };
         let checks = [
-            button(w!("Acceso directo en el escritorio"), BS_AUTOCHECKBOX, DESKTOP),
-            button(w!("Mostrar «Abrir en Rastro» en el menú de las carpetas"), BS_AUTOCHECKBOX, MENU),
+            button(w!("Crear un acceso directo en el escritorio"), BS_AUTOCHECKBOX, DESKTOP),
+            button(w!("Añadir «Abrir en Rastro» al menú contextual"), BS_AUTOCHECKBOX, MENU),
         ];
         let options = install::options();
         for (check, on) in checks.iter().zip([options.desktop, options.menu]) {
@@ -159,8 +159,8 @@ impl Setup {
             let text = ["Segoe UI Variable Text", "Segoe UI"];
             let font = |size, faces: &[&str]| style::font(self.window, self.px(size), faces);
             let old = self.fonts.replace(Fonts {
-                name: font(34, &["Segoe UI Semibold"]),
-                lead: font(20, &["Segoe UI Semibold"]),
+                name: font(36, &["Segoe UI Semibold"]),
+                lead: font(22, &["Segoe UI Semibold"]),
                 text: font(14, &text),
                 glyph: font(12, &["Segoe Fluent Icons", "Segoe MDL2 Assets"]),
             });
@@ -173,7 +173,7 @@ impl Setup {
                 SetWindowPos(control, null_mut(), self.px(x), self.px(y), self.px(w), self.px(h), SWP_NOZORDER | SWP_NOACTIVATE);
             };
             for (i, check) in self.checks.iter().enumerate() {
-                place(*check, BAND + MARGIN - 4, 154 + i as i32 * 40, WIDTH - BAND - MARGIN * 2 + 8, 36);
+                place(*check, BAND + MARGIN - 4, 165 + i as i32 * 43, WIDTH - BAND - MARGIN * 2 + 8, 36);
             }
             place(self.accept, WIDTH - MARGIN - 140, HEIGHT - 66, 140, 40);
             place(self.cancel, WIDTH - MARGIN - 140 - 10 - 110, HEIGHT - 66, 110, 40);
@@ -186,12 +186,12 @@ impl Setup {
         match self.page.get() {
             Page::Install => {
                 let (lead, accept) = match &self.before {
-                    None => ("Listo para instalar".into(), "Instalar"),
+                    None => ("Instalar Rastro".into(), "Instalar"),
                     Some(v) if v == VERSION => (format!("Rastro {v} ya está instalado"), "Reinstalar"),
                     Some(v) if newer(VERSION, v) => (format!("Se actualizará Rastro {v} a la {VERSION}"), "Actualizar"),
                     Some(v) => (format!("Tienes una versión más nueva: la {v}"), "Instalar esta"),
                 };
-                (lead, ["Se instalará solo para tu usuario en esta carpeta:".into(), home], accept, "Cancelar")
+                (lead, ["Carpeta de instalación para tu usuario".into(), home], accept, "Cancelar")
             }
             Page::Ask => (
                 "¿Abrir las carpetas con Rastro?".into(),
@@ -278,7 +278,12 @@ impl Setup {
             let mut all: RECT = zeroed();
             GetClientRect(self.window, &mut all);
             let band = RECT { right: self.px(BAND), ..all };
-            fill(dc, &band, NAVY);
+            let steps: i32 = 64;
+            for i in 0..steps {
+                let glow = (steps - (2 * i - steps).abs()) as u32;
+                let color = rgb(0x0C192E + ((glow / 8) << 16) + ((glow / 3) << 8) + glow / 2);
+                fill(dc, &RECT { top: all.bottom * i / steps, bottom: all.bottom * (i + 1) / steps, ..band }, color);
+            }
             fill(dc, &RECT { left: band.right, ..all }, t.bar);
 
             // Estelas afiladas detrás de la carpeta.
@@ -287,7 +292,7 @@ impl Setup {
                 (0, 112, 103, 3, rgb(0x26436B)), (16, 99, 120, 5, BLUE),
                 (0, 100, 134, 7, rgb(0x175FA7)), (0, 85, 150, 4, rgb(0x55BDFF)),
                 (20, 98, 165, 5, BLUE), (0, 90, 181, 2, rgb(0x26436B)),
-                (182, 238, 94, 2, rgb(0x26436B)), (202, 238, 168, 3, rgb(0x26436B)),
+                (0, 64, 198, 3, rgb(0x26436B)),
             ] {
                 let points = [(x, y + 8), (end, y), (end, y + h)].map(|(x, y)| POINT { x: self.px(x), y: self.px(y) });
                 let brush = CreateSolidBrush(color);
@@ -298,17 +303,17 @@ impl Setup {
             }
             SelectObject(dc, pen);
             let side = self.px(136);
-            DrawIconEx(dc, self.px(51), self.px(72), self.icon.get(), side, side, 0, null_mut(), DI_NORMAL);
+            DrawIconEx(dc, self.px(51), self.px(84), self.icon.get(), side, side, 0, null_mut(), DI_NORMAL);
             let label = |y, h| RECT { top: self.px(y), bottom: self.px(y + h), ..band };
-            draw(dc, fonts.name, PAPER, "Rastro", label(209, 48), DT_CENTER);
-            draw(dc, fonts.text, PALE, &format!("Versión {VERSION}"), label(261, 22), DT_CENTER);
+            draw(dc, fonts.name, PAPER, "Rastro", label(216, 48), DT_CENTER);
+            draw(dc, fonts.text, PALE, &format!("Versión {VERSION}"), label(268, 22), DT_CENTER);
             let line = |y: i32, height: i32| RECT { left: self.px(BAND + MARGIN), top: self.px(y), right: all.right - self.px(MARGIN), bottom: self.px(y + height) };
-            fill(dc, &line(HEIGHT - 84, 1), t.hot);
+            fill(dc, &line(HEIGHT - 88, 1), t.line);
 
             let (lead, [first, second], ..) = self.words();
-            draw(dc, fonts.lead, t.text, &lead, line(40, 32), DT_END_ELLIPSIS);
-            draw(dc, fonts.text, t.quiet, &first, line(84, 22), DT_END_ELLIPSIS);
-            draw(dc, fonts.text, t.quiet, &second, line(108, 22), if self.page.get() == Page::Install { DT_PATH_ELLIPSIS } else { DT_END_ELLIPSIS });
+            draw(dc, fonts.lead, t.text, &lead, line(38, 34), DT_END_ELLIPSIS);
+            draw(dc, fonts.text, t.quiet, &first, line(82, 22), DT_END_ELLIPSIS);
+            draw(dc, fonts.text, t.text, &second, line(109, 22), if self.page.get() == Page::Install { DT_PATH_ELLIPSIS } else { DT_END_ELLIPSIS });
             draw(dc, fonts.text, t.text, &self.problem.borrow(), line(HEIGHT - 118, 24), DT_END_ELLIPSIS);
             EndPaint(self.window, &paint);
         }
@@ -330,25 +335,25 @@ impl Setup {
             let (side, left) = (self.px(18), area.left + self.px(4));
             let top = (area.top + area.bottom - side) / 2;
             let square = RECT { left, top, right: left + side, bottom: top + side };
-            let back = if on { MARKER } else if is(CDIS_HOT) { t.hot } else { t.field };
-            round(dc, &square, self.px(4), back, if on { MARKER } else { t.quiet });
+            let back = if on && is(CDIS_HOT) { PRIMARY_HOT } else if on { PRIMARY } else if is(CDIS_HOT) { t.hot } else { t.field };
+            round(dc, &square, self.px(5), back, if on { PRIMARY } else { t.quiet });
             if on {
-                draw(dc, fonts.glyph, NAVY, "\u{E73E}", square, DT_CENTER);
+                draw(dc, fonts.glyph, PAPER, "\u{E73E}", square, DT_CENTER);
             }
             return draw(dc, fonts.text, t.text, &text, RECT { left: square.right + self.px(10), ..area }, DT_END_ELLIPSIS);
         }
         let main = button == self.accept;
         let back = match (main, is(CDIS_SELECTED), is(CDIS_HOT)) {
-            (true, true, _) => MARKER_PRESSED,
-            (true, _, true) => MARKER_HOT,
-            (true, ..) => MARKER,
+            (true, true, _) => PRIMARY_PRESSED,
+            (true, _, true) => PRIMARY_HOT,
+            (true, ..) => PRIMARY,
             (_, true, _) => t.pressed,
             (_, _, true) => t.hot,
             _ => t.field,
         };
         let border = if focus { t.text } else if main { back } else { t.line };
-        round(dc, &area, self.px(4), back, border);
-        draw(dc, fonts.text, if main { NAVY } else { t.text }, &text, area, DT_CENTER);
+        round(dc, &area, self.px(9), back, border);
+        draw(dc, fonts.text, if main { PAPER } else { t.text }, &text, area, DT_CENTER);
     }
 }
 

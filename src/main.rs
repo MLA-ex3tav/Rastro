@@ -1,28 +1,36 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod archive;
 mod copier;
 mod copy;
 mod document;
 mod drop;
 mod feed;
+mod filter;
 mod folder;
 mod index;
 mod measure;
+mod media;
 mod pdf;
 mod picture;
 mod office;
 mod preview;
 mod install;
+mod raster;
 mod reader;
 mod rename;
 mod settings;
 mod setup;
 mod shell;
 mod style;
+mod undo;
 mod update;
+mod vector;
 mod window;
 mod wire;
+#[cfg(test)]
+mod perf;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -38,10 +46,17 @@ fn main() {
     {
         std::process::exit(pdf::run());
     }
+    if let [_, flag] = args.as_slice()
+        && matches!(flag.as_str(), "--draw" | "--list" | "--unpack")
+    {
+        std::process::exit(if flag == "--draw" { vector::run() } else { archive::run(flag == "--unpack") });
+    }
     let words: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
     match words.as_slice() {
         ["--copy"] => copier::run(false),
         ["--copy", "--pending"] => copier::run(true),
+        // Al actualizarse, vuelve con las mismas pestañas.
+        ["--resume"] => window::run(None, true),
         ["--install"] => setup::run(false),
         ["--uninstall"] => setup::run(true),
         ["--install", "--silent"] => {
@@ -54,7 +69,7 @@ fn main() {
         }
         // El instalador publicado es este mismo programa con otro nombre.
         [] if is_installer() => setup::run(false),
-        words => window::run(words.first().copied()),
+        words => window::run(words.first().copied(), false),
     }
 }
 

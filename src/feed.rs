@@ -121,23 +121,23 @@ pub fn walk(root: &Path, index: &RwLock<Index>) {
     index.write().unwrap().open_volume(&text);
     let next = std::sync::atomic::AtomicU64::new(100);
     let mut level = vec![(root.to_path_buf(), 5u64)];
+    // Aparte de los hilos que buscan: así se puede buscar mientras se lee.
+    let hands = rayon::ThreadPoolBuilder::new().num_threads(rayon::current_num_threads().div_ceil(2)).build().unwrap();
     while !level.is_empty() {
-        let read: Vec<_> = level
-            .par_iter()
-            .map(|(folder, parent)| {
-                let (mut records, mut below) = (Vec::new(), Vec::new());
-                for item in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-                    let Ok(kind) = item.file_type() else { continue };
-                    let id = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let name = item.file_name().to_string_lossy().into_owned();
-                    if kind.is_dir() {
-                        below.push((item.path(), id));
-                    }
-                    records.push(Change::Upsert { id, parent: *parent, dir: kind.is_dir(), name });
+        let look = |(folder, parent): &(std::path::PathBuf, u64)| {
+            let (mut records, mut below) = (Vec::new(), Vec::new());
+            for item in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+                let Ok(kind) = item.file_type() else { continue };
+                let id = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let name = item.file_name().to_string_lossy().into_owned();
+                if kind.is_dir() {
+                    below.push((item.path(), id));
                 }
-                (records, below)
-            })
-            .collect();
+                records.push(Change::Upsert { id, parent: *parent, dir: kind.is_dir(), name });
+            }
+            (records, below)
+        };
+        let read: Vec<_> = hands.install(|| level.par_iter().map(look).collect());
         // Fuera de rayon: una búsqueda tiene el índice mientras espera a esos mismos hilos.
         level = Vec::new();
         for (records, below) in read {

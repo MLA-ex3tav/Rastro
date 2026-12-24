@@ -2,6 +2,7 @@
 //!
 //! Los archivos pueden venir de cualquiera: todo lo que se lee tiene un tope.
 
+mod prose;
 mod sheet;
 mod slides;
 mod word;
@@ -21,7 +22,8 @@ use crate::{
     style::rgb,
 };
 
-pub use sheet::{listing, table};
+pub use prose::{fiction, markdown};
+pub use sheet::{contents, listing, table};
 
 /// Lo más que puede ocupar una pieza ya descomprimida, y todas juntas.
 const PART: u64 = 96 << 20;
@@ -35,6 +37,8 @@ pub fn open(path: &str, extension: &str) -> Option<Document> {
         "docx" | "docm" | "dotx" | "dotm" => word::read,
         "xlsx" | "xlsm" | "xltx" | "xltm" => sheet::read,
         "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm" => slides::read,
+        "epub" => prose::epub,
+        "odt" | "ott" | "ods" | "ots" | "odp" | "otp" => prose::libre,
         _ => return None,
     };
     read(&mut Package::open(path)?).filter(|d| !d.pages.is_empty())

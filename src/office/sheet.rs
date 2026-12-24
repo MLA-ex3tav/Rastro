@@ -10,8 +10,8 @@ use crate::{
     style::{self, rgb},
 };
 
-const ROWS: usize = 2000;
-const COLUMNS: usize = 100;
+pub const ROWS: usize = 2000;
+pub const COLUMNS: usize = 100;
 const SHEETS: usize = 40;
 const HEAD: f32 = 22.0;
 const SIDE: f32 = 46.0;
@@ -551,15 +551,40 @@ pub fn listing(path: &str) -> Option<Document> {
         let [size, packed] = sizes;
         rows.push(vec![file.name().map(|n| n.into_owned()).unwrap_or_default(), size, packed, when]);
     }
-    let summary = if count == 1 { "1 elemento".to_owned() } else { format!("{} elementos", style::thousands(count)) };
-    Some(simple("Contenido", rows, count >= ROWS, &summary, 1))
+    Some(contents(rows, count, false))
+}
+
+/// La lista de lo que hay en un archivo comprimido. La primera fila son los títulos.
+pub fn contents(mut rows: Vec<Vec<String>>, count: usize, cut: bool) -> Document {
+    rows.truncate(ROWS);
+    let summary = match count {
+        1 => "1 elemento".to_owned(),
+        n if cut => format!("más de {} elementos", style::thousands(n)),
+        n => format!("{} elementos", style::thousands(n)),
+    };
+    simple("Contenido", rows, cut || count >= ROWS, &summary, 1)
 }
 
 fn simple(title: &str, rows: Vec<Vec<String>>, cut: bool, summary: &str, bold: usize) -> Document {
-    let m = Measure::new();
+    let summary = if summary.is_empty() { format!("{} filas", style::thousands(rows.len())) } else { summary.to_owned() };
+    let looks = both_looks();
+    draw_grids(vec![grid_of(&looks, title, rows, cut, bold)], &looks, summary)
+}
+
+/// Varias hojas sin formato, cada una con su nombre y si está cortada.
+pub fn several(sheets: Vec<(String, Vec<Vec<String>>, bool)>, summary: &str) -> Document {
+    let looks = both_looks();
+    draw_grids(sheets.into_iter().map(|(name, rows, cut)| grid_of(&looks, &name, rows, cut, 0)).collect(), &looks, summary.to_owned())
+}
+
+fn both_looks() -> [Look; 2] {
     let mut heading = plain();
     heading.style.face.bold = true;
-    let looks = [plain(), heading];
+    [plain(), heading]
+}
+
+fn grid_of(looks: &[Look; 2], title: &str, rows: Vec<Vec<String>>, cut: bool, bold: usize) -> Grid {
+    let m = Measure::new();
     let mut grid = Grid { title: title.into(), rows: rows.len(), cut, ..Grid::default() };
     for (r, row) in rows.into_iter().enumerate() {
         for (c, text) in row.into_iter().enumerate().take(COLUMNS) {
@@ -578,8 +603,7 @@ fn simple(title: &str, rows: Vec<Vec<String>>, cut: bool, summary: &str, bold: u
             grid.cells.insert((r, c), Cell { text, right, look });
         }
     }
-    let summary = if summary.is_empty() { format!("{} filas", style::thousands(grid.rows)) } else { summary.to_owned() };
-    draw_grids(vec![grid], &looks, summary)
+    grid
 }
 
 #[cfg(test)]

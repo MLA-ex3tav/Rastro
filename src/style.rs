@@ -351,6 +351,36 @@ impl Bitmap {
     }
 }
 
+/// Una foto y sus copias a la mitad, al cuarto…: reducir una enorme cada vez que se pinta sería lento.
+pub struct Photo(Vec<Bitmap>);
+
+// Los mapas de bits de Windows valen en cualquier hilo del proceso, y cada uno lo usa solo quien lo tiene.
+unsafe impl Send for Photo {}
+
+impl Photo {
+    pub fn new(picture: Picture) -> Option<Photo> {
+        let mut levels = vec![Bitmap::new(&picture)?];
+        let mut last = picture;
+        while last.width.min(last.height) > 400 {
+            last = last.half();
+            levels.extend(Bitmap::new(&last));
+        }
+        Some(Photo(levels))
+    }
+
+    pub fn size(&self) -> (f64, f64) {
+        (self.0[0].width as f64, self.0[0].height as f64)
+    }
+
+    /// `scale` es sobre la foto entera.
+    pub fn stretch(&self, dc: HDC, x: f64, y: f64, scale: f64) {
+        let whole = self.0[0].width as f64;
+        // La más pequeña que no haya que ampliar.
+        let level = self.0.iter().rev().find(|l| l.width as f64 >= whole * scale).unwrap_or(&self.0[0]);
+        level.stretch(dc, x, y, scale * whole / level.width as f64);
+    }
+}
+
 /// Los colores de cada control: barras de desplazamiento, selección y cabeceras.
 pub fn dress(control: HWND, dark: bool, name: (windows_sys::core::PCWSTR, windows_sys::core::PCWSTR)) {
     unsafe { SetWindowTheme(control, if dark { name.0 } else { name.1 }, null()) };
@@ -383,14 +413,19 @@ pub fn short_size(bytes: u64) -> String {
 }
 
 /// Fecha y hora con el formato regional de la persona.
-pub fn date(ticks: u64) -> String {
+pub fn local_time(ticks: u64) -> Option<SYSTEMTIME> {
     let time = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
-    let (mut day, mut hour) = ([0u16; 40], [0u16; 40]);
     unsafe {
         let (mut utc, mut local): (SYSTEMTIME, SYSTEMTIME) = (zeroed(), zeroed());
-        if ticks == 0 || FileTimeToSystemTime(&time, &mut utc) == 0 || SystemTimeToTzSpecificLocalTime(null(), &utc, &mut local) == 0 {
-            return String::new();
-        }
+        let known = ticks != 0 && FileTimeToSystemTime(&time, &mut utc) != 0 && SystemTimeToTzSpecificLocalTime(null(), &utc, &mut local) != 0;
+        known.then_some(local)
+    }
+}
+
+pub fn date(ticks: u64) -> String {
+    let Some(local) = local_time(ticks) else { return String::new() };
+    let (mut day, mut hour) = ([0u16; 40], [0u16; 40]);
+    unsafe {
         GetDateFormatEx(null(), DATE_SHORTDATE, &local, null(), day.as_mut_ptr(), 40, null());
         GetTimeFormatEx(null(), TIME_NOSECONDS, &local, null(), hour.as_mut_ptr(), 40);
     }

@@ -1,6 +1,6 @@
 //! Soltar archivos sobre una lista. Windows decide si es copiar o mover; copiar lo hace el motor propio.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 
 use windows::Win32::{
     Foundation::{HWND, POINTL},
@@ -20,7 +20,7 @@ struct Target {
     list: HWND,
     pane: usize,
     /// Dibuja lo que se arrastra bajo el ratón.
-    picture: Option<IDropTargetHelper>,
+    picture: OnceCell<Option<IDropTargetHelper>>,
     held: RefCell<Held>,
 }
 
@@ -35,13 +35,17 @@ struct Held {
 pub fn accept(list: isize, pane: usize) {
     unsafe {
         let list = HWND(list as _);
-        let picture = CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_ALL).ok();
-        let target: IDropTarget = Target { list, pane, picture, held: RefCell::default() }.into();
+        let target: IDropTarget = Target { list, pane, picture: OnceCell::new(), held: RefCell::default() }.into();
         let _ = RegisterDragDrop(list, &target);
     }
 }
 
 impl Target {
+    /// Tarda en crearse, y la mayoría de las veces no se arrastra nada: solo cuando hace falta.
+    fn picture(&self) -> Option<&IDropTargetHelper> {
+        self.picture.get_or_init(|| unsafe { CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_ALL) }.ok()).as_ref()
+    }
+
     /// Pasa el arrastre a la carpeta que haya debajo y devuelve lo que ocurriría al soltar.
     fn over(&self, keys: MODIFIERKEYS_FLAGS, at: &POINTL, offered: DROPEFFECT) -> DROPEFFECT {
         let folder = window::drop_folder(self.pane, at.x, at.y, keys.0);
@@ -84,7 +88,7 @@ impl IDropTarget_Impl for Target_Impl {
         self.held.borrow_mut().data = data.cloned();
         unsafe {
             *effect = self.over(keys, at, *effect);
-            if let (Some(picture), Some(data)) = (&self.picture, data.as_ref()) {
+            if let (Some(picture), Some(data)) = (self.picture(), data.as_ref()) {
                 let _ = picture.DragEnter(self.list, data, &windows::Win32::Foundation::POINT { x: at.x, y: at.y }, *effect);
             }
         }
@@ -94,7 +98,7 @@ impl IDropTarget_Impl for Target_Impl {
     fn DragOver(&self, keys: MODIFIERKEYS_FLAGS, at: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
         unsafe {
             *effect = self.over(keys, at, *effect);
-            if let Some(picture) = &self.picture {
+            if let Some(picture) = self.picture() {
                 let _ = picture.DragOver(&windows::Win32::Foundation::POINT { x: at.x, y: at.y }, *effect);
             }
         }
@@ -105,7 +109,7 @@ impl IDropTarget_Impl for Target_Impl {
         self.leave();
         self.held.borrow_mut().data = None;
         window::drop_over(self.pane);
-        if let Some(picture) = &self.picture {
+        if let Some(picture) = self.picture() {
             let _ = unsafe { picture.DragLeave() };
         }
         Ok(())
@@ -114,7 +118,7 @@ impl IDropTarget_Impl for Target_Impl {
     fn Drop(&self, data: Ref<IDataObject>, keys: MODIFIERKEYS_FLAGS, at: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
         let Some(data) = data.as_ref() else { return Ok(()) };
         unsafe {
-            if let Some(picture) = &self.picture {
+            if let Some(picture) = self.picture() {
                 let _ = picture.Drop(data, &windows::Win32::Foundation::POINT { x: at.x, y: at.y }, *effect);
             }
             let wanted = self.over(keys, at, *effect);

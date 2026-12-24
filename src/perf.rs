@@ -1,0 +1,443 @@
+//! Pruebas de rendimiento reproducibles y autolimpiables.
+//!
+//! Se compilan solo en modo test (`#[cfg(test)]`), así que no añaden ni un byte al ejecutable final.
+//! Para ejecutarlas:
+//!   cargo test --release perf:: -- --ignored --nocapture --test-threads=1
+
+use std::{
+    collections::HashSet,
+    fs::{self, OpenOptions},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::atomic::AtomicBool,
+    time::Instant,
+};
+
+use rayon::prelude::*;
+
+use crate::{
+    copy::{Job, Order, Phase},
+    filter::Filter,
+    folder::{self, Key, Row},
+    index::Index,
+    measure::{self, Known},
+    picture::Picture,
+};
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("rastro-perf-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+
+    fn join(&self, rel: &str) -> PathBuf {
+        self.path.join(rel)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn escape_json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn emit(name: &str, label: &str, kind: &str, mut samples_ms: Vec<f64>, detail: &str) {
+    assert!(!samples_ms.is_empty());
+    samples_ms.sort_by(|a, b| a.total_cmp(b));
+    let n = samples_ms.len();
+    let min_ms = samples_ms[0];
+    let median_ms = if n % 2 == 1 {
+        samples_ms[n / 2]
+    } else {
+        (samples_ms[n / 2 - 1] + samples_ms[n / 2]) / 2.0
+    };
+    let mean_ms = samples_ms.iter().sum::<f64>() / n as f64;
+
+    let json = format!(
+        r#"{{"name":"{}","label":"{}","kind":"{}","median_ms":{:.3},"min_ms":{:.3},"mean_ms":{:.3},"iterations":{},"detail":"{}"}}"#,
+        escape_json(name),
+        escape_json(label),
+        escape_json(kind),
+        median_ms,
+        min_ms,
+        mean_ms,
+        n,
+        escape_json(detail),
+    );
+    println!("PERF_JSON:{json}");
+
+    if let Ok(path) = std::env::var("RASTRO_PERF_OUT")
+        && !path.is_empty()
+    {
+        if let Some(parent) = Path::new(&path).parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = writeln!(file, "{json}");
+        }
+    }
+}
+
+fn bench(name: &str, label: &str, kind: &str, warmup: usize, iterations: usize, detail: &str, mut f: impl FnMut()) {
+    for _ in 0..warmup {
+        f();
+    }
+    let mut samples = Vec::with_capacity(iterations);
+    for _ in 0..iterations {
+        let start = Instant::now();
+        f();
+        samples.push(start.elapsed().as_secs_f64() * 1000.0);
+    }
+    emit(name, label, kind, samples, detail);
+}
+
+fn build_synthetic_index(total: usize) -> Index {
+    const ROOT: u64 = 0x0005_0000_0000_0005;
+    let mut ix = Index::default();
+    let vol = ix.open_volume("C:\\");
+    let folders = 200u64;
+    for d in 1..=folders {
+        ix.upsert(vol, 100 + d, ROOT, true, &format!("Proyecto_{d:03}"));
+    }
+    let exts = ["pdf", "jpg", "mp4", "docx", "txt", "zip", "rs", "png", "mp3", "xlsx"];
+    let stems = ["informe", "factura", "foto", "respaldo", "presupuesto", "contrato", "video", "nota", "archivo", "datos"];
+    for i in 0..total {
+        let parent = 100 + ((i as u64 % folders) + 1);
+        let stem = stems[i % stems.len()];
+        let ext = exts[(i / 7) % exts.len()];
+        let year = 2020 + (i % 7);
+        let name = format!("{stem}_{year}_{i:06}.{ext}");
+        ix.upsert(vol, 1000 + i as u64, parent, false, &name);
+    }
+    ix
+}
+
+fn synthetic_bytes(len: usize, seed: usize) -> Vec<u8> {
+    (0..len).map(|i| ((i.wrapping_mul(31) ^ (i >> 9) ^ seed) & 0xFF) as u8).collect()
+}
+
+fn run_job(order: Order, jobs_dir: &Path) {
+    order.save(jobs_dir).unwrap();
+    let job = Job::new(order, jobs_dir.to_path_buf());
+    job.run();
+    assert_eq!(*job.phase.lock().unwrap(), Phase::Done);
+    assert!(job.failures.into_inner().unwrap().is_empty());
+}
+
+#[test]
+#[ignore]
+fn folder_read_5000() {
+    let tmp = TempDir::new("folder-read");
+    for i in 0..5_000 {
+        let p = tmp.join(&format!("archivo_{i:04}.txt"));
+        fs::write(&p, b"rastro").unwrap();
+    }
+    let dir = tmp.path.to_string_lossy().into_owned();
+    bench("folder_read_5000", "Leer carpeta (5.000 archivos)", "io", 1, 5, "5.000 archivos", || {
+        let rows = folder::read(&dir, false).unwrap();
+        assert_eq!(rows.len(), 5_000);
+    });
+}
+
+#[test]
+#[ignore]
+fn folder_sort_5000() {
+    let base: Vec<Row> = (0..5_000u32)
+        .map(|i| Row {
+            name: format!("foto_{}.jpg", (i.wrapping_mul(2654435761)) % 50_000),
+            folder: "C:\\Datos\\".into(),
+            dir: i % 25 == 0,
+            size: Some((i as u64) * 1024),
+            modified: Some(133_000_000_000_000_000 + i as u64),
+            seq: i,
+            ..Default::default()
+        })
+        .collect();
+    bench("folder_sort_5000", "Orden natural (5.000 filas)", "cpu", 1, 7, "5.000 filas por nombre", || {
+        let mut rows = base.clone();
+        folder::sort(&mut rows, Key::Name, false);
+        assert_eq!(rows.len(), 5_000);
+    });
+}
+
+#[test]
+#[ignore]
+fn index_build_100k() {
+    const ROOT: u64 = 0x0005_0000_0000_0005;
+    let folders = 200u64;
+    let folder_names: Vec<String> = (1..=folders).map(|d| format!("Proyecto_{d:03}")).collect();
+    let exts = ["pdf", "jpg", "mp4", "docx", "txt", "zip", "rs", "png", "mp3", "xlsx"];
+    let stems = ["informe", "factura", "foto", "respaldo", "presupuesto", "contrato", "video", "nota", "archivo", "datos"];
+    let items: Vec<(u64, u64, String)> = (0..100_000usize)
+        .map(|i| {
+            let parent = 100 + ((i as u64 % folders) + 1);
+            let stem = stems[i % stems.len()];
+            let ext = exts[(i / 7) % exts.len()];
+            let year = 2020 + (i % 7);
+            (1000 + i as u64, parent, format!("{stem}_{year}_{i:06}.{ext}"))
+        })
+        .collect();
+    bench("index_build_100k", "Construir índice (100k entradas)", "cpu", 1, 5, "100.000 entradas", || {
+        let mut ix = Index::default();
+        let vol = ix.open_volume("C:\\");
+        for (d, name) in folder_names.iter().enumerate() {
+            ix.upsert(vol, 101 + d as u64, ROOT, true, name);
+        }
+        for (id, parent, name) in &items {
+            ix.upsert(vol, *id, *parent, false, name);
+        }
+        assert!(ix.len() >= 100_000);
+    });
+}
+
+#[test]
+#[ignore]
+fn index_search_100k() {
+    let ix = build_synthetic_index(100_000);
+    bench("index_search_100k", "Buscar en índice (100k entradas)", "cpu", 2, 15, "consulta multipalabra", || {
+        let found = ix.search("informe 2026", 100);
+        assert!(found.total > 0);
+    });
+}
+
+#[test]
+#[ignore]
+fn index_filter_gather_100k() {
+    let ix = build_synthetic_index(100_000);
+    let filter = Filter::parse("informe tipo:documentos");
+    bench("index_filter_gather_100k", "Buscar con filtro (100k entradas)", "cpu", 1, 9, "tipo:documentos", || {
+        let groups = ix.gather("", &filter.words, &|name, dir| filter.accepts(name, dir)).unwrap();
+        assert!(!groups.is_empty());
+    });
+}
+
+#[test]
+#[ignore]
+fn copy_small_1000() {
+    let tmp = TempDir::new("copy-small");
+    let src = tmp.join("src");
+    let jobs = tmp.join("jobs");
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&jobs).unwrap();
+    let payload = synthetic_bytes(4096, 17);
+    for i in 0..1_000 {
+        fs::write(src.join(format!("f_{i:04}.bin")), &payload).unwrap();
+    }
+    let sources = vec![src.to_string_lossy().into_owned()];
+
+    let mut samples = Vec::new();
+    for run in 0..6 {
+        let dst = tmp.join(&format!("dst_{run}"));
+        fs::create_dir_all(&dst).unwrap();
+        let order = Order::new(&dst.to_string_lossy(), &sources, false, false).unwrap();
+        let start = Instant::now();
+        run_job(order, &jobs);
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        if run > 0 {
+            samples.push(ms);
+        }
+        let _ = fs::remove_dir_all(&dst);
+    }
+    emit("copy_small_1000", "Copiar 1.000 archivos pequeños", "io", samples, "1.000 x 4 KB");
+}
+
+#[test]
+#[ignore]
+fn copy_large_32mb() {
+    let tmp = TempDir::new("copy-large");
+    let src = tmp.join("grande.bin");
+    let jobs = tmp.join("jobs");
+    fs::create_dir_all(&jobs).unwrap();
+    fs::write(&src, synthetic_bytes(32 << 20, 42)).unwrap();
+    let sources = vec![src.to_string_lossy().into_owned()];
+
+    let mut samples = Vec::new();
+    for run in 0..6 {
+        let dst = tmp.join(&format!("dst_{run}"));
+        fs::create_dir_all(&dst).unwrap();
+        let order = Order::new(&dst.to_string_lossy(), &sources, false, false).unwrap();
+        let start = Instant::now();
+        run_job(order, &jobs);
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        if run > 0 {
+            samples.push(ms);
+        }
+        let _ = fs::remove_dir_all(&dst);
+    }
+    emit("copy_large_32mb", "Copiar archivo grande (32 MB)", "io", samples, "32 MB");
+}
+
+#[test]
+#[ignore]
+fn pack_zip_500() {
+    let tmp = TempDir::new("pack-zip");
+    let src = tmp.join("carpeta");
+    let jobs = tmp.join("jobs");
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&jobs).unwrap();
+    let text = "Linea de prueba de Rastro para compresion ZIP.\n".repeat(128);
+    for i in 0..500 {
+        fs::write(src.join(format!("doc_{i:04}.txt")), &text).unwrap();
+    }
+    let sources = vec![src.to_string_lossy().into_owned()];
+
+    let mut samples = Vec::new();
+    for run in 0..6 {
+        let out_dir = tmp.join(&format!("out_{run}"));
+        fs::create_dir_all(&out_dir).unwrap();
+        let order = Order::pack(&sources, &out_dir.to_string_lossy()).unwrap();
+        let start = Instant::now();
+        run_job(order, &jobs);
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        if run > 0 {
+            samples.push(ms);
+        }
+        let _ = fs::remove_dir_all(&out_dir);
+    }
+    emit("pack_zip_500", "Comprimir ZIP (500 archivos)", "io", samples, "500 archivos de texto");
+}
+
+#[test]
+#[ignore]
+fn unpack_zip_500() {
+    let tmp = TempDir::new("unpack-zip");
+    let src = tmp.join("carpeta");
+    let jobs = tmp.join("jobs");
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&jobs).unwrap();
+    let text = "Linea de prueba de Rastro para extraccion ZIP.\n".repeat(128);
+    for i in 0..500 {
+        fs::write(src.join(format!("doc_{i:04}.txt")), &text).unwrap();
+    }
+    let sources = vec![src.to_string_lossy().into_owned()];
+    let pack_order = Order::pack(&sources, &tmp.path.to_string_lossy()).unwrap();
+    let zip_path = PathBuf::from(&pack_order.to);
+    run_job(pack_order, &jobs);
+
+    let mut samples = Vec::new();
+    for run in 0..6 {
+        let out_dir = tmp.join(&format!("out_{run}"));
+        fs::create_dir_all(&out_dir).unwrap();
+        let start = Instant::now();
+        let file = fs::File::open(&zip_path).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let mut made = HashSet::new();
+        let mut files: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(archive.len());
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).unwrap();
+            let Some(rel) = entry.enclosed_name() else { continue };
+            let target = out_dir.join(rel);
+            if entry.is_dir() {
+                if made.insert(target.clone()) {
+                    fs::create_dir_all(&target).unwrap();
+                }
+            } else {
+                if let Some(parent) = target.parent()
+                    && made.insert(parent.to_path_buf())
+                {
+                    fs::create_dir_all(parent).unwrap();
+                }
+                let mut buf = Vec::with_capacity(entry.size() as usize);
+                entry.read_to_end(&mut buf).unwrap();
+                files.push((target, buf));
+            }
+        }
+        assert_eq!(files.len(), 500);
+        files.par_iter().for_each(|(target, buf)| {
+            fs::write(target, buf).unwrap();
+        });
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        if run > 0 {
+            samples.push(ms);
+        }
+        let _ = fs::remove_dir_all(&out_dir);
+    }
+    emit("unpack_zip_500", "Extraer ZIP (500 archivos)", "io", samples, "500 archivos");
+}
+
+#[test]
+#[ignore]
+fn measure_sizes_1000() {
+    let tmp = TempDir::new("measure-sizes");
+    let payload = synthetic_bytes(2048, 9);
+    for d in 0..10 {
+        let sub = tmp.join(&format!("sub_{d:02}"));
+        fs::create_dir_all(&sub).unwrap();
+        for f in 0..100 {
+            fs::write(sub.join(format!("f_{f:03}.dat")), &payload).unwrap();
+        }
+    }
+    let dir = tmp.path.to_string_lossy().into_owned();
+    let base_rows = folder::read(&dir, false).unwrap();
+
+    bench("measure_sizes_1000", "Medir espacio (1.000 archivos)", "io", 1, 5, "10 carpetas, 1.000 archivos", || {
+        let mut rows = base_rows.clone();
+        let known = Known::default();
+        let stop = AtomicBool::new(false);
+        measure::sizes(&mut rows, true, &known, &stop, |_, _| {});
+        assert!(rows.iter().all(|r| r.size.unwrap_or(0) > 0));
+    });
+}
+
+#[test]
+#[ignore]
+fn measure_twins_200() {
+    let tmp = TempDir::new("measure-twins");
+    for i in 0..50 {
+        let data = synthetic_bytes(32 << 10, i + 1);
+        for copy in 0..4 {
+            fs::write(tmp.join(&format!("g{i:02}_c{copy}.bin")), &data).unwrap();
+        }
+    }
+    let dir = tmp.path.to_string_lossy().into_owned();
+    bench("measure_twins_200", "Buscar duplicados (200 archivos)", "io", 1, 5, "50 grupos x 4 x 32 KB", || {
+        let stop = AtomicBool::new(false);
+        let mut found = 0usize;
+        measure::twins(&dir, false, &stop, |rows, _| {
+            found = rows.len();
+        });
+        assert_eq!(found, 200);
+    });
+}
+
+#[test]
+#[ignore]
+fn picture_half_4k() {
+    let width = 3840usize;
+    let height = 2160usize;
+    let pixels: Vec<u32> = (0..width * height)
+        .map(|i| {
+            let a = if i % 5 == 0 { 180u32 } else { 255u32 };
+            (a << 24) | (((i * 13) as u32 & 0xFF) << 16) | (((i * 29) as u32 & 0xFF) << 8) | ((i * 7) as u32 & 0xFF)
+        })
+        .collect();
+    let pic = Picture { width, height, pixels, original: (width as u32, height as u32) };
+
+    bench("picture_half_4k", "Reducir y aplanar imagen 4K", "cpu", 1, 7, "3840x2160 -> 1920x1080", || {
+        let mut small = pic.half();
+        small.flatten(0x20_2020);
+        assert_eq!(small.width, 1920);
+        assert_eq!(small.height, 1080);
+    });
+}

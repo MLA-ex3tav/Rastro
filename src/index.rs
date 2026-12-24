@@ -5,8 +5,8 @@ use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
-const CHUNK: usize = 32_768;
-const KEEP_PER_CHUNK: usize = 400;
+const CHUNK: usize = 8_192;
+const KEEP_PER_CHUNK: usize = 200;
 /// Número de registro del directorio raíz en cualquier volumen NTFS.
 const ROOT_RECORD: u64 = 5;
 
@@ -73,6 +73,16 @@ pub struct Hit {
     pub folder: String,
     pub dir: bool,
 }
+
+/// Lo encontrado en una carpeta: nombre, si es carpeta y cuánto se parece a lo buscado (menos es mejor).
+pub struct Group {
+    pub folder: String,
+    pub names: Vec<(String, bool, u32)>,
+    pub noise: u32,
+}
+
+/// Lo que pesa estar en la papelera.
+const BIN: u32 = 20_000;
 
 /// Parte del índice en la que se busca.
 #[derive(Clone, Copy)]
@@ -250,6 +260,48 @@ impl Index {
         Some(self.find(self.scope(folder)?, query, limit))
     }
 
+    /// Todo lo que contiene las palabras y además pasa `accepts` (nombre ya normalizado, y si es carpeta), por carpetas.
+    /// Primero las carpetas donde la gente guarda sus cosas; la papelera no sale.
+    pub fn gather(&self, folder: &str, query: &str, accepts: &(dyn Fn(&[u8], bool) -> bool + Sync)) -> Option<Vec<Group>> {
+        let scope = self.scope(folder)?;
+        let words = words(query);
+        let whole = words.join(&b' ');
+        let finders: Vec<_> = words.iter().map(memmem::Finder::new).collect();
+        let found: Vec<(u32, u32)> = (0..self.entries.len() as u32)
+            .into_par_iter()
+            .with_min_len(4_096)
+            .filter_map(|at| {
+                let entry = &self.entries[at as usize];
+                if !entry.alive {
+                    return None;
+                }
+                let slot = entry.slot as usize;
+                let name = &self.folded[self.slots[slot].folded as usize..self.folded_end(slot)];
+                let fits = accepts(name, entry.dir) && finders.iter().all(|f| f.find(name).is_some()) && self.within(entry, scope);
+                fits.then(|| (at, if words.is_empty() { 0 } else { score(name, &whole, &words) }))
+            })
+            .collect();
+        let mut by_folder: FxHashMap<(u8, u64), Vec<(u32, u32)>> = FxHashMap::default();
+        for (at, score) in found {
+            let entry = &self.entries[at as usize];
+            by_folder.entry((entry.volume, entry.parent)).or_default().push((at, score));
+        }
+        let mut groups: Vec<Group> = by_folder
+            .into_par_iter()
+            .filter_map(|(_, all)| {
+                let folder = self.folder(&self.entries[all[0].0 as usize])?;
+                let noise = noise(&folder);
+                let names = all.into_iter().map(|(at, score)| {
+                    let entry = &self.entries[at as usize];
+                    (self.name(entry.slot).to_owned(), entry.dir, score)
+                });
+                (noise < BIN).then(|| Group { names: names.collect(), folder, noise })
+            })
+            .collect();
+        groups.par_sort_unstable_by(|a, b| (a.noise, &a.folder).cmp(&(b.noise, &b.folder)));
+        Some(groups)
+    }
+
     #[cfg(test)]
     pub fn search(&self, query: &str, limit: usize) -> Found {
         self.find(Scope::All, query, limit)
@@ -338,15 +390,19 @@ fn score(name: &[u8], whole: &[u8], words: &[Vec<u8>]) -> u32 {
     tier * 1_000 + name.len().min(999) as u32
 }
 
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    haystack.windows(needle_lower.len()).any(|w| w.eq_ignore_ascii_case(needle_lower))
+}
+
 /// Carpetas que casi nunca contienen lo que alguien busca a mano.
 fn noise(folder: &str) -> u32 {
-    let folder = folder.to_lowercase();
-    if folder.contains("\\$recycle.bin\\") {
-        return 20_000;
+    let bytes = folder.as_bytes();
+    if contains_ascii_ci(bytes, b"\\$recycle.bin\\") {
+        return BIN;
     }
-    const NOISY: [&str; 8] =
-        [":\\windows\\", "\\appdata\\", "\\programdata\\", "\\node_modules\\", "\\.git\\", "\\target\\", "\\$", "\\.cargo\\"];
-    if NOISY.iter().any(|n| folder.contains(n)) { 5_000 } else { 0 }
+    // Lo que empieza por punto lo guardan los programas para ellos.
+    const NOISY: [&[u8]; 7] = [b":\\windows\\", b"\\appdata\\", b"\\programdata\\", b"\\node_modules\\", b"\\target\\", b"\\$", b"\\."];
+    if NOISY.iter().any(|n| contains_ascii_ci(bytes, n)) { 5_000 } else { 0 }
 }
 
 #[cfg(test)]
@@ -365,6 +421,19 @@ mod tests {
         ix.upsert(c, 31, 30, false, "informe.txt");
         ix.upsert(c, 21, 10, false, "mi informe.txt");
         (ix, c)
+    }
+
+    #[test]
+    fn gathers_by_folder_without_words() {
+        let (ix, _) = sample();
+        let all = |folder: &str, query: &str| -> Vec<String> {
+            let groups = ix.gather(folder, query, &|name, dir| !dir && name.ends_with(b".txt")).unwrap();
+            groups.into_iter().flat_map(|g| g.names.into_iter().map(move |n| format!("{}{}", g.folder, n.0))).collect()
+        };
+        // Lo de Windows va al final.
+        assert_eq!(all("", ""), ["C:\\Trabajo\\mi informe.txt", "C:\\Windows\\informe.txt"]);
+        assert_eq!(all("C:\\Trabajo", ""), ["C:\\Trabajo\\mi informe.txt"]);
+        assert!(all("", "anual").is_empty() && ix.gather("D:\\x", "", &|_, _| true).is_none());
     }
 
     fn names(ix: &Index, q: &str) -> Vec<String> {

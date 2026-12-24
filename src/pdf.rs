@@ -52,10 +52,10 @@ pub enum Problem {
 }
 
 /// Mata al ayudante al soltarlo, aunque esté a medias.
-struct Leash(Mutex<Child>);
+pub struct Leash(Mutex<Child>);
 
 impl Leash {
-    fn cut(&self) {
+    pub fn cut(&self) {
         if let Ok(mut child) = self.0.lock() {
             let _ = child.kill();
             let _ = child.wait();
@@ -96,39 +96,84 @@ impl Drop for Requests {
     }
 }
 
-fn number(from: &mut impl Read) -> io::Result<u32> {
+/// Este mismo `.exe` haciendo un encargo aparte. Si tarda demasiado, se corta.
+pub struct Helper {
+    leash: Arc<Leash>,
+    pub input: ChildStdin,
+    pub output: ChildStdout,
+    done: Sender<()>,
+}
+
+/// Uno que recibe un archivo ya abierto como entrada.
+pub struct Listener<R = ChildStdout> {
+    pub leash: Arc<Leash>,
+    pub output: R,
+    _done: Sender<()>,
+}
+
+impl<R> Listener<R> {
+    pub fn map<S>(self, wrap: impl FnOnce(R) -> S) -> Listener<S> {
+        Listener { leash: self.leash, output: wrap(self.output), _done: self._done }
+    }
+}
+
+fn spawn(task: &str, input: Stdio) -> io::Result<(Child, ChildStdout)> {
+    let mut child = Command::new(std::env::current_exe()?)
+        .arg(task)
+        .stdin(input)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()?;
+    let output = child.stdout.take().unwrap();
+    Ok((child, output))
+}
+
+/// Un archivo que lo deje pensando no puede dejar esperando a los demás. Sin `patience`, hasta que alguien lo corte.
+fn hold(child: Child, patience: Option<Duration>) -> (Arc<Leash>, Sender<()>) {
+    let leash = Arc::new(Leash(Mutex::new(child)));
+    let (done, wait) = channel::<()>();
+    let Some(patience) = patience else { return (leash, done) };
+    let guard = Arc::downgrade(&leash);
+    thread::spawn(move || {
+        if wait.recv_timeout(patience) == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            && let Some(leash) = guard.upgrade()
+        {
+            leash.cut();
+        }
+    });
+    (leash, done)
+}
+
+impl Helper {
+    pub fn start(task: &str) -> io::Result<Helper> {
+        let (mut child, output) = spawn(task, Stdio::piped())?;
+        let input = child.stdin.take().unwrap();
+        let (leash, done) = hold(child, Some(PATIENCE));
+        Ok(Helper { leash, input, output, done })
+    }
+
+    pub fn with_input(task: &str, input: Stdio, patience: Option<Duration>) -> io::Result<Listener> {
+        let (child, output) = spawn(task, input)?;
+        let (leash, done) = hold(child, patience);
+        Ok(Listener { leash, output, _done: done })
+    }
+}
+
+pub fn number(from: &mut (impl Read + ?Sized)) -> io::Result<u32> {
     let mut four = [0; 4];
     from.read_exact(&mut four)?;
     Ok(u32::from_le_bytes(four))
 }
 
-fn say(to: &mut impl Write, n: u32) -> io::Result<()> {
+pub fn say(to: &mut impl Write, n: u32) -> io::Result<()> {
     to.write_all(&n.to_le_bytes())
 }
 
 impl Pdf {
     pub fn open(bytes: &[u8]) -> Result<Pdf, Problem> {
         let broken = |_| Problem::Broken;
-        let mut child = Command::new(std::env::current_exe().map_err(broken)?)
-            .arg("--pdf")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(broken)?;
-        let (mut input, mut output) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
-        let leash = Arc::new(Leash(Mutex::new(child)));
-        // Un archivo que lo deje pensando no puede dejar esperando a los demás.
-        let (done, wait) = channel::<()>();
-        let guard = Arc::downgrade(&leash);
-        thread::spawn(move || {
-            if wait.recv_timeout(PATIENCE) == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                && let Some(leash) = guard.upgrade()
-            {
-                leash.cut();
-            }
-        });
+        let Helper { leash, mut input, mut output, done } = Helper::start("--pdf").map_err(broken)?;
         let mut start = || -> io::Result<Result<Vec<(f32, f32)>, Problem>> {
             say(&mut input, bytes.len() as u32)?;
             input.write_all(bytes)?;
@@ -229,7 +274,7 @@ pub fn run() -> i32 {
 }
 
 /// Integridad baja, como las pestañas de un navegador: no puede escribir en tus archivos ni tocar otros programas.
-fn drop_rights() -> io::Result<()> {
+pub fn drop_rights() -> io::Result<()> {
     unsafe {
         let mut token = std::ptr::null_mut();
         let mut sid = [0u32; 17];

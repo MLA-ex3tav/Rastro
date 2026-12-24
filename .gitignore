@@ -1,1 +1,4 @@
 /target
+/perf/history.jsonl
+/perf/latest.json
+/perf/latest-report.md

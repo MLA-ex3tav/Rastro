@@ -8,7 +8,7 @@ use windows::{
         System::{
             DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW},
             Memory::{GlobalLock, GlobalSize, GlobalUnlock},
-            Com::{CLSCTX_ALL, CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IDataObject, IPersistFile},
+            Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IDataObject, IPersistFile},
             Ole::{CF_HDROP, IDropTarget, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, OleFlushClipboard, OleInitialize},
         },
         UI::{
@@ -45,7 +45,7 @@ pub fn link(at: &std::path::Path, target: &std::path::Path) -> Result<()> {
     }
 }
 
-fn items(paths: &[String]) -> Result<IShellItemArray> {
+pub fn items(paths: &[String]) -> Result<IShellItemArray> {
     let mut ids: Vec<*const ITEMIDLIST> = Vec::new();
     let mut parsed = Ok(());
     for path in paths {
@@ -135,22 +135,6 @@ pub fn verb(window: isize, paths: &[String], verb: &str, shift: bool) -> bool {
 
 thread_local!(static OPEN_MENU: RefCell<Option<IContextMenu>> = const { RefCell::new(None) });
 
-/// Copia o mueve con los avisos de Windows.
-pub fn transfer(window: isize, folder: &str, paths: &[String], cut: bool) -> bool {
-    let run = || -> Result<()> {
-        unsafe {
-            let work: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
-            work.SetOwnerWindow(HWND(window as _))?;
-            work.SetOperationFlags(FOF_ALLOWUNDO | FOFX_ADDUNDORECORD | FOF_NOCONFIRMMKDIR)?;
-            let target: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(folder), None)?;
-            let items = items(paths)?;
-            if cut { work.MoveItems(&items, &target)? } else { work.CopyItems(&items, &target)? }
-            work.PerformOperations()
-        }
-    };
-    run().is_ok()
-}
-
 /// Quien recibe en Windows lo que se suelta en una carpeta.
 pub fn drop_target(folder: &str) -> Option<IDropTarget> {
     unsafe { items(&[folder.to_owned()]).ok()?.BindToHandler(None, &BHID_SFUIObject).ok() }
@@ -164,6 +148,8 @@ pub enum Chosen {
     Extra(usize),
     /// Ya está hecho, o no se eligió nada.
     Handled,
+    /// Windows no pudo preparar el menú: por ejemplo, porque ya no existe.
+    Missing,
 }
 
 /// Muestra el menú completo de Windows, con algunas entradas propias al final.
@@ -195,14 +181,18 @@ pub fn popup(window: isize, paths: &[String], x: i32, y: i32, shift: bool, mine:
                 done = if named.is_ok() && mine.contains(&name.as_str()) {
                     Ok(Chosen::Verb(name))
                 } else {
-                    invoke(&menu, window, id as *const u8, PCWSTR(id as *const u16), shift).map(|()| Chosen::Handled)
+                    {
+                        // Si falla o se cancela, ya lo ha dicho Windows.
+                        let _ = invoke(&menu, window, id as *const u8, PCWSTR(id as *const u16), shift);
+                        Ok(Chosen::Handled)
+                    }
                 };
             }
             DestroyMenu(popup)?;
             done
         }
     };
-    run().unwrap_or(Chosen::Handled)
+    run().unwrap_or(Chosen::Missing)
 }
 
 /// Los submenús ("Enviar a", "Abrir con") se dibujan pidiéndoselo a Windows mientras están abiertos.
@@ -217,36 +207,6 @@ pub fn menu_message(message: u32, wparam: usize, lparam: isize) -> Option<isize>
         menu.cast::<IContextMenu2>().ok()?.HandleMenuMsg(message, WPARAM(wparam), LPARAM(lparam)).ok()?;
         Some(0)
     }
-}
-
-/// Cambia el nombre con los avisos habituales de Windows (extensión, permisos, duplicados).
-pub fn rename(window: isize, path: &str, name: &str) -> bool {
-    let run = || -> Result<()> {
-        unsafe {
-            let work: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
-            work.SetOwnerWindow(HWND(window as _))?;
-            work.SetOperationFlags(FOF_ALLOWUNDO | FOFX_ADDUNDORECORD)?;
-            let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None)?;
-            work.RenameItem(&item, &HSTRING::from(name), None)?;
-            work.PerformOperations()
-        }
-    };
-    run().is_ok()
-}
-
-/// Crea una carpeta; si hace falta permiso, lo pide Windows.
-pub fn new_folder(window: isize, folder: &str, name: &str) -> bool {
-    let run = || -> Result<()> {
-        unsafe {
-            let work: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
-            work.SetOwnerWindow(HWND(window as _))?;
-            work.SetOperationFlags(FOF_ALLOWUNDO | FOFX_ADDUNDORECORD)?;
-            let target: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(folder), None)?;
-            work.NewItem(&target, 0x10, &HSTRING::from(name), None, None)?;
-            work.PerformOperations()
-        }
-    };
-    run().is_ok()
 }
 
 pub fn drag(window: isize, paths: &[String]) {
@@ -265,7 +225,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renames_and_refuses_partial_selections() {
+    fn refuses_partial_selections() {
         start();
         let folder = std::env::temp_dir().join(format!("rastro-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
@@ -273,10 +233,6 @@ mod tests {
         std::fs::write(&file, "x").unwrap();
         let path = file.to_string_lossy().into_owned();
         assert!(items(&[path.clone(), format!("{path}.no")]).is_err());
-        assert!(rename(0, &path, "dos ñ.txt"));
-        assert!(folder.join("dos ñ.txt").exists() && !file.exists());
-        assert!(new_folder(0, &folder.to_string_lossy(), "Nueva carpeta"));
-        assert!(folder.join("Nueva carpeta").is_dir());
         std::fs::remove_dir_all(&folder).unwrap();
     }
 }

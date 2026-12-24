@@ -41,13 +41,16 @@ use windows_sys::{
 };
 
 use crate::{
+    archive,
     document::{Document, Page, Painter},
     folder::{Row, wide},
+    media::{self, Player, WM_MEDIA, clock},
     office,
     pdf::{self, Pdf, Problem, Requests},
     picture::{self, Picture},
-    shell,
-    style::{self, Bitmap, Theme, draw, fill},
+    raster, shell,
+    style::{self, Bitmap, Photo, Theme, draw, fill, round},
+    vector,
 };
 
 /// Aviso a la ventana principal: 0 cerrar la vista grande, 1 cambiar entre panel y vista grande.
@@ -58,9 +61,12 @@ const TEXT_LIMIT: usize = 256 * 1024;
 const TABLE_LIMIT: usize = 4 * 1024 * 1024;
 const OFFICE_LIMIT: u64 = 300 * 1024 * 1024;
 const HANDLER_LIMIT: u64 = 100 * 1024 * 1024;
+/// Alto de los mandos de un vídeo o una canción.
+const BAR: i32 = 44;
 
 enum Command {
-    Show(Box<Row>),
+    /// El archivo, y el que quizá se pida después.
+    Show(Box<Row>, Option<Box<Row>>),
     Clear(&'static str),
     Look(Theme, u32),
     Loaded(u64, Loaded),
@@ -70,12 +76,14 @@ enum Command {
 
 enum Content {
     Empty,
-    Photo(Bitmap),
+    Photo(Photo),
     /// Icono o miniatura con una explicación debajo.
     Badge(Option<Bitmap>, String),
     Text,
     Pages(Box<Pages>),
     Handler(IPreviewHandler),
+    /// Carátula o fotograma, y el reproductor desde que se pulsa.
+    Media(Option<Bitmap>, Option<Player>),
 }
 
 /// Un documento por páginas, una debajo de otra.
@@ -107,11 +115,14 @@ struct Loaded {
 
 enum Found {
     Photo(Picture),
+    /// Una foto lista para pintar.
+    Ready(Photo),
     Badge(Option<Picture>, String),
     Text(String),
     Document(Document),
     Pdf(Pdf),
     Handler(GUID, Vec<u8>),
+    Media(Option<Picture>),
 }
 
 /// Lo que ve la ventana principal.
@@ -149,8 +160,8 @@ impl Preview {
         }
     }
 
-    pub fn show(&self, row: Row) {
-        self.tell(Command::Show(Box::new(row)));
+    pub fn show(&self, row: Row, next: Option<Row>) {
+        self.tell(Command::Show(Box::new(row), next.map(Box::new)));
     }
 
     pub fn clear(&self, note: &'static str) {
@@ -168,7 +179,7 @@ struct View {
     text: HWND,
     host: HWND,
     commands: Receiver<Command>,
-    loader: Sender<(u64, Row, u32)>,
+    loader: Sender<Job>,
     again: Sender<Command>,
     holds: Arc<AtomicBool>,
     content: RefCell<Content>,
@@ -251,25 +262,67 @@ fn run(parent: isize, theme: Theme, dpi: u32, send: Sender<Command>, commands: R
     }
 }
 
+/// Turno, archivo, color del fondo y el siguiente. Sin archivo, se suelta lo guardado.
+type Job = (u64, Option<Row>, u32, Option<Row>);
+/// Lo que identifica a una foto ya leída: si el archivo cambia, no vale.
+type Mark = (String, Option<u64>, Option<u64>, u32);
+
 /// Lee los archivos aparte. Si se pasa rápido de uno a otro, salta al último.
-fn loader(window: isize, send: Sender<Command>) -> Sender<(u64, Row, u32)> {
-    let (ask, jobs) = channel::<(u64, Row, u32)>();
+fn loader(window: isize, send: Sender<Command>) -> Sender<Job> {
+    let (ask, jobs) = channel::<Job>();
     thread::spawn(move || {
         shell::start();
-        while let Ok(job) = jobs.recv() {
-            let (turn, row, back) = jobs.try_iter().last().unwrap_or(job);
-            // Un documento que rompa un lector solo se queda sin vista previa.
-            let mut loaded = std::panic::catch_unwind(|| load(&row))
-                .unwrap_or_else(|_| Loaded { info: String::new(), found: Found::Badge(None, "Este archivo parece dañado".into()) });
-            if let Found::Photo(p) | Found::Badge(Some(p), _) = &mut loaded.found {
-                p.flatten(back);
-            }
+        let mark = |row: &Row, back: u32| -> Mark { (row.path(), row.modified, row.size, back) };
+        // La foto siguiente, ya leída: al pasar de una a otra no se espera.
+        let mut ready: Option<(Mark, String, Photo)> = None;
+        let mut waiting = None;
+        while let Some(job) = waiting.take().or_else(|| jobs.recv().ok()) {
+            let (turn, row, back, next) = jobs.try_iter().last().unwrap_or(job);
+            let Some(row) = row else {
+                ready = None;
+                continue;
+            };
+            let known = ready.take().filter(|r| r.0 == mark(&row, back) && row.modified.is_some());
+            let loaded = match known {
+                Some((_, info, photo)) => Loaded { info, found: Found::Ready(photo) },
+                None => prepare(&row, back),
+            };
             if send.send(Command::Loaded(turn, loaded)).is_ok() {
                 unsafe { PostMessageW(window as HWND, WM_COMMANDS, 0, 0) };
+            }
+            // Solo se adelanta si no hay nada pedido.
+            waiting = jobs.try_recv().ok();
+            if waiting.is_none()
+                && let Some(next) = next.filter(|n| picture::is_photo(&n.extension()) && n.size.is_some_and(|s| s < 64 << 20))
+                && let Loaded { info, found: Found::Ready(photo) } = prepare(&next, back)
+            {
+                ready = Some((mark(&next, back), info, photo));
             }
         }
     });
     ask
+}
+
+fn prepare(row: &Row, back: u32) -> Loaded {
+    // Un documento que rompa un lector solo se queda sin vista previa.
+    let mut loaded = std::panic::catch_unwind(|| load(row))
+        .unwrap_or_else(|_| Loaded { info: String::new(), found: Found::Badge(None, "Este archivo parece dañado".into()) });
+    loaded.found = match loaded.found {
+        Found::Photo(mut p) => {
+            p.flatten(p.legible(back));
+            Photo::new(p).map_or(Found::Badge(None, "No hay memoria para verla".into()), Found::Ready)
+        }
+        Found::Badge(Some(mut p), note) => {
+            p.flatten(back);
+            Found::Badge(Some(p), note)
+        }
+        Found::Media(Some(mut p)) => {
+            p.flatten(back);
+            Found::Media(Some(p))
+        }
+        other => other,
+    };
+    loaded
 }
 
 /// Descargado de Internet: los visores de Windows no deben abrirlo sin que la persona lo decida.
@@ -298,7 +351,34 @@ fn load(row: &Row) -> Loaded {
             info = format!("{} × {}   {info}", photo.original.0, photo.original.1);
             return Found::Photo(photo);
         }
-        if extension == "pdf" {
+        if raster::is_image(&extension)
+            && meta.len() < OFFICE_LIMIT
+            && let Some(photo) = raster::open(&path, &extension, LIMIT)
+        {
+            info = format!("{} × {}   {info}", photo.original.0, photo.original.1);
+            return Found::Photo(photo);
+        }
+        // Si no se puede dibujar, abajo sale como texto.
+        if vector::is_drawing(&extension)
+            && meta.len() < vector::LIMIT
+            && let Some(photo) = std::fs::read(&path).ok().and_then(|bytes| vector::drawing(&bytes, 2048))
+        {
+            info = format!("{} × {}   {info}", photo.original.0, photo.original.1);
+            return Found::Photo(photo);
+        }
+        if vector::is_font(&extension)
+            && meta.len() < vector::LIMIT
+            && let Some((sample, name)) = std::fs::read(&path).ok().and_then(|bytes| vector::letters(&bytes))
+        {
+            info = format!("{name}   {info}");
+            return Found::Photo(sample);
+        }
+        if media::is_media(&extension, &path) {
+            return Found::Media(picture::thumbnail(&path, 1024, true).ok());
+        }
+        // Los de Illustrator llevan un PDF dentro, si se guardaron con «compatible con PDF».
+        let inside = || File::open(&path).is_ok_and(|mut f| { let mut mark = [0; 5]; f.read_exact(&mut mark).is_ok() && &mark == b"%PDF-" });
+        if extension == "pdf" || extension == "ai" && inside() {
             if meta.len() > pdf::LIMIT {
                 return badge("Es demasiado grande para la vista previa");
             }
@@ -316,6 +396,9 @@ fn load(row: &Row) -> Loaded {
         let document = match extension.as_str() {
             "csv" | "tsv" => read_text(&path, TABLE_LIMIT, false).and_then(|text| office::table(&text, title)),
             "zip" | "jar" | "apk" | "cbz" | "nupkg" | "vsix" | "whl" => office::listing(&path),
+            "md" | "markdown" | "mkd" => read_text(&path, TEXT_LIMIT, true).and_then(|text| office::markdown(&text.replace("\r\n", "\n"))),
+            "fb2" => read_text(&path, 32 << 20, false).and_then(|text| office::fiction(&text)),
+            extension if archive::is_archive(extension) => archive::listing(&path),
             extension if meta.len() < OFFICE_LIMIT => office::open(&path, extension),
             _ => None,
         };
@@ -434,6 +517,69 @@ impl View {
         if let Some(handler) = handler {
             let _ = unsafe { handler.SetRect(&Area { left: 0, top: 0, right: w, bottom: h }) };
         }
+        if let Content::Media(_, Some(player)) = &*self.content.borrow() {
+            unsafe { SetWindowPos(self.host, null_mut(), gap, gap, (w - gap).max(0), (h - self.px(BAR)).max(0), SWP_NOZORDER | SWP_NOACTIVATE) };
+            player.refresh();
+        }
+    }
+
+    /// El botón de reproducir y la línea del tiempo.
+    fn bar(&self) -> (RECT, RECT) {
+        let area = self.area();
+        let (top, side) = (area.bottom - self.px(BAR) + self.px(6), self.px(32));
+        let button = RECT { left: self.px(10), top, right: self.px(10) + side, bottom: top + side };
+        let line = RECT { left: button.right + self.px(12), right: (area.right - self.px(102)).max(button.right + self.px(20)), ..button };
+        (button, line)
+    }
+
+    /// Reproduce, para, o salta a donde se pulsó.
+    fn press(&self, x: i32, y: i32) {
+        let (_, line) = self.bar();
+        let old = {
+            let content = self.content.borrow();
+            let Content::Media(_, player) = &*content else { return };
+            if let Some(player) = player {
+                let (_, whole) = player.times();
+                if y >= line.top && x >= line.left - self.px(6) && x <= line.right + self.px(6) {
+                    player.go(((x - line.left) as f64 / (line.right - line.left) as f64).clamp(0.0, 1.0) * whole);
+                } else if y < line.top || x < line.left {
+                    player.toggle();
+                }
+                unsafe { InvalidateRect(self.window, null(), 0) };
+                return;
+            }
+            // Lo que suelta el vídeo al pulsar por primera vez no debe tener nada prestado.
+            self.path.borrow().clone()
+        };
+        match Player::start(&old, self.window as isize, self.host as isize, self.theme.get().content) {
+            Ok(player) => {
+                if let Content::Media(_, place) = &mut *self.content.borrow_mut() {
+                    *place = Some(player);
+                }
+                self.holds.store(true, Ordering::SeqCst);
+                unsafe { SetTimer(self.window, 1, 250, None) };
+                self.layout();
+            }
+            Err(_) => self.cannot_play(),
+        }
+    }
+
+    fn cannot_play(&self) {
+        let picture = if let Content::Media(picture, _) = &mut *self.content.borrow_mut() { picture.take() } else { return };
+        self.set(Content::Badge(picture, "Windows no tiene con qué reproducir este archivo".into()));
+    }
+
+    /// Se escondió la vista previa: que no siga sonando.
+    fn hush(&self) {
+        let player = if let Content::Media(_, player) = &mut *self.content.borrow_mut() { player.take() } else { None };
+        if player.is_some() {
+            drop(player);
+            self.holds.store(false, Ordering::SeqCst);
+            unsafe {
+                KillTimer(self.window, 1);
+                ShowWindow(self.host, SW_HIDE);
+            }
+        }
     }
 
     fn set(&self, content: Content) {
@@ -442,6 +588,7 @@ impl View {
             let _ = unsafe { handler.Unload() };
         }
         self.holds.store(false, Ordering::SeqCst);
+        unsafe { KillTimer(self.window, 1) };
         self.zoom.set(1.0);
         self.shift.set((0.0, 0.0));
         self.move_to((0.0, 0.0));
@@ -460,21 +607,25 @@ impl View {
                 self.turn.set(self.turn.get() + 1);
                 self.name.borrow_mut().clear();
                 self.info.borrow_mut().clear();
+                let _ = self.loader.send((self.turn.get(), None, 0, None));
                 self.set(if note.is_empty() { Content::Empty } else { Content::Badge(None, note.into()) });
             }
-            Command::Show(row) => {
+            Command::Show(row, next) => {
                 self.turn.set(self.turn.get() + 1);
                 *self.name.borrow_mut() = row.shown().to_owned();
                 *self.path.borrow_mut() = row.path();
                 self.info.borrow_mut().clear();
                 // La foto anterior se queda hasta que llega la nueva: sin parpadeo al pasar de una a otra.
-                let _ = self.loader.send((self.turn.get(), *row, self.theme.get().content));
-                unsafe { InvalidateRect(self.window, null(), 0) };
+                let _ = self.loader.send((self.turn.get(), Some(*row), self.theme.get().content, next.map(|n| *n)));
+                // Solo cambia el nombre: repintar la foto que se va retrasaría la que llega.
+                let foot = RECT { top: self.area().bottom, bottom: i32::MAX, left: 0, right: i32::MAX };
+                unsafe { InvalidateRect(self.window, &foot, 0) };
             }
             Command::Loaded(turn, loaded) if turn == self.turn.get() => {
                 *self.info.borrow_mut() = loaded.info;
                 match loaded.found {
-                    Found::Photo(p) => self.set(Bitmap::new(&p).map_or(Content::Empty, Content::Photo)),
+                    Found::Photo(p) => self.set(Photo::new(p).map_or(Content::Empty, Content::Photo)),
+                    Found::Ready(photo) => self.set(Content::Photo(photo)),
                     Found::Badge(p, note) => self.set(Content::Badge(p.and_then(|p| Bitmap::new(&p)), note)),
                     Found::Text(text) => {
                         unsafe { SetWindowTextW(self.text, wide(&text).as_ptr()) };
@@ -496,7 +647,11 @@ impl View {
                         }));
                         self.set(Content::Pages(Box::new(pages)));
                     }
-                    Found::Handler(id, bytes) => self.start_handler(id, &bytes),
+                    Found::Handler(id, bytes) => {
+                        self.layout();
+                        self.start_handler(id, &bytes);
+                    }
+                    Found::Media(p) => self.set(Content::Media(p.and_then(|p| Bitmap::new(&p)), None)),
                 }
             }
             Command::Sheet(turn, page, width, picture) if turn == self.turn.get() => {
@@ -560,14 +715,14 @@ impl View {
     }
 
     /// Escala y posición de la foto dentro del hueco.
-    fn placement(&self, photo: &Bitmap) -> (f64, f64, f64) {
+    fn placement(&self, photo: &Photo) -> (f64, f64, f64) {
         let area = self.area();
-        let (w, h) = (area.right as f64, area.bottom as f64);
+        let ((w, h), (width, height)) = ((area.right as f64, area.bottom as f64), photo.size());
         let gap = self.px(20) as f64;
-        let fit = ((w - gap).max(1.0) / photo.width as f64).min((h - gap).max(1.0) / photo.height as f64).min(1.0);
+        let fit = ((w - gap).max(1.0) / width).min((h - gap).max(1.0) / height).min(1.0);
         let scale = fit * self.zoom.get();
         let (x, y) = self.shift.get();
-        (scale, (w - photo.width as f64 * scale) / 2.0 + x, (h - photo.height as f64 * scale) / 2.0 + y)
+        (scale, (w - width * scale) / 2.0 + x, (h - height * scale) / 2.0 + y)
     }
 
     /// Escala de un documento y lo que ocupa entero.
@@ -752,6 +907,32 @@ impl View {
                 let (scale, x, y) = self.placement(photo);
                 photo.stretch(dc, x, y, scale);
             }
+            Content::Media(picture, player) => {
+                let (button, line) = self.bar();
+                if let Some(picture) = picture {
+                    let (w, h) = ((area.right - self.px(20)).max(1) as f64, (button.top - self.px(16)).max(1) as f64);
+                    let scale = (w / picture.width as f64).min(h / picture.height as f64).min(1.0);
+                    let (left, top) = ((area.right as f64 - picture.width as f64 * scale) / 2.0, self.px(10) as f64 + (h - picture.height as f64 * scale) / 2.0);
+                    picture.stretch(dc, left, top, scale);
+                }
+                let playing = player.as_ref().is_some_and(Player::playing);
+                let (at, whole) = player.as_ref().map_or((0.0, 0.0), Player::times);
+                round(dc, &button, self.px(16), t.accent, t.accent);
+                let glyph = style::font(self.window, self.px(14), &["Segoe Fluent Icons", "Segoe MDL2 Assets"]);
+                draw(dc, glyph, t.on_accent, if playing { "\u{E769}" } else { "\u{E768}" }, button, DT_CENTER);
+                unsafe { DeleteObject(glyph) };
+                let middle = (line.top + line.bottom) / 2;
+                let track = RECT { top: middle - self.px(2), bottom: middle + self.px(2), ..line };
+                round(dc, &track, self.px(2), t.line, t.line);
+                if whole > 0.0 {
+                    let to = line.left + ((line.right - line.left) as f64 * (at / whole).min(1.0)) as i32;
+                    round(dc, &RECT { right: to.max(line.left + self.px(4)), ..track }, self.px(2), t.accent, t.accent);
+                    let dot = self.px(6);
+                    round(dc, &RECT { left: to - dot, right: to + dot, top: middle - dot, bottom: middle + dot }, dot, t.accent, t.accent);
+                }
+                let time = if whole > 0.0 { format!("{} / {}", clock(at), clock(whole)) } else { "Reproducir".into() };
+                draw(dc, self.font.get(), t.quiet, &time, RECT { left: line.right + self.px(8), right: area.right - self.px(4), ..line }, DT_CENTER | DT_END_ELLIPSIS);
+            }
             Content::Badge(picture, note) => {
                 let mut top = area.bottom / 2;
                 if let Some(picture) = picture {
@@ -787,6 +968,26 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             WM_ERASEBKGND => return 1,
             WM_PAINT => view.paint(),
             WM_SIZE => view.layout(),
+            WM_SHOWWINDOW if wparam == 0 => {
+                view.hush();
+                return DefWindowProcW(window, message, wparam, lparam);
+            }
+            WM_TIMER => {
+                let (_, line) = view.bar();
+                InvalidateRect(window, &RECT { left: 0, right: i32::MAX, ..line }, 0);
+            }
+            // Lo último que dijera un reproductor ya cerrado no va con lo que se ve ahora.
+            WM_MEDIA if !matches!(&*view.content.borrow(), Content::Media(_, Some(_))) => {}
+            WM_MEDIA if wparam != 0 => view.cannot_play(),
+            WM_MEDIA => {
+                // Con imagen, el vídeo tapa el fotograma; una canción deja su carátula.
+                let picture = matches!(&*view.content.borrow(), Content::Media(_, Some(player)) if player.has_picture());
+                if picture && IsWindowVisible(view.host) == 0 {
+                    ShowWindow(view.host, SW_SHOWNA);
+                    view.layout();
+                }
+                InvalidateRect(window, null(), 0);
+            }
             WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
                 SetTextColor(wparam as HDC, view.theme.get().text);
                 SetBkColor(wparam as HDC, view.theme.get().content);
@@ -809,6 +1010,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             WM_VSCROLL => view.scroll_bar(SB_VERT, wparam as i32 & 0xFFFF),
             WM_HSCROLL => view.scroll_bar(SB_HORZ, wparam as i32 & 0xFFFF),
             WM_KEYDOWN if view.key(wparam as u16) => {}
+            WM_LBUTTONDOWN if matches!(&*view.content.borrow(), Content::Media(..)) => view.press(at.0, at.1),
             WM_LBUTTONDOWN => {
                 if matches!(&*view.content.borrow(), Content::Pages(_)) {
                     SetFocus(window);

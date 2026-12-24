@@ -30,7 +30,7 @@ use windows_sys::{
 };
 
 use crate::{
-    copy::{self, Disk, Job, Order, Phase, Policy},
+    copy::{self, Disk, Job, Order, Phase, Policy, Task},
     folder::wide,
     shell,
     style::{self, Theme, draw, fill, round, short_size, thousands},
@@ -114,8 +114,8 @@ fn send(order: &Order) -> std::io::Result<()> {
     launch(false)
 }
 
-/// Prepara y encarga lo pegado o soltado. Falso si es mejor que lo haga Windows.
-pub fn take(to: &str, sources: &[String], cut: bool) -> Result<bool, &'static str> {
+/// Prepara y encarga lo pegado o soltado, y devuelve su número. Nada si es mejor que lo haga Windows.
+pub fn take(to: &str, sources: &[String], cut: bool) -> Result<Option<String>, &'static str> {
     let folder = copy::long(to);
     let volumes = || {
         let home = copy::volume_of(&folder);
@@ -123,11 +123,28 @@ pub fn take(to: &str, sources: &[String], cut: bool) -> Result<bool, &'static st
     };
     // Mover dentro del mismo disco es solo cambiar el nombre, y para carpetas protegidas Windows pide permiso.
     if !copy::can_write(&folder) || (cut && volumes()) || sources.iter().any(|s| std::path::Path::new(s).file_name().is_none()) {
-        return Ok(false);
+        return Ok(None);
     }
     let order = Order::new(to, sources, cut, crate::settings::verify())?;
     unsafe { AllowSetForegroundWindow(ASFW_ANY) };
-    send(&order).map(|()| true).map_err(|_| "No se pudo empezar la copia")
+    send(&order).map(|()| Some(order.id)).map_err(|_| "No se pudo empezar la copia")
+}
+
+/// Extrae un archivo comprimido en su misma carpeta.
+pub fn unpack(path: &str) -> Result<String, &'static str> {
+    hire(Order::unpack(path)?, std::path::Path::new(path).parent())
+}
+
+pub fn pack(sources: &[String], folder: &str) -> Result<String, &'static str> {
+    hire(Order::pack(sources, folder)?, Some(std::path::Path::new(folder)))
+}
+
+fn hire(order: Order, folder: Option<&std::path::Path>) -> Result<String, &'static str> {
+    if !folder.is_some_and(|f| copy::can_write(&copy::long(&f.to_string_lossy()))) {
+        return Err("Windows no te deja guardar nada en esta carpeta");
+    }
+    unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+    send(&order).map(|()| order.id).map_err(|_| "No se pudo empezar")
 }
 
 fn launch(pending: bool) -> std::io::Result<()> {
@@ -262,8 +279,12 @@ impl Work {
             many if total == 0 => format!("{} elementos", thousands(many.len())),
             _ => format!("{} archivos", thousands(total)),
         };
-        let doing = if order.cut { "Moviendo" } else { "Copiando" };
-        let title = format!("{doing} {what} a «{target}»");
+        let title = match order.task {
+            Task::Unpack => format!("Extrayendo {what}"),
+            Task::Pack => format!("Comprimiendo {what} en «{target}»"),
+            Task::Copy if order.cut => format!("Moviendo {what} a «{target}»"),
+            Task::Copy => format!("Copiando {what} a «{target}»"),
+        };
         let (bytes, bytes_done) = (job.bytes.load(Relaxed), job.bytes_done.load(Relaxed));
         let part = if bytes == 0 { 0.0 } else { (bytes_done as f64 / bytes as f64).min(1.0) };
         let percent = format!("{} %", (part * 100.0) as u32);
@@ -271,7 +292,7 @@ impl Work {
             return Face { title, detail: "Se quedó a medias la última vez".into(), bar: None, buttons: vec![(Act::Go, "Reanudar")] };
         }
         if !self.begun.get() {
-            return Face { title, detail: "En espera: hay otra copia usando el mismo disco".into(), bar: None, buttons: vec![] };
+            return Face { title, detail: "En espera: hay otro trabajo usando el mismo disco".into(), bar: None, buttons: vec![] };
         }
         match phase {
             Phase::Looking => Face { title, detail: format!("Preparando… {} archivos", thousands(total)), bar: Some((0.0, false)), buttons: vec![] },
@@ -304,12 +325,20 @@ impl Work {
                 if total > 1 {
                     detail += &format!(" · {} de {}", thousands(done), thousands(total));
                 }
+                if order.task == Task::Unpack && done > 1 {
+                    detail += &format!(" · {} archivos", thousands(done));
+                }
                 Face { title, detail, bar: Some((part, false)), buttons: vec![(Act::Pause, "Pausar")] }
             }
             Phase::Deleting => Face { title, detail: "Copiado. Quitando los originales…".into(), bar: Some((1.0, false)), buttons: vec![] },
             Phase::Done | Phase::Stopped => {
                 let failures = job.failures.lock().unwrap();
-                let what = if order.cut { ("se movió", "se movieron") } else { ("se copió", "se copiaron") };
+                let what = match order.task {
+                    Task::Unpack => ("se extrajo", "se extrajeron"),
+                    Task::Pack => ("se comprimió", "se comprimieron"),
+                    Task::Copy if order.cut => ("se movió", "se movieron"),
+                    Task::Copy => ("se copió", "se copiaron"),
+                };
                 let title = if failures.len() == 1 { format!("Un elemento no {} bien", what.0) } else { format!("{} elementos no {} bien", thousands(failures.len()), what.1) };
                 let detail = failures.first().map(|(path, reason)| format!("{}: {reason}", std::path::Path::new(path).file_name().unwrap_or_default().to_string_lossy())).unwrap_or_default();
                 Face { title, detail, bar: None, buttons: vec![(Act::List, "Ver la lista")] }
@@ -419,7 +448,7 @@ impl Copier {
             for (i, act) in acts.iter().enumerate() {
                 let (button, slot) = (self.buttons[i], i % SLOTS);
                 let old = self.acts.borrow()[i];
-                if act.map(|a| a.0) != old {
+                if act.is_some_and(|a| a.1 != window::text_in(button)) || act.map(|a| a.0) != old {
                     if let Some((_, text)) = act {
                         SetWindowTextW(button, wide(text).as_ptr());
                     } else if GetFocus() == button {
@@ -492,16 +521,7 @@ impl Copier {
                 Act::Settle(policy) => job.answer(policy),
                 Act::List => self.list(job),
                 Act::Cancel if work.begun.get() && !matches!(*job.phase.lock().unwrap(), Phase::Done | Phase::Stopped) => {
-                    let (job, folder, window) = (job.clone(), self.folder.clone(), self.window as isize);
-                    job.stop();
-                    thread::spawn(move || {
-                        // Hasta que suelte el archivo no se puede borrar lo que iba a medias.
-                        while !matches!(*job.phase.lock().unwrap(), Phase::Done | Phase::Stopped) {
-                            thread::sleep(Duration::from_millis(20));
-                        }
-                        job.order.lock().unwrap().abandon(&folder);
-                        unsafe { PostMessageW(window as HWND, WM_NEWS, 0, 0) };
-                    });
+                    job.cancel();
                 }
                 Act::Cancel => {
                     job.order.lock().unwrap().abandon(&self.folder);
@@ -516,7 +536,7 @@ impl Copier {
     /// Lo que no salió, en un texto que se abre con el programa de siempre.
     fn list(&self, job: &Job) {
         let text: String = job.failures.lock().unwrap().iter().map(|(path, reason)| format!("{path}\r\n    {reason}\r\n")).collect();
-        let path = std::env::temp_dir().join("Rastro - no se copiaron.txt");
+        let path = std::env::temp_dir().join("Rastro - lo que no salió.txt");
         if std::fs::write(&path, format!("\u{FEFF}{text}")).is_ok() {
             unsafe { ShellExecuteW(self.window, w!("open"), wide(&path.to_string_lossy()).as_ptr(), null(), null(), SW_SHOWNORMAL) };
         }
@@ -652,7 +672,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             }
             WM_CLOSE => {
                 let live = copier.works.borrow().iter().any(|w| w.begun.get() && !matches!(*w.job.phase.lock().unwrap(), Phase::Done | Phase::Stopped));
-                let text = w!("La copia se para aquí y podrás seguirla la próxima vez que abras Rastro.\n\n¿Dejarla para luego?");
+                let text = w!("Se para aquí y podrás seguir la próxima vez que abras Rastro.\n\n¿Dejarla para luego?");
                 if !live || MessageBoxW(window, text, w!("Copias"), MB_OKCANCEL | MB_ICONQUESTION) == IDOK {
                     copier.leave();
                     DestroyWindow(window);

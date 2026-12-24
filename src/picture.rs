@@ -1,6 +1,6 @@
 //! Fotos y miniaturas. Se leen con los códecs y las extensiones instaladas en Windows, siempre fuera de la ventana.
 
-use std::{ffi::c_void, mem::size_of};
+use std::{ffi::c_void, mem::size_of, os::windows::fs::MetadataExt};
 
 use windows::{
     Win32::{
@@ -13,10 +13,14 @@ use windows::{
             Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IStream, StructuredStorage::PROPVARIANT},
             Variant::VT_UI2,
         },
-        UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SHCreateMemStream, SIIGBF, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY},
+        UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SHCreateMemStream, SIIGBF, SIIGBF_INCACHEONLY, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY},
     },
     core::{Error, HSTRING, Result, w},
 };
+
+use rayon::prelude::*;
+
+use crate::{raster, vector};
 
 /// Píxeles BGRA con el color ya multiplicado por su transparencia.
 #[derive(Clone, Default)]
@@ -32,13 +36,63 @@ impl Picture {
     /// La pone sobre un fondo liso (en orden BGR de Windows, 0x00BBGGRR).
     pub fn flatten(&mut self, back: u32) {
         let back = [(back >> 16) & 0xFF, (back >> 8) & 0xFF, back & 0xFF];
-        for pixel in &mut self.pixels {
-            let rest = 255 - (*pixel >> 24);
-            if rest == 0 {
-                continue;
+        let blend = |chunk: &mut [u32]| {
+            for pixel in chunk {
+                let p = *pixel;
+                let rest = 255 - (p >> 24);
+                if rest == 0 {
+                    continue;
+                }
+                let b = ((p & 0xFF) + back[0] * rest / 255).min(255);
+                let g = (((p >> 8) & 0xFF) + back[1] * rest / 255).min(255);
+                let r = (((p >> 16) & 0xFF) + back[2] * rest / 255).min(255);
+                *pixel = 0xFF00_0000 | b | (g << 8) | (r << 16);
             }
-            let part = |shift: u32, back: u32| (((*pixel >> shift) & 0xFF) + back * rest / 255).min(255) << shift;
-            *pixel = 0xFF00_0000 | part(0, back[0]) | part(8, back[1]) | part(16, back[2]);
+        };
+        if self.pixels.len() >= 131_072 {
+            self.pixels.par_chunks_mut(65_536).for_each(blend);
+        } else {
+            blend(&mut self.pixels);
+        }
+    }
+
+    /// A la mitad, promediando de cuatro en cuatro.
+    pub fn half(&self) -> Picture {
+        let mean = |a: u32, b: u32| (((a ^ b) & 0xFEFE_FEFE) >> 1) + (a & b);
+        let (width, height) = (self.width / 2, self.height / 2);
+        let total = width * height;
+        let mut pixels = Vec::with_capacity(total);
+        if total > 0 {
+            pixels.spare_capacity_mut()[..total].par_chunks_mut(width).enumerate().for_each(|(y, row)| {
+                let (up, down) = (&self.pixels[y * 2 * self.width..], &self.pixels[(y * 2 + 1) * self.width..]);
+                for ((out, a), b) in row.iter_mut().zip(up.chunks_exact(2)).zip(down.chunks_exact(2)) {
+                    out.write(mean(mean(a[0], a[1]), mean(b[0], b[1])));
+                }
+            });
+            // SAFETY: todas las `total` posiciones fueron escritas arriba.
+            unsafe { pixels.set_len(total) };
+        }
+        Picture { width, height, pixels, original: self.original }
+    }
+
+    /// El fondo sobre el que se distingue: un dibujo negro sin fondo no se vería en el tema oscuro, ni uno blanco en el claro.
+    pub fn legible(&self, back: u32) -> u32 {
+        let light = |r: u32, g: u32, b: u32| (r * 299 + g * 587 + b * 114) as f64 / 255_000.0;
+        let (mut sum, mut weight) = (0.0, 0.0);
+        for pixel in self.pixels.iter().step_by(self.pixels.len() / 20_000 + 1) {
+            sum += light((pixel >> 16) & 0xFF, (pixel >> 8) & 0xFF, pixel & 0xFF);
+            weight += (pixel >> 24) as f64 / 255.0;
+        }
+        let seen = self.pixels.len().div_ceil(self.pixels.len() / 20_000 + 1) as f64;
+        // Opaca, o vacía: da igual.
+        if weight > seen * 0.98 || weight == 0.0 {
+            return back;
+        }
+        let behind = light(back & 0xFF, (back >> 8) & 0xFF, (back >> 16) & 0xFF);
+        match sum / weight {
+            own if (own - behind).abs() > 0.25 => back,
+            _ if behind < 0.5 => 0xF3_F3F3,
+            _ => 0x20_2020,
         }
     }
 
@@ -73,7 +127,7 @@ pub fn is_photo(extension: &str) -> bool {
     matches!(
         extension,
         "jpg" | "jpeg" | "jpe" | "jfif" | "png" | "gif" | "bmp" | "dib" | "tif" | "tiff" | "webp" | "ico" | "heic" | "heif" | "avif" | "jxl" | "jxr"
-            | "dng" | "cr2" | "cr3" | "nef" | "arw" | "orf" | "rw2" | "raf"
+            | "dng" | "cr2" | "cr3" | "nef" | "arw" | "orf" | "rw2" | "raf" | "pef" | "srw" | "nrw" | "dds" | "wdp" | "hdp"
     )
 }
 
@@ -128,14 +182,54 @@ unsafe fn decode(factory: &IWICImagingFactory, decoder: &IWICBitmapDecoder, limi
 
 /// Miniatura de cualquier archivo, con las extensiones de Windows. Si no tiene y `or_icon`, su icono grande.
 pub fn thumbnail(path: &str, side: i32, or_icon: bool) -> Result<Picture> {
+    thumbnail_as(path, side, if or_icon { SIIGBF_RESIZETOFIT } else { SIIGBF_THUMBNAILONLY })
+}
+
+fn thumbnail_as(path: &str, side: i32, how: SIIGBF) -> Result<Picture> {
     unsafe {
         let item: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(path), None)?;
-        let flags = SIIGBF(SIIGBF_RESIZETOFIT.0 | if or_icon { 0 } else { SIIGBF_THUMBNAILONLY.0 });
-        let bitmap = item.GetImage(SIZE { cx: side, cy: side }, flags)?;
+        let bitmap = item.GetImage(SIZE { cx: side, cy: side }, SIIGBF_RESIZETOFIT | how)?;
         let picture = pixels_of(bitmap);
         let _ = DeleteObject(bitmap.into());
         picture.ok_or_else(Error::empty)
     }
+}
+
+/// La miniatura de la cuadrícula: la propia en lo que Windows no sabe dibujar, y si no, la suya.
+/// Dice también si convendría que Windows la guardara: la propia de una foto es más rápida la primera vez, pero no se conserva.
+pub fn small(path: &str, side: i32) -> (Picture, bool) {
+    let extension = path.rsplit_once('.').map(|e| e.1.to_lowercase()).unwrap_or_default();
+    let own = || {
+        let meta = std::fs::metadata(path).ok()?;
+        // Ni lo enorme ni lo que está solo en la nube.
+        if meta.len() > 32 << 20 || meta.file_attributes() & 0x40_0000 != 0 {
+            return None;
+        }
+        if vector::is_drawing(&extension) {
+            let mut drawn = vector::drawing(&std::fs::read(path).ok()?, side as u32)?;
+            let back = drawn.legible(0x19_1919);
+            if back != 0x19_1919 {
+                drawn.flatten(back);
+            }
+            return Some(drawn);
+        }
+        raster::open(path, &extension, side as u32)
+    };
+    let mine = vector::is_drawing(&extension) || raster::is_image(&extension);
+    // Un archivo que rompa un lector se queda con su icono.
+    if let Some(own) = if mine { std::panic::catch_unwind(own).ok().flatten() } else { None } {
+        return (own, false);
+    }
+    // Las cámaras y los móviles hacen JPEG; en los demás la diferencia es pequeña.
+    if matches!(extension.as_str(), "jpg" | "jpeg") && std::fs::metadata(path).is_ok_and(|m| m.file_attributes() & 0x40_0000 == 0) {
+        if let Ok(ready) = thumbnail_as(path, side, SIIGBF_THUMBNAILONLY | SIIGBF_INCACHEONLY) {
+            return (ready, false);
+        }
+        if let Ok(own) = photo(path, side as u32) {
+            return (own, true);
+        }
+    }
+    (thumbnail(path, side, true).unwrap_or_default(), false)
 }
 
 /// Windows entrega unas miniaturas sin transparencia, otras con el color ya multiplicado por ella y otras no.
@@ -221,6 +315,21 @@ mod tests {
         assert_eq!(settled(vec![0x0011_2233, 0]), [0xFF11_2233, 0xFF00_0000]);
         assert_eq!(settled(vec![0x8040_2010, 0]), [0x8040_2010, 0]);
         assert_eq!(settled(vec![0x80FF_0000, 0xFF10_2030]), [0x8080_0000, 0xFF10_2030]);
+    }
+
+    #[test]
+    fn halves_by_averaging() {
+        let p = Picture { width: 3, height: 2, pixels: vec![0xFF00_0000, 0xFF20_4060, 9, 0xFF20_4060, 0xFF40_80C0, 9], original: (3, 2) }.half();
+        assert_eq!((p.width, p.height, p.pixels), (1, 1, vec![0xFF20_4060]));
+        assert!(Picture { width: 1, height: 1, pixels: vec![1], original: (1, 1) }.half().pixels.is_empty());
+    }
+
+    #[test]
+    fn dark_drawings_get_a_light_background() {
+        let on = |pixel: u32, back| Picture { width: 2, height: 1, pixels: vec![pixel, 0], original: (2, 1) }.legible(back);
+        assert_eq!((on(0xFF00_0000, 0x19_1919), on(0xFFFF_FFFF, 0x19_1919)), (0xF3_F3F3, 0x19_1919));
+        assert_eq!((on(0xFF00_0000, 0xFF_FFFF), on(0xFFFF_FFFF, 0xFF_FFFF)), (0xFF_FFFF, 0x20_2020));
+        assert_eq!(on(0, 0x19_1919), 0x19_1919);
     }
 
     #[test]

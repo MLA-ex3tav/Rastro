@@ -16,22 +16,32 @@ puede avisar, y se continúa con «Más información» y «Ejecutar de todas for
 - `window.rs`: la ventana, las pestañas y los dos lados, con los controles del propio Windows. Nunca espera al disco para listar o buscar.
 - `style.rs`: colores, fuentes e iconos según el tema del sistema.
 - `folder.rs`: lectura, orden e historial de carpetas. Cada disco se consulta aparte: uno dormido no retrasa a los demás.
-- `shell.rs`: eliminar, renombrar y el menú contextual. Lo hace Windows, con su papelera y sus avisos.
+- `shell.rs`: el menú contextual y lo demás que hace Windows.
+- `undo.rs`: eliminar, mover y renombrar con Windows, apuntando qué pasó de verdad para deshacerlo. Al deshacer no se destruye
+  nada: lo que sobra va a la papelera, y lo que ya estaba no se toca.
 - `copy.rs`: el motor de copia. Muchos archivos pequeños a la vez, los grandes sin pasar por la caché, y un diario en
   `%LOCALAPPDATA%\Rastro\Copias` para seguir donde iba. Al mover, los originales se quitan solo cuando todo está copiado.
 - `copier.rs`: la ventana de copias, en un proceso aparte (`--copy`): sigue aunque cierres Rastro. Pone en cola lo que use
   el mismo disco. Mover dentro del mismo disco y las carpetas que piden permiso se dejan a Windows.
+- `copy/pack.rs`: extraer y comprimir en ZIP, en la misma ventana y cola. Trabaja aparte y solo al acabar pone el nombre: nunca
+  sustituye nada. Revisa cada nombre para que nada salga de su carpeta, y lo que vino de Internet conserva esa marca.
 - `drop.rs`: soltar archivos sobre una lista. Con el botón derecho sale el menú de Windows.
 - `measure.rs`: qué ocupa más y qué está repetido. Dos archivos son iguales solo si coincide su SHA-256.
 - `rename.rs`: cambiar el nombre a varios de una vez. O cambian todos o ninguno, y se puede deshacer.
 - `preview.rs`: panel de vista previa y vista grande, en su propio hilo. Para lo que Rastro no sabe leer usa los visores
   instalados: corren en otro proceso, y no se usan con archivos marcados como descargados de Internet.
 - `office/`: Word, Excel, PowerPoint, CSV y el contenido de los ZIP, sin Office. No ejecuta macros ni sigue enlaces.
+- `office/prose.rs`: Markdown, EPUB, FB2 y LibreOffice (ODT, ODS, ODP).
+- `vector.rs`: SVG y muestras de letra (TTF, OTF), en un proceso aparte. Un SVG no puede leer otros archivos ni salir a Internet.
+- `raster.rs`: Photoshop, TGA, QOI, PPM y HDR. De Photoshop se ve la imagen final, sin capas.
+- `archive.rs`: lee ZIP, RAR, 7z, TAR, GZ, ISO y CAB con la biblioteca de Windows (`archiveint.dll`), en un proceso aparte y sin permisos.
+- `media.rs`: vídeo y música con el reproductor de Windows. Nada suena hasta pulsar.
 - `pdf.rs`: PDF con el motor de Windows, en un proceso aparte y con integridad baja.
 - `document.rs`: reparte el texto en líneas y dibuja las páginas a cualquier zoom.
 - `picture.rs`: fotos y miniaturas, con los códecs y extensiones de Windows.
 - `app.rs`: hilos de lectura, vigilancia de la carpeta a la vista y búsqueda.
 - `index.rs`: nombres en memoria, sin tildes ni mayúsculas. Se llena la primera vez que se busca.
+- `filter.rs`: los filtros de la búsqueda, `tipo:`, `tamaño:` y `fecha:`.
 - `feed.rs`: llena el índice. Sin permiso, recorre la carpeta personal.
 - `reader.rs`: el mismo `.exe`, abierto como administrador al pulsar «Buscar en todos los discos», lee la MFT de los
   discos NTFS y sigue su diario de cambios (USN). Solo envía nombres por una tubería; no escribe en disco ni recibe órdenes.
@@ -58,8 +68,21 @@ Espacio ve en grande lo elegido (flechas para pasar, rueda para ampliar, Esc par
 bajan, y Ctrl+rueda amplía; y Alt+P abre el panel de vista previa, que se ensancha arrastrando su borde.
 Ctrl+T abre una pestaña, Ctrl+W la cierra y Ctrl+Tab pasa a la siguiente; el botón central abre una carpeta en otra.
 Alt+S parte la ventana en dos y F6 cambia de lado. Con varios elegidos, F2 cambia todos los nombres.
+En el clic derecho están «Extraer aquí», «Comprimir en ZIP» y «Añadir a favoritos», que fija la carpeta en el panel de la izquierda.
+Al abrirse sin una carpeta concreta, Rastro vuelve con las pestañas de la última vez; se apaga en «Ajustes».
 «Ver qué ocupa espacio» y «Buscar duplicados» están en el clic derecho sobre el fondo de una carpeta.
+Ctrl+Z deshace lo último hecho en esa ventana: copiar, mover, eliminar, cambiar nombres, crear carpetas, extraer y comprimir.
 Ctrl+Mayús+2 muestra miniaturas y Ctrl+Mayús+6 la lista. Ctrl+Mayús+C copia la ruta, Alt+Entrar abre las propiedades y Ctrl+, los ajustes.
+
+## Filtrar la búsqueda
+
+El embudo del cuadro de búsqueda escribe los filtros por ti. También se pueden teclear, solos o con palabras:
+
+    tipo:vídeos tamaño:>1gb
+    informe tipo:pdf fecha:semana
+
+`tipo:` admite carpetas, fotos, vídeos, música, documentos, comprimidos, programas o una extensión. `tamaño:` lleva `>` o `<` y
+una cantidad, y `fecha:` admite hoy, ayer, semana, mes y año. Por tamaño salen primero los más grandes, y por fecha los más nuevos.
 
 ## Comprobar
 
@@ -73,8 +96,12 @@ Ctrl+Mayús+2 muestra miniaturas y Ctrl+Mayús+6 la lista. Ctrl+Mayús+C copia l
   `.ppt` antiguos necesitan Office instalado. De las hojas enormes se ven las primeras 2.000 filas y 100 columnas.
 - Aunque Rastro abra las carpetas, el Explorador sigue detrás del escritorio, los cuadros de «Abrir» y «Guardar», «Mostrar en
   carpeta» de otros programas y las carpetas especiales, como la Papelera.
-- Los GIF se ven quietos.
-- Lo copiado con el motor propio no se puede deshacer con Ctrl+Z. En «Ajustes» se puede volver a la copia de Windows.
+- Los GIF se ven quietos. Un vídeo solo se reproduce si Windows tiene su códec.
+- Los archivos comprimidos con contraseña no se extraen, ni los RAR y 7z partidos en varios. De los TAR no se extraen los enlaces.
+- Si se corta una extracción o una compresión, al reanudarla empieza de nuevo.
+- Ctrl+Z no recupera un archivo que se sustituyó ni lo eliminado para siempre, y solo deshace lo hecho en esa ventana
+  desde que se abrió. Tampoco lo que se hace desde el menú de Windows. No hay rehacer.
+- Buscar por tamaño o fecha pregunta al disco: en uno mecánico puede tardar. Los resultados van saliendo, y se ponen al día con F5.
 - Los duplicados de menos de 10 KB, los ocultos y los que solo están en la nube no se buscan.
 - El permiso para buscar en todos los discos se pide en cada ventana. Un servicio de Windows lo evitaría.
 - Con solo la carpeta personal, los archivos nuevos aparecen en la búsqueda al pulsar F5.

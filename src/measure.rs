@@ -10,9 +10,10 @@ use std::{
     sync::{
         Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
+        mpsc,
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use rayon::prelude::*;
@@ -111,22 +112,21 @@ pub fn sizes(rows: &mut [Row], again: bool, known: &Known, stop: &AtomicBool, mu
     let scale = Scale { stop, known, files: AtomicUsize::new(0), closed: AtomicUsize::new(0) };
     if let Some((_, first)) = left.first() {
         let pool = hands(first);
+        let (done_tx, done_rx) = mpsc::channel::<()>();
         thread::scope(|scope| {
-            let work = scope.spawn(|| {
+            scope.spawn(|| {
                 pool.install(|| {
                     // Los enlaces a otras carpetas no se siguen: se contaría dos veces.
                     left.par_iter().filter(|(_, path)| !fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink())).for_each(|(i, path)| {
                         scale.weigh(path, &running[*i]);
                     });
                 });
+                drop(done_tx);
             });
-            let mut last = Instant::now();
-            while !work.is_finished() {
-                thread::sleep(Duration::from_millis(20));
-                if last.elapsed() > Duration::from_millis(400) && !stop.load(Relaxed) {
+            while matches!(done_rx.recv_timeout(Duration::from_millis(400)), Err(mpsc::RecvTimeoutError::Timeout)) {
+                if !stop.load(Relaxed) {
                     let total = share(rows);
                     tell(rows, format!("Midiendo… {} en {} archivos", short_size(total), thousands(scale.files.load(Relaxed))));
-                    last = Instant::now();
                 }
             }
         });
@@ -230,9 +230,10 @@ pub fn twins(folder: &str, hidden: bool, stop: &AtomicBool, mut tell: impl FnMut
     let root = long(folder);
     let pool = hands(&root);
     let (seen, read, goal) = (AtomicUsize::new(0), AtomicU64::new(0), AtomicU64::new(0));
+    let (done_tx, done_rx) = mpsc::channel::<()>();
     let groups = thread::scope(|scope| {
         let work = scope.spawn(|| {
-            pool.install(|| {
+            let out = pool.install(|| {
                 let found = Mutex::new(Vec::new());
                 let mut avoid = untouchable();
                 // Si se pide dentro de una de ellas, es que se quiere.
@@ -253,13 +254,12 @@ pub fn twins(folder: &str, hidden: bool, stop: &AtomicBool, mut tell: impl FnMut
                 });
                 groups.retain(|g| g.len() > 1);
                 groups
-            })
+            });
+            drop(done_tx);
+            out
         });
-        let mut last = Instant::now();
-        while !work.is_finished() {
-            thread::sleep(Duration::from_millis(20));
-            if last.elapsed() > Duration::from_millis(300) && !stop.load(Relaxed) {
-                last = Instant::now();
+        while matches!(done_rx.recv_timeout(Duration::from_millis(300)), Err(mpsc::RecvTimeoutError::Timeout)) {
+            if !stop.load(Relaxed) {
                 tell(vec![], match (read.load(Relaxed) * 100).checked_div(goal.load(Relaxed)) {
                     None => format!("Buscando duplicados… {} archivos", thousands(seen.load(Relaxed))),
                     Some(part) => format!("Comparando el contenido… {} %", part.min(99)),

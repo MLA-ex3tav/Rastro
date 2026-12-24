@@ -18,7 +18,7 @@ use windows_sys::Win32::{
         Threading::{CREATE_NO_WINDOW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
     },
     UI::{
-        Shell::{FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_Programs, SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify, SHDeleteEmptyKeyW},
+        Shell::{FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_Programs, SHCNE_ASSOCCHANGED, SHCNE_UPDATEITEM, SHCNF_FLUSH, SHCNF_IDLIST, SHCNF_PATHW, SHChangeNotify, SHDeleteEmptyKeyW},
         WindowsAndMessaging::{EnumWindows, GetClassNameW, GetWindowThreadProcessId, PostMessageW, SMTO_NORMAL, SendMessageTimeoutW, WM_CLOSE},
     },
 };
@@ -87,7 +87,9 @@ pub fn install(options: Options) -> io::Result<()> {
         shell::link(&link, &exe).map_err(io::Error::other)?;
     }
     set_desktop(options.desktop)?;
-    set_menu(options.menu)
+    set_menu(options.menu)?;
+    refresh_icons();
+    Ok(())
 }
 
 /// Pone o quita el acceso directo del escritorio.
@@ -231,8 +233,19 @@ pub fn settle() -> bool {
     let updated = read_text(ENTRY, "DisplayVersion").as_deref() != Some(VERSION);
     if updated {
         let _ = register();
+        refresh_icons();
     }
     updated
+}
+
+/// Windows guarda copias de los iconos: sin avisarle, la barra de tareas y los accesos siguen con el de la versión anterior.
+fn refresh_icons() {
+    let links = [&FOLDERID_Programs, &FOLDERID_Desktop].into_iter().filter_map(shortcut).filter(|l| l.exists());
+    for path in std::iter::once(target()).chain(links) {
+        let path = wide(&path.to_string_lossy());
+        unsafe { SHChangeNotify(SHCNE_UPDATEITEM as i32, SHCNF_PATHW | SHCNF_FLUSH, path.as_ptr().cast(), null()) };
+    }
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, null(), null()) };
 }
 
 /// La ficha de «Aplicaciones instaladas» de Windows.
@@ -335,11 +348,14 @@ pub fn write_number(key: &str, name: &str, value: u32) -> io::Result<()> {
 }
 
 pub fn read_text(key: &str, name: &str) -> Option<String> {
-    let (mut out, mut size) = ([0u16; 512], 1024);
-    let code = unsafe {
-        RegGetValueW(HKEY_CURRENT_USER, wide(key).as_ptr(), wide(name).as_ptr(), RRF_RT_REG_SZ, null_mut(), out.as_mut_ptr().cast(), &mut size)
-    };
-    (code == 0).then(|| text_of(&out))
+    let (key, name) = (wide(key), wide(name));
+    let read = |out: *mut u16, size: &mut u32| unsafe { RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ, null_mut(), out.cast(), size) == 0 };
+    let mut size = 0;
+    if !read(null_mut(), &mut size) {
+        return None;
+    }
+    let mut out = vec![0u16; size as usize / 2 + 1];
+    read(out.as_mut_ptr(), &mut size).then(|| text_of(&out))
 }
 
 pub fn read_number(key: &str, name: &str) -> Option<u32> {

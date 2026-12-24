@@ -1,6 +1,7 @@
 //! Trabajo en segundo plano. La ventana solo recibe avisos con el resultado ya hecho.
 
 use std::{
+    collections::HashMap,
     io,
     ptr::null_mut,
     sync::{Arc, Condvar, Mutex, RwLock, atomic::{AtomicBool, Ordering}, mpsc},
@@ -8,6 +9,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use rayon::prelude::*;
+use windows_sys::Win32::System::Threading;
 use windows_sys::Win32::{
     Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
     Storage::FileSystem::*,
@@ -19,16 +22,21 @@ use windows_sys::Win32::{
 };
 
 use crate::{
+    copy,
     feed,
+    filter::Filter,
     folder::{self, Move, Place, Row, wide},
-    index::Index,
+    index::{Group, Index},
     measure,
     picture::{self, Picture},
+    undo::Undo,
     update::News,
     wire::Message,
 };
 
 const MAX_RESULTS: usize = 500;
+/// Con filtros se busca para repasar, no para encontrar uno.
+const MAX_FILTERED: usize = 5_000;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Phase {
@@ -74,8 +82,10 @@ pub enum Event {
     /// Miniatura pedida; `None` si se descartó por ir demasiado atrasada y puede volver a pedirse.
     Thumb { key: ThumbKey, picture: Option<Picture> },
     Update(News),
-    /// Mejor que pegue Windows en esa carpeta.
-    PasteByWindows { folder: String },
+    /// Se ha hecho algo que se puede deshacer, o se ha intentado: puede faltar algo en las listas.
+    Did(Option<Undo>),
+    /// Se ha deshecho, y si hay que poder volver a intentarlo.
+    Undone { text: String, again: Option<Undo> },
 }
 
 /// Ruta y fecha: si el archivo cambia, su miniatura es otra.
@@ -86,6 +96,8 @@ pub struct Query {
     pub step: Move,
     pub folder: String,
     pub text: String,
+    /// Ya no hace falta.
+    pub stop: Arc<AtomicBool>,
 }
 
 pub struct App {
@@ -95,8 +107,39 @@ pub struct App {
     notify: Box<dyn Fn(Event) + Send + Sync>,
 }
 
+/// Los de una carpeta que pasan el filtro, con sus datos.
+fn look_at(group: &Group, filter: &Filter) -> Vec<(Row, u64)> {
+    let row = |name: &str, meta: &std::fs::Metadata| {
+        let mut row = Row { name: name.to_owned(), folder: group.folder.clone(), ..Default::default() };
+        row.fill(meta);
+        filter.fits(row.size, row.modified).then_some(row)
+    };
+    let folder = copy::long(&group.folder);
+    if group.names.len() < 4 {
+        let one = |(name, _, score): &(String, bool, u32)| Some((row(name, &std::fs::symlink_metadata(folder.join(name)).ok()?)?, (group.noise + score) as u64));
+        return group.names.iter().filter_map(one).collect();
+    }
+    // Muchos juntos: leer la carpeta los trae todos de una vez.
+    let wanted: HashMap<&str, u32> = group.names.iter().map(|n| (n.0.as_str(), n.2)).collect();
+    let items = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    items
+        .filter_map(|item| {
+            let name = item.file_name();
+            let name = name.to_str()?;
+            let score = wanted.get(name)?;
+            Some((row(name, &item.metadata().ok()?)?, (group.noise + score) as u64))
+        })
+        .collect()
+}
+
 /// Detiene la vigilancia de una carpeta al soltarse.
 pub struct Watch(Arc<AtomicBool>);
+
+impl Watch {
+    pub fn over(stop: &Arc<AtomicBool>) -> Watch {
+        Watch(stop.clone())
+    }
+}
 
 impl Drop for Watch {
     fn drop(&mut self) {
@@ -263,28 +306,48 @@ impl App {
     /// Miniaturas: primero las últimas pedidas, que son las que están a la vista.
     pub fn thumbs(&'static self) -> mpsc::Sender<(ThumbKey, i32)> {
         let (send, jobs) = mpsc::channel::<(ThumbKey, i32)>();
-        let line = Arc::new((Mutex::new(Vec::<(ThumbKey, i32)>::new()), Condvar::new()));
-        for _ in 0..3 {
-            let line = line.clone();
+        // Lo que espera, y si está en un disco sólido.
+        let line = Arc::new((Mutex::new((Vec::<(ThumbKey, i32)>::new(), false)), Condvar::new()));
+        let (keep, kept) = mpsc::channel::<(String, i32)>();
+        let cores = thread::available_parallelism().map_or(4, |n| n.get());
+        for hand in 0..(cores / 2).clamp(3, 6) {
+            let (line, keep) = (line.clone(), keep.clone());
             thread::spawn(move || {
                 crate::shell::start();
                 loop {
                     let (key, side) = {
-                        let mut waiting = line.1.wait_while(line.0.lock().unwrap(), |w| w.is_empty()).unwrap();
-                        waiting.pop().unwrap()
+                        // Un disco mecánico va peor cuantos más le piden a la vez.
+                        let mut waiting = line.1.wait_while(line.0.lock().unwrap(), |w| w.0.is_empty() || hand >= 3 && !w.1).unwrap();
+                        waiting.0.pop().unwrap()
                     };
-                    let picture = picture::thumbnail(&key.0, side, true).unwrap_or_default();
+                    let (picture, missing) = picture::small(&key.0, side);
+                    if missing {
+                        let _ = keep.send((key.0.clone(), side));
+                    }
                     self.send(Event::Thumb { key, picture: Some(picture) });
                 }
             });
         }
+        // Las hechas aquí se guardan después, sin prisa, donde las guarda Windows: la próxima vez salen al momento.
         thread::spawn(move || {
+            crate::shell::start();
+            unsafe { Threading::SetThreadPriority(Threading::GetCurrentThread(), Threading::THREAD_MODE_BACKGROUND_BEGIN) };
+            for (path, side) in kept {
+                thread::sleep(Duration::from_millis(20));
+                let _ = picture::thumbnail(&path, side, false);
+            }
+        });
+        thread::spawn(move || {
+            let mut disks: HashMap<String, bool> = HashMap::new();
             for job in jobs {
+                let root: String = job.0.0.chars().take(3).collect();
+                let solid = root.ends_with(":\\") && *disks.entry(root.clone()).or_insert_with(|| crate::copy::disk_of(std::path::Path::new(&root)).solid);
                 let mut waiting = line.0.lock().unwrap();
-                waiting.push(job);
-                let dropped = if waiting.len() > 300 { Some(waiting.remove(0)) } else { None };
+                waiting.0.push(job);
+                waiting.1 = solid;
+                let dropped = if waiting.0.len() > 300 { Some(waiting.0.remove(0)) } else { None };
                 drop(waiting);
-                line.1.notify_one();
+                line.1.notify_all();
                 if let Some((key, _)) = dropped {
                     self.send(Event::Thumb { key, picture: None });
                 }
@@ -299,8 +362,13 @@ impl App {
         thread::spawn(move || {
             let mut waiting = None;
             while let Some(job) = waiting.take().or_else(|| jobs.recv().ok()) {
-                let Query { turn, step, folder, text } = jobs.try_iter().last().unwrap_or(job);
-                let found = self.index.read().unwrap().search_in(&folder, &text, MAX_RESULTS);
+                let Query { turn, step, folder, text, stop } = jobs.try_iter().last().unwrap_or(job);
+                let filter = Filter::parse(&text);
+                if !filter.is_plain() {
+                    waiting = self.filtered(turn, step, folder, text, &filter, &stop, &jobs);
+                    continue;
+                }
+                let found = self.index.read().unwrap().search_in(&folder, &filter.words, MAX_RESULTS);
                 let (rows, total) = match found {
                     None => (Err(io::ErrorKind::Unsupported.into()), 0),
                     Some(found) => {
@@ -331,6 +399,71 @@ impl App {
             }
         });
         send
+    }
+
+    /// Busca con filtros. El índice solo sabe nombres: tamaño y fecha se preguntan al disco, carpeta por carpeta.
+    /// Si mientras tanto llega otra búsqueda, la devuelve.
+    #[allow(clippy::too_many_arguments)]
+    fn filtered(&self, turn: u64, step: Move, folder: String, text: String, filter: &Filter, stop: &AtomicBool, jobs: &mpsc::Receiver<Query>) -> Option<Query> {
+        let groups = self.index.read().unwrap().gather(&folder, &filter.words, &|name, dir| filter.accepts(name, dir));
+        let place = Place::Search { folder, query: text };
+        if filter.needs_disk() {
+            self.send(Event::Note { turn, text: "Buscando…".into() });
+        }
+        let send = |step, rows: io::Result<Vec<Row>>, total| self.send(Event::Listed { turn, listing: Listing { place: place.clone(), step, choose: None, rows, total } });
+        let Some(mut groups) = groups else {
+            send(step, Err(io::ErrorKind::Unsupported.into()), 0);
+            return None;
+        };
+        let mut total = 0;
+        if !filter.needs_disk() {
+            total = groups.iter().map(|g| g.names.len()).sum();
+            let mut left = MAX_FILTERED;
+            for group in &mut groups {
+                group.names.truncate(left);
+                left -= group.names.len();
+            }
+            groups.retain(|g| !g.names.is_empty());
+        }
+        // Menor es mejor: lo más grande, lo más nuevo o lo que más se parece.
+        let rank = |row: &Row, score: u64| match filter {
+            Filter { size: Some(_), .. } => u64::MAX - row.size.unwrap_or(0),
+            Filter { date: Some(_), .. } => u64::MAX - row.modified.unwrap_or(0),
+            _ => score,
+        };
+        let mut best: Vec<(u64, Row)> = Vec::new();
+        let (mut step, mut shown, mut counted) = (step, Instant::now(), 0);
+        let tidy = |best: &mut Vec<(u64, Row)>| {
+            best.sort_by_key(|b| b.0);
+            best.truncate(MAX_FILTERED);
+        };
+        let rows = |best: &[(u64, Row)]| best.iter().enumerate().map(|(i, b)| Row { seq: i as u32, ..b.1.clone() }).collect::<Vec<_>>();
+        let first = step != Move::Stay;
+        for (done, some) in groups.chunks(128).enumerate() {
+            if let Ok(newer) = jobs.try_recv() {
+                return Some(newer);
+            }
+            if stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            let found: Vec<(u64, Row)> = some.par_iter().flat_map_iter(|g| look_at(g, filter).into_iter().map(|(row, score)| (rank(&row, score), row))).collect();
+            counted += found.len();
+            best.extend(found);
+            // La primera vez se va viendo; al repetirla, la lista no se vacía para volver a llenarse.
+            if first && shown.elapsed() > Duration::from_millis(400) {
+                tidy(&mut best);
+                send(std::mem::replace(&mut step, Move::Stay), Ok(rows(&best)), total.max(counted));
+                self.send(Event::Note { turn, text: format!("Buscando… {} %", (done + 1) * 128 * 100 / groups.len().max(1).next_multiple_of(128)) });
+                shown = Instant::now();
+            }
+            if best.len() > MAX_FILTERED * 4 {
+                tidy(&mut best);
+            }
+        }
+        tidy(&mut best);
+        send(step, Ok(rows(&best)), if filter.needs_disk() { counted } else { total });
+        self.send(Event::Note { turn, text: filter.odd.as_ref().map(|w| format!("No entiendo «{w}»: no se ha tenido en cuenta")).unwrap_or_default() });
+        None
     }
 
     /// Índice de la carpeta personal, sin pedir nada. No hace nada si ya hay una lectura en marcha.

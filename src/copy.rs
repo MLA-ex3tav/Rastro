@@ -33,7 +33,9 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::{folder::wide, window::known_folder};
+use crate::{folder::wide, undo::Step, window::known_folder};
+
+mod pack;
 
 /// Desde aquí se copia por trozos, para poder seguir por donde iba.
 const BIG: u64 = if cfg!(test) { 8 << 20 } else { 64 << 20 };
@@ -56,10 +58,20 @@ pub enum Policy {
 
 const POLICIES: [(Policy, &str); 4] = [(Policy::Replace, "reemplazar"), (Policy::Newer, "nuevos"), (Policy::Skip, "saltar"), (Policy::Both, "ambos")];
 
-/// Lo que hay que copiar, tal como se guarda en disco.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Task {
+    Copy,
+    /// Sacar lo que hay en un archivo comprimido, a la carpeta `to`.
+    Unpack,
+    /// Meterlo todo en el ZIP `to`.
+    Pack,
+}
+
+/// Lo que hay que hacer, tal como se guarda en disco.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Order {
     pub id: String,
+    pub task: Task,
     pub cut: bool,
     pub verify: bool,
     pub to: String,
@@ -106,6 +118,10 @@ fn with_tail(name: &str, tail: &str, dir: bool) -> String {
     }
 }
 
+fn new_id() -> String {
+    format!("{:016x}", SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_nanos() as u64))
+}
+
 impl Order {
     /// Prepara el encargo. Devuelve el motivo si no se puede hacer.
     pub fn new(to: &str, sources: &[String], cut: bool, verify: bool) -> Result<Order, &'static str> {
@@ -132,13 +148,18 @@ impl Order {
             used.insert(name.to_lowercase());
             from.push((path.clone(), name));
         }
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_nanos() as u64);
-        Ok(Order { id: format!("{stamp:016x}"), cut, verify, to: if base.ends_with(':') { format!("{base}\\") } else { base.to_owned() }, from, policy: None })
+        Ok(Order { id: new_id(), task: Task::Copy, cut, verify, to: if base.ends_with(':') { format!("{base}\\") } else { base.to_owned() }, from, policy: None })
     }
 
     /// Ningún nombre de Windows puede llevar tabuladores ni saltos de línea.
     fn text(&self) -> String {
-        let mut out = format!("rastro 1\n{}\n", if self.cut { "mover" } else { "copiar" });
+        let what = match self.task {
+            Task::Unpack => "extraer",
+            Task::Pack => "comprimir",
+            Task::Copy if self.cut => "mover",
+            Task::Copy => "copiar",
+        };
+        let mut out = format!("rastro 1\n{what}\n");
         if self.verify {
             out += "comprobar\n";
         }
@@ -154,7 +175,7 @@ impl Order {
 
     fn parse(id: &str, text: &str) -> Option<Order> {
         let mut lines = text.lines();
-        let mut order = Order { id: id.into(), cut: false, verify: false, to: String::new(), from: vec![], policy: None };
+        let mut order = Order { id: id.into(), task: Task::Copy, cut: false, verify: false, to: String::new(), from: vec![], policy: None };
         if lines.next()? != "rastro 1" {
             return None;
         }
@@ -163,6 +184,8 @@ impl Order {
             match line.split('\t').collect::<Vec<_>>()[..] {
                 ["mover"] => order.cut = true,
                 ["copiar"] => order.cut = false,
+                ["extraer"] => order.task = Task::Unpack,
+                ["comprimir"] => order.task = Task::Pack,
                 ["comprobar"] => order.verify = true,
                 ["repetidos", name] => order.policy = POLICIES.iter().find(|p| p.1 == name).map(|p| p.0),
                 ["a", to] => order.to = to.into(),
@@ -195,6 +218,28 @@ impl Order {
         Order::parse(id, &fs::read_to_string(path).ok()?)
     }
 
+    /// Deja escrito cómo se deshace. Lo viejo ya no se va a deshacer: se borra.
+    fn record(&self, folder: &Path, steps: &[Step]) {
+        for file in fs::read_dir(folder).into_iter().flatten().flatten() {
+            let old = file.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e > Duration::from_secs(24 * 3600)));
+            if old && file.path().extension().is_some_and(|e| e == "hecho") {
+                let _ = fs::remove_file(file.path());
+            }
+        }
+        let text: String = steps
+            .iter()
+            .map(|step| match step {
+                Step::Remove(path) => format!("quitar\t{path}\n"),
+                Step::Back { now, was } => format!("volver\t{now}\t{was}\n"),
+                Step::Folder { now, was } => format!("carpeta\t{now}\t{}\n", was.as_deref().unwrap_or_default()),
+                Step::Restore { .. } => String::new(),
+            })
+            .collect();
+        if !text.is_empty() {
+            let _ = fs::create_dir_all(folder).and_then(|()| fs::write(self.file(folder, "hecho"), text + "fin\n"));
+        }
+    }
+
     pub fn forget(&self, folder: &Path) {
         for kind in ["copia", "diario"] {
             let _ = fs::remove_file(self.file(folder, kind));
@@ -209,6 +254,7 @@ impl Order {
                 let _ = fs::remove_file(part);
             }
         }
+        self.sweep_scratch();
         self.forget(folder);
     }
 
@@ -216,6 +262,32 @@ impl Order {
     pub fn started(&self, folder: &Path) -> bool {
         self.file(folder, "diario").exists()
     }
+}
+
+/// Cómo quedó un encargo.
+pub enum Trace {
+    Running,
+    Done(Vec<Step>),
+    /// No llegó a hacer nada.
+    Nothing,
+}
+
+/// Lo que hizo un encargo, para deshacerlo.
+pub fn trace(folder: &Path, id: &str) -> Trace {
+    if folder.join(format!("{id}.copia")).exists() {
+        return Trace::Running;
+    }
+    let text = fs::read_to_string(folder.join(format!("{id}.hecho"))).unwrap_or_default();
+    if !text.ends_with("fin\n") {
+        return Trace::Nothing;
+    }
+    let step = |line: &str| match line.split('\t').collect::<Vec<_>>()[..] {
+        ["quitar", path] => Some(Step::Remove(path.into())),
+        ["volver", now, was] => Some(Step::Back { now: now.into(), was: was.into() }),
+        ["carpeta", now, was] => Some(Step::Folder { now: now.into(), was: (!was.is_empty()).then(|| was.into()) }),
+        _ => None,
+    };
+    Trace::Done(text.lines().filter_map(step).collect())
 }
 
 /// Los encargos pendientes, del más antiguo al más nuevo.
@@ -301,6 +373,8 @@ pub struct Job {
     wake: Condvar,
     /// En marcha, en pausa o cancelado.
     want: AtomicUsize,
+    /// Cancelado de verdad, y no parado para seguir otro día.
+    dropped: AtomicBool,
     pub files: AtomicUsize,
     pub files_done: AtomicUsize,
     pub bytes: AtomicU64,
@@ -557,6 +631,7 @@ impl Job {
             phase: Mutex::new(Phase::Looking),
             wake: Condvar::new(),
             want: AtomicUsize::new(RUN),
+            dropped: AtomicBool::new(false),
             files: AtomicUsize::new(0),
             files_done: AtomicUsize::new(0),
             bytes: AtomicU64::new(0),
@@ -579,6 +654,12 @@ impl Job {
     pub fn stop(&self) {
         self.want.store(STOP, Relaxed);
         self.nudge();
+    }
+
+    /// Lo deja para siempre: al parar borra lo que iba a medias.
+    pub fn cancel(&self) {
+        self.dropped.store(true, Relaxed);
+        self.stop();
     }
 
     pub fn answer(&self, policy: Policy) {
@@ -655,7 +736,13 @@ impl Job {
                 self.order.lock().unwrap().forget(&self.folder);
                 Phase::Done
             }
-            Err(_) => Phase::Stopped,
+            Err(_) => {
+                // Antes de decir que ha parado: la ventana puede cerrarse en ese momento.
+                if self.dropped.load(Relaxed) {
+                    self.order.lock().unwrap().abandon(&self.folder);
+                }
+                Phase::Stopped
+            }
         };
         self.set(phase);
     }
@@ -672,7 +759,15 @@ impl Job {
             }
         }
         self.set(Phase::Looking);
+        if order.task != Task::Copy {
+            // Si se corta, se empieza de nuevo: basta con saber que se llegó a empezar.
+            let _ = append(&diary_file, "mirado\n");
+            return if order.task == Task::Pack { self.pack(&order) } else { self.unpack(&order) };
+        }
+        // Lo que no está todavía será nuestro entero.
+        let fresh: Vec<bool> = order.from.iter().map(|(_, name)| !exists(&to.join(name))).collect();
         let mut plan = self.look(&order, &to, &diary)?;
+        let had: HashSet<PathBuf> = diary.before.clone().unwrap_or_else(|| plan.clashes.iter().map(|i| i.to.clone()).collect());
         if diary.before.is_none() {
             // Se apunta qué había antes de tocar nada: lo demás que aparezca es nuestro.
             let mut text = String::from("mirado\n");
@@ -699,9 +794,13 @@ impl Job {
         }
         self.set(Phase::Copying);
 
+        let mut made = HashSet::new();
         for (from, to) in &plan.folders {
             if !self.go_on() {
                 return Err(Trouble::Stopped);
+            }
+            if !exists(to) {
+                made.insert(to.as_path());
             }
             while let Err(error) = make_folder(from, to) {
                 match self.trouble(error, from, to) {
@@ -715,10 +814,10 @@ impl Job {
             }
         }
 
-        let copied = Mutex::new(vec![false; plan.files.len()]);
+        let copied: Vec<AtomicBool> = (0..plan.files.len()).map(|_| AtomicBool::new(false)).collect();
         let (send, finished) = channel();
         let over = AtomicBool::new(false);
-        let unsure = thread::scope(|scope| {
+        let result = thread::scope(|scope| {
             let diary_file = &diary_file;
             let over = &over;
             let keeper = scope.spawn(move || keep_diary(finished, diary_file, over));
@@ -727,11 +826,14 @@ impl Job {
             drop(send);
             let unsure = keeper.join().unwrap();
             result.map(|()| unsure)
-        })?;
-        if order.cut {
-            self.delete_originals(&plan, &copied.into_inner().unwrap(), &unsure)?;
+        });
+        let copied: Vec<bool> = copied.into_iter().map(AtomicBool::into_inner).collect();
+        let result = result.and_then(|unsure| if order.cut { self.delete_originals(&plan, &copied, &unsure) } else { Ok(()) });
+        // Parado para seguir otro día no se deshace: aún no ha terminado.
+        if result.is_ok() || self.dropped.load(Relaxed) {
+            order.record(&self.folder, &traces(&order, &to, &fresh, &plan, &copied, &had, &made));
         }
-        Ok(())
+        result
     }
 
     /// Recorre los orígenes y los compara con el destino.
@@ -846,7 +948,7 @@ impl Job {
         Ok(())
     }
 
-    fn copy_all(&self, order: &Order, plan: &Plan, diary: &Diary, diary_file: &Path, copied: &Mutex<Vec<bool>>, finished: &Sender<(PathBuf, PathBuf)>) -> Result<(), Trouble> {
+    fn copy_all(&self, order: &Order, plan: &Plan, diary: &Diary, diary_file: &Path, copied: &[AtomicBool], finished: &Sender<(PathBuf, PathBuf)>) -> Result<(), Trouble> {
         let to = long(&order.to);
         let disks = [Some(disk_of(&to)), plan.files.first().map(|i| disk_of(&i.from))];
         let hands = if disks.iter().flatten().all(|d| d.solid) { SOLID_HANDS } else { MOVING_HANDS };
@@ -863,7 +965,9 @@ impl Job {
                 if !self.go_on() {
                     return Err(Trouble::Stopped);
                 }
-                *self.now.lock().unwrap() = item.from.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                if let Ok(mut now) = self.now.try_lock() {
+                    *now = item.from.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                }
                 let before = AtomicU64::new(0);
                 let done = match () {
                     _ if small_fat && item.size > u32::MAX as u64 => Err(Trouble::File("El disco usa FAT32, que no admite archivos de más de 4 GB".into())),
@@ -873,7 +977,7 @@ impl Job {
                 let whole = item.size * (1 + order.verify as u64);
                 match done {
                     Ok(()) => {
-                        copied.lock().unwrap()[index] = true;
+                        copied[index].store(true, Relaxed);
                         let _ = finished.send((item.from.clone(), item.to.clone()));
                     }
                     Err(Trouble::File(reason)) => self.fail(&item.from, reason),
@@ -911,7 +1015,8 @@ impl Job {
         let into = if item.over { part } else { &item.to };
         let data = (self, AtomicU64::new(0), item.size);
         let flags = if item.over { 0 } else { COPY_FILE_FAIL_IF_EXISTS };
-        let ok = unsafe { CopyFileExW(wide_path(&item.from).as_ptr(), wide_path(into).as_ptr(), Some(progress), (&raw const data).cast(), null_mut(), flags) } != 0;
+        let cb: LPPROGRESS_ROUTINE = if item.size > 64 << 10 { Some(progress) } else { None };
+        let ok = unsafe { CopyFileExW(wide_path(&item.from).as_ptr(), wide_path(into).as_ptr(), cb, (&raw const data).cast(), null_mut(), flags) } != 0;
         // Si se cancela o falla, Windows borra lo que llevara.
         let error = io::Error::last_os_error();
         before.fetch_add(data.1.load(Relaxed), Relaxed);
@@ -1101,6 +1206,33 @@ impl Job {
         }
         Ok(())
     }
+}
+
+/// Cómo se deshace una copia o un traslado. Lo que se sustituyó no puede volver, y no se toca.
+fn traces(order: &Order, to: &Path, fresh: &[bool], plan: &Plan, copied: &[bool], had: &HashSet<PathBuf>, made: &HashSet<&Path>) -> Vec<Step> {
+    let mut steps = Vec::new();
+    for ((path, name), fresh) in order.from.iter().zip(fresh) {
+        let (from, top) = (long(path), to.join(name));
+        if *fresh && !exists(&top) {
+            continue;
+        }
+        if *fresh && order.cut && !exists(&from) {
+            steps.push(Step::Back { now: plain(&top), was: plain(&from) });
+            continue;
+        }
+        let ours = plan.files.iter().zip(copied).filter(|(_, ok)| **ok).map(|(i, _)| i).chain(&plan.ready);
+        let ours: Vec<&Item> = ours.filter(|i| i.from.starts_with(&from) && !had.contains(&i.to)).collect();
+        // Con originales a los dos lados se va uno a uno.
+        let moved = order.cut && ours.iter().any(|i| !exists(&i.from));
+        if *fresh && !moved {
+            steps.push(Step::Remove(plain(&top)));
+            continue;
+        }
+        let folders = plan.folders.iter().filter(|(f, t)| f.starts_with(&from) && made.contains(t.as_path()));
+        steps.extend(folders.map(|(f, t)| Step::Folder { now: plain(t), was: (order.cut && !exists(f)).then(|| plain(f)) }));
+        steps.extend(ours.into_iter().map(|i| if order.cut && !exists(&i.from) { Step::Back { now: plain(&i.to), was: plain(&i.from) } } else { Step::Remove(plain(&i.to)) }));
+    }
+    steps
 }
 
 /// Medido en un NVMe y en discos mecánicos.
@@ -1410,9 +1542,81 @@ mod tests {
     }
 
     #[test]
+    fn what_it_did_can_be_undone() {
+        crate::shell::start();
+        let folder = std::env::temp_dir().join(format!("rastro-volver-{}", std::process::id()));
+        let jobs = folder.join("encargos");
+        let text = |p: &str| folder.join(p).to_string_lossy().into_owned();
+        let reset = || {
+            for d in ["de", "a"] {
+                let _ = fs::remove_dir_all(folder.join(d));
+            }
+            fs::create_dir_all(folder.join("de\\c\\sub")).unwrap();
+            fs::create_dir_all(folder.join("a")).unwrap();
+            fs::write(folder.join("de\\c\\sub\\1.txt"), "uno").unwrap();
+            fs::write(folder.join("de\\c\\2.txt"), "dos").unwrap();
+            fs::write(folder.join("de\\s.txt"), "suelto").unwrap();
+        };
+        let act = |cut: bool, policy| {
+            let mut order = Order::new(&text("a"), &[text("de\\c"), text("de\\s.txt")], cut, false).unwrap();
+            order.policy = policy;
+            order.save(&jobs).unwrap();
+            let id = order.id.clone();
+            assert!(matches!(trace(&jobs, &id), Trace::Running));
+            let job = Job::new(order, jobs.clone());
+            job.run();
+            let Trace::Done(steps) = trace(&jobs, &id) else { panic!() };
+            steps
+        };
+        let there = |p: &str| folder.join(p).exists();
+        for cut in [false, true] {
+            // Todo nuevo: se va o vuelve entero.
+            reset();
+            let steps = act(cut, None);
+            assert_eq!(steps.len(), 2);
+            assert!(there("a\\c\\sub\\1.txt") && there("de\\s.txt") != cut);
+            assert_eq!(crate::undo::undo(0, &steps), crate::undo::Outcome::Done(0));
+            assert!(there("de\\c\\sub\\1.txt") && there("de\\s.txt") && !there("a\\c") && !there("a\\s.txt"), "{steps:?}");
+            // La carpeta ya estaba, con lo suyo y con un archivo que se sustituye: eso no se toca.
+            reset();
+            fs::create_dir_all(folder.join("a\\c")).unwrap();
+            fs::create_dir(folder.join("de\\c\\vacía")).unwrap();
+            fs::write(folder.join("a\\c\\mio.txt"), "mío").unwrap();
+            fs::write(folder.join("a\\s.txt"), "viejo").unwrap();
+            let steps = act(cut, Some(Policy::Replace));
+            assert_eq!(steps.len(), 4, "{steps:?}");
+            assert!(there("a\\c\\vacía"));
+            assert_eq!(crate::undo::undo(0, &steps), crate::undo::Outcome::Done(0));
+            assert!(there("a\\c\\mio.txt") && there("a\\s.txt") && !there("a\\c\\2.txt") && !there("a\\c\\sub") && !there("a\\c\\vacía"));
+            assert!(there("de\\c\\2.txt") && there("de\\c\\sub\\1.txt") && there("de\\c\\vacía"));
+        }
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn cancelling_leaves_nothing_behind() {
+        let folder = std::env::temp_dir().join(format!("rastro-cancelar-{}", std::process::id()));
+        let jobs = folder.join("encargos");
+        fs::create_dir_all(folder.join("a")).unwrap();
+        fs::write(folder.join("x.txt"), "x").unwrap();
+        for dropped in [true, false] {
+            let order = Order::new(&folder.join("a").to_string_lossy(), &[folder.join("x.txt").to_string_lossy().into_owned()], false, false).unwrap();
+            order.save(&jobs).unwrap();
+            let job = Job::new(order, jobs.clone());
+            if dropped { job.cancel() } else { job.stop() }
+            job.run();
+            assert_eq!(*job.phase.lock().unwrap(), Phase::Stopped);
+            assert_eq!(pending(&jobs).len(), !dropped as usize);
+        }
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
     fn orders_survive_and_bad_ones_are_refused() {
-        let order = Order { id: "1f".into(), cut: true, verify: true, to: r"\\nas\ñ".into(), from: vec![(r"C:\a b.txt".into(), "a b.txt".into())], policy: Some(Policy::Newer) };
+        let order = Order { id: "1f".into(), task: Task::Copy, cut: true, verify: true, to: r"\\nas\ñ".into(), from: vec![(r"C:\a b.txt".into(), "a b.txt".into())], policy: Some(Policy::Newer) };
         assert_eq!(Order::parse("1f", &order.text()), Some(order.clone()));
+        let packed = Order { task: Task::Pack, cut: false, ..order.clone() };
+        assert_eq!(Order::parse("1f", &packed.text()), Some(packed));
         assert!(Order::parse("1f", order.text().trim_end_matches("fin\n")).is_none());
         assert!(Order::parse("1f", &order.text().replace("\ta b.txt", "\t..\\x")).is_none());
         assert_eq!(plain(&long(r"\\nas\ñ\x")), r"\\nas\ñ\x");

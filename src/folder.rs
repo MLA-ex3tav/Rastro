@@ -13,9 +13,10 @@ use std::{
 
 use rayon::prelude::*;
 use windows_sys::Win32::{
+    Foundation::{HANDLE, INVALID_HANDLE_VALUE},
     Storage::FileSystem::{
-        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives,
-        GetVolumeInformationW,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM, FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic, FindExSearchNameMatch,
+        FindFirstFileExW, FindNextFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW, WIN32_FIND_DATAW,
     },
     UI::Shell::StrCmpLogicalW,
 };
@@ -133,20 +134,42 @@ impl Row {
 }
 
 pub fn read(folder: &str, show_hidden: bool) -> io::Result<Vec<Row>> {
-    let base = if folder.ends_with('\\') { folder.to_owned() } else { format!("{folder}\\") };
-    let mut rows = Vec::new();
-    for item in std::fs::read_dir(&base)? {
-        // Los datos vienen con el propio listado: no hay una consulta por archivo.
-        let Ok(item) = item else { continue };
-        let Ok(meta) = item.metadata() else { continue };
-        let attributes = meta.file_attributes();
-        let system = attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) == FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
-        if system || (!show_hidden && attributes & FILE_ATTRIBUTE_HIDDEN != 0) {
-            continue;
+    struct Find(HANDLE);
+    impl Drop for Find {
+        fn drop(&mut self) {
+            unsafe { FindClose(self.0) };
         }
-        let mut row = Row { name: item.file_name().to_string_lossy().into_owned(), folder: base.clone(), seq: rows.len() as u32, ..Default::default() };
-        row.fill(&meta);
-        rows.push(row);
+    }
+    let base = if folder.ends_with('\\') { folder.to_owned() } else { format!("{folder}\\") };
+    let pattern = wide(&format!("{base}*"));
+    let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    let handle = unsafe {
+        FindFirstFileExW(pattern.as_ptr(), FindExInfoBasic, (&raw mut data).cast(), FindExSearchNameMatch, null_mut(), FIND_FIRST_EX_LARGE_FETCH)
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let _guard = Find(handle);
+    let mut rows = Vec::with_capacity(64);
+    loop {
+        let raw = &data.cFileName;
+        let len = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
+        let dots = (len == 1 && raw[0] == b'.' as u16) || (len == 2 && raw[0] == b'.' as u16 && raw[1] == b'.' as u16);
+        if !dots {
+            let attributes = data.dwFileAttributes;
+            let system = attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) == FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
+            if !system && (show_hidden || attributes & FILE_ATTRIBUTE_HIDDEN == 0) {
+                let dir = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+                let size = (!dir).then(|| ((data.nFileSizeHigh as u64) << 32) | data.nFileSizeLow as u64);
+                let modified = Some(((data.ftLastWriteTime.dwHighDateTime as u64) << 32) | data.ftLastWriteTime.dwLowDateTime as u64);
+                let hidden = attributes & FILE_ATTRIBUTE_HIDDEN != 0;
+                let name = String::from_utf16_lossy(&raw[..len]);
+                rows.push(Row { name, folder: base.clone(), dir, size, modified, hidden, seq: rows.len() as u32, ..Default::default() });
+            }
+        }
+        if unsafe { FindNextFileW(handle, &mut data) } == 0 {
+            break;
+        }
     }
     Ok(rows)
 }
@@ -217,31 +240,103 @@ pub enum Key {
     Group,
 }
 
+/// Orden natural ASCII sin pasar por FFI: "foto2" va antes que "foto10".
+fn natural_ascii(a: &[u8], b: &[u8]) -> Ordering {
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        let (ca, cb) = (a[i], b[j]);
+        if ca.is_ascii_digit() && cb.is_ascii_digit() {
+            let (ia, ib) = (i, j);
+            while i < a.len() && a[i].is_ascii_digit() {
+                i += 1;
+            }
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            let mut sa = &a[ia..i];
+            let mut sb = &b[ib..j];
+            while sa.len() > 1 && sa[0] == b'0' {
+                sa = &sa[1..];
+            }
+            while sb.len() > 1 && sb[0] == b'0' {
+                sb = &sb[1..];
+            }
+            let ord = sa.len().cmp(&sb.len()).then_with(|| sa.cmp(sb)).then_with(|| (i - ia).cmp(&(j - ib)));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        } else {
+            let ord = ca.to_ascii_lowercase().cmp(&cb.to_ascii_lowercase());
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            i += 1;
+            j += 1;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
 /// El orden de Windows: "foto2" va antes que "foto10".
-fn natural(a: &[u16], b: &[u16]) -> Ordering {
-    unsafe { StrCmpLogicalW(a.as_ptr(), b.as_ptr()) }.cmp(&0)
+fn natural_str(a: &str, a_wide: &[u16], b: &str, b_wide: &[u16]) -> Ordering {
+    if a_wide.is_empty() && b_wide.is_empty() {
+        natural_ascii(a.as_bytes(), b.as_bytes())
+    } else if a_wide.is_empty() {
+        let aw = wide(a);
+        unsafe { StrCmpLogicalW(aw.as_ptr(), b_wide.as_ptr()) }.cmp(&0)
+    } else if b_wide.is_empty() {
+        let bw = wide(b);
+        unsafe { StrCmpLogicalW(a_wide.as_ptr(), bw.as_ptr()) }.cmp(&0)
+    } else {
+        unsafe { StrCmpLogicalW(a_wide.as_ptr(), b_wide.as_ptr()) }.cmp(&0)
+    }
 }
 
 /// Carpetas primero, como el Explorador; al invertir, después.
 pub fn sort(rows: &mut Vec<Row>, key: Key, descending: bool) {
+    let any_non_ascii = rows.iter().any(|r| !r.name.is_ascii() || (key == Key::Folder && !r.folder.is_ascii()));
+    if !any_non_ascii && !matches!(key, Key::Kind) {
+        rows.par_sort_unstable_by(|a, b| {
+            if key == Key::Relevance {
+                return a.seq.cmp(&b.seq);
+            }
+            let by_key = match key {
+                Key::Folder => natural_ascii(a.folder.as_bytes(), b.folder.as_bytes()),
+                Key::Modified => a.modified.cmp(&b.modified),
+                Key::Size | Key::Weight | Key::Share => a.size.cmp(&b.size),
+                Key::Free => a.free.cmp(&b.free),
+                Key::Group => a.free.cmp(&b.free).then(a.seq.cmp(&b.seq)),
+                _ => Ordering::Equal,
+            };
+            let dirs = if matches!(key, Key::Weight | Key::Share) { Ordering::Equal } else { b.dir.cmp(&a.dir) };
+            let order = dirs.then(by_key).then_with(|| natural_ascii(a.name.as_bytes(), b.name.as_bytes())).then(a.seq.cmp(&b.seq));
+            if descending { order.reverse() } else { order }
+        });
+        return;
+    }
     let mut keyed: Vec<_> = std::mem::take(rows)
         .into_par_iter()
         .map(|row| {
-            let name = wide(&row.name);
-            let extra = match key {
-                Key::Folder => wide(&row.folder),
-                Key::Kind => wide(&row.extension()),
-                _ => vec![0],
+            let name = if row.name.is_ascii() { Vec::new() } else { wide(&row.name) };
+            let extra_str = match key {
+                Key::Kind => row.extension(),
+                _ => String::new(),
             };
-            (name, extra, row)
+            let extra = match key {
+                Key::Folder if !row.folder.is_ascii() => wide(&row.folder),
+                Key::Kind if !extra_str.is_ascii() => wide(&extra_str),
+                _ => Vec::new(),
+            };
+            (name, extra_str, extra, row)
         })
         .collect();
-    keyed.par_sort_unstable_by(|(name_a, extra_a, a), (name_b, extra_b, b)| {
+    keyed.par_sort_unstable_by(|(name_a, extra_sa, extra_a, a), (name_b, extra_sb, extra_b, b)| {
         if key == Key::Relevance {
             return a.seq.cmp(&b.seq);
         }
         let by_key = match key {
-            Key::Folder | Key::Kind => natural(extra_a, extra_b),
+            Key::Folder => natural_str(&a.folder, extra_a, &b.folder, extra_b),
+            Key::Kind => natural_str(extra_sa, extra_a, extra_sb, extra_b),
             Key::Modified => a.modified.cmp(&b.modified),
             Key::Size | Key::Weight | Key::Share => a.size.cmp(&b.size),
             Key::Free => a.free.cmp(&b.free),
@@ -249,10 +344,10 @@ pub fn sort(rows: &mut Vec<Row>, key: Key, descending: bool) {
             _ => Ordering::Equal,
         };
         let dirs = if matches!(key, Key::Weight | Key::Share) { Ordering::Equal } else { b.dir.cmp(&a.dir) };
-        let order = dirs.then(by_key).then_with(|| natural(name_a, name_b)).then(a.seq.cmp(&b.seq));
+        let order = dirs.then(by_key).then_with(|| natural_str(&a.name, name_a, &b.name, name_b)).then(a.seq.cmp(&b.seq));
         if descending { order.reverse() } else { order }
     });
-    rows.extend(keyed.into_iter().map(|k| k.2));
+    rows.extend(keyed.into_iter().map(|k| k.3));
 }
 
 #[derive(Clone, Copy, PartialEq)]

@@ -105,6 +105,11 @@ fn problem(items: &[Item], names: &[String]) -> Option<(usize, &'static str)> {
     None
 }
 
+/// Devuelve sus nombres a varios. Falso si no se pudo, y entonces no ha cambiado ninguno.
+pub fn back(items: &[Item], names: &[String]) -> bool {
+    problem(items, names).is_none() && change(items, names).is_ok()
+}
+
 /// Todos o ninguno: si uno falla, se deshace lo hecho.
 fn change(items: &[Item], names: &[String]) -> io::Result<()> {
     let mut done: Vec<(String, String)> = Vec::new();
@@ -312,6 +317,7 @@ impl Dialog {
         if done.is_ok() {
             let old: Vec<String> = items.iter_mut().zip(names).map(|(item, name)| std::mem::replace(&mut item.1, name)).collect();
             *self.names.borrow_mut() = items.iter().map(|i| i.1.clone()).collect();
+            crate::window::renamed((!undoing).then(|| (items.clone(), old.clone())));
             if !undoing {
                 *self.undo.borrow_mut() = Some(old);
             }

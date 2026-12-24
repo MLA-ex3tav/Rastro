@@ -31,12 +31,13 @@ const ACTION: usize = 3;
 const FIRST: usize = 10;
 
 const WIDTH: i32 = 460;
-const HEIGHT: i32 = 496;
+const HEIGHT: i32 = 526;
 const MARGIN: i32 = 24;
-const FOOT: i32 = 424;
+const FOOT: i32 = 454;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Choice {
+    Resume,
     Thumbs,
     Panel,
     FastCopy,
@@ -48,17 +49,18 @@ enum Choice {
 }
 
 /// Cada casilla con su altura en la ventana.
-const CHOICES: [(Choice, &str, i32); 8] = [
-    (Choice::Thumbs, "Ver los archivos en miniaturas", 42),
-    (Choice::Panel, "Mostrar el panel de vista previa", 72),
-    (Choice::FastCopy, "Copiar con Rastro: más rápido, con cola y pausa", 136),
-    (Choice::Verify, "Comprobar cada archivo después de copiarlo (tarda más)", 166),
-    (Choice::Folders, "Abrir las carpetas con Rastro", 230),
-    (Choice::Menu, "«Abrir en Rastro» en el clic derecho de las carpetas", 260),
-    (Choice::Desktop, "Acceso directo en el escritorio", 290),
-    (Choice::AutoCheck, "Buscar versiones nuevas y avisarme", 354),
+const CHOICES: [(Choice, &str, i32); 9] = [
+    (Choice::Resume, "Seguir donde lo dejé, con las mismas pestañas", 42),
+    (Choice::Thumbs, "Ver los archivos en miniaturas", 72),
+    (Choice::Panel, "Mostrar el panel de vista previa", 102),
+    (Choice::FastCopy, "Copiar con Rastro: más rápido, con cola y pausa", 166),
+    (Choice::Verify, "Comprobar cada archivo después de copiarlo (tarda más)", 196),
+    (Choice::Folders, "Abrir las carpetas con Rastro", 260),
+    (Choice::Menu, "«Abrir en Rastro» en el clic derecho de las carpetas", 290),
+    (Choice::Desktop, "Acceso directo en el escritorio", 320),
+    (Choice::AutoCheck, "Buscar versiones nuevas y avisarme", 384),
 ];
-const TITLES: [(&str, i32); 4] = [("Al abrir Rastro", 16), ("Copiar y mover", 110), ("Windows", 204), ("Actualizaciones", 328)];
+const TITLES: [(&str, i32); 4] = [("Al abrir Rastro", 16), ("Copiar y mover", 140), ("Windows", 234), ("Actualizaciones", 358)];
 
 /// Qué hace el botón de abajo.
 #[derive(Clone, Copy, PartialEq)]
@@ -67,6 +69,36 @@ pub enum Action {
     Update,
     /// Hay algo en marcha.
     Wait,
+}
+
+/// Abrir con las pestañas de la última vez.
+pub fn resumes() -> bool {
+    install::read_number(SETTINGS, "Resume") != Some(0)
+}
+
+/// Las pestañas de la última vez, como las escribe `window`.
+pub fn session() -> String {
+    install::read_text(SETTINGS, "Session").unwrap_or_default()
+}
+
+pub fn keep_session(text: &str) {
+    let _ = install::write_text(SETTINGS, "Session", text);
+}
+
+/// Carpetas fijadas en el panel de la izquierda. Ninguna ruta puede llevar `|`.
+pub fn favorites() -> Vec<String> {
+    install::read_text(SETTINGS, "Favorites").unwrap_or_default().split('|').filter(|p| !p.is_empty()).map(str::to_owned).collect()
+}
+
+/// Añade o quita una. Dice si se pudo guardar.
+pub fn set_favorite(path: &str, on: bool) -> bool {
+    // Se vuelve a leer: puede haberla cambiado otra ventana.
+    let mut all = favorites();
+    all.retain(|p| !p.eq_ignore_ascii_case(path));
+    if on {
+        all.push(path.to_owned());
+    }
+    install::write_text(SETTINGS, "Favorites", &all.join("|")).is_ok()
 }
 
 pub fn thumbs() -> bool {
@@ -108,7 +140,7 @@ struct Fonts {
 
 struct Settings {
     window: HWND,
-    checks: [HWND; 8],
+    checks: [HWND; 9],
     button: HWND,
     status: RefCell<String>,
     action: Cell<Action>,
@@ -153,9 +185,10 @@ pub fn open(owner: HWND, text: &str, action: Action) {
             CreateWindowExW(0, w!("BUTTON"), wide(text).as_ptr(), style, 0, 0, 0, 0, window, id as HMENU, instance, null())
         };
         let options = install::options();
-        let mut checks = [null_mut(); 8];
+        let mut checks = [null_mut(); 9];
         for (i, (choice, text, _)) in CHOICES.into_iter().enumerate() {
             let (on, usable) = match choice {
+                Choice::Resume => (resumes(), true),
                 Choice::Thumbs => (thumbs(), true),
                 Choice::Panel => (panel(), true),
                 Choice::FastCopy => (fast_copy(), true),
@@ -266,6 +299,11 @@ impl Settings {
         let on = unsafe { SendMessageW(self.checks[at], BM_GETCHECK, 0, 0) } == BST_CHECKED as isize;
         let keep = |name| install::write_number(SETTINGS, name, on as u32);
         let done = match CHOICES[at].0 {
+            Choice::Resume => keep("Resume").inspect(|_| {
+                if !on {
+                    keep_session("");
+                }
+            }),
             Choice::Thumbs => keep("Thumbs").inspect(|_| window::use_thumbs(on)),
             Choice::Panel => keep("Panel").inspect(|_| window::use_panel(on)),
             Choice::FastCopy => keep("FastCopy").inspect(|_| unsafe {

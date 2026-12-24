@@ -50,13 +50,13 @@ struct Reader<'a, 'x> {
     m: Measure,
 }
 
-enum Block {
+pub(super) enum Block {
     Lines { lines: Vec<Line>, before: f32, after: f32, page_before: bool, fill: Option<u32> },
     Row { height: f32, items: Vec<Item> },
 }
 
-struct Flow {
-    pages: Vec<Page>,
+pub(super) struct Flow {
+    pub(super) pages: Vec<Page>,
     y: f32,
     size: (f32, f32),
     margin: [f32; 4],
@@ -563,6 +563,12 @@ fn span(cell: Node) -> usize {
 }
 
 impl Flow {
+    pub(super) fn new(size: (f32, f32), margin: [f32; 4]) -> Flow {
+        let mut flow = Flow { pages: Vec::new(), y: 0.0, size, margin };
+        flow.new_page();
+        flow
+    }
+
     fn new_page(&mut self) {
         self.pages.push(Page { width: self.size.0, height: self.size.1, items: Vec::new() });
         self.y = self.margin[1];
@@ -583,7 +589,7 @@ impl Flow {
         page.height = page.height.max(y + margin.min(30.0));
     }
 
-    fn add(&mut self, block: Block) {
+    pub(super) fn add(&mut self, block: Block) {
         match block {
             Block::Lines { lines, before, after, page_before, fill } => {
                 if page_before && self.y > self.margin[1] {
