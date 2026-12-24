@@ -1,13 +1,17 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod document;
 mod feed;
 mod folder;
 mod index;
+mod pdf;
 mod picture;
+mod office;
 mod preview;
 mod install;
 mod reader;
+mod settings;
 mod setup;
 mod shell;
 mod style;
@@ -22,6 +26,12 @@ fn main() {
         && flag == "--indexer"
     {
         std::process::exit(reader::run(pipe));
+    }
+    // Y sin permisos, de lector de PDF.
+    if let [_, flag] = args.as_slice()
+        && flag == "--pdf"
+    {
+        std::process::exit(pdf::run());
     }
     let words: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
     match words.as_slice() {

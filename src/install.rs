@@ -18,7 +18,7 @@ use windows_sys::Win32::{
         Threading::{CREATE_NO_WINDOW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
     },
     UI::{
-        Shell::{FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_Programs, SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify},
+        Shell::{FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_Programs, SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify, SHDeleteEmptyKeyW},
         WindowsAndMessaging::{EnumWindows, GetClassNameW, GetWindowThreadProcessId, PostMessageW, WM_CLOSE},
     },
 };
@@ -40,6 +40,9 @@ const MENUS: [(&str, &str); 3] = [
     (r"Software\Classes\Drive\shell\Rastro", "%1"),
     (r"Software\Classes\Directory\Background\shell\Rastro", "%V"),
 ];
+const CLASSES: &str = r"Software\Classes";
+/// Lo que había antes de abrir las carpetas con Rastro, para dejarlo igual.
+const BEFORE: &str = r"Software\Rastro\Before";
 const OLD: &str = "rastro-viejo-";
 
 #[derive(Clone, Copy)]
@@ -82,15 +85,24 @@ pub fn install(options: Options) -> io::Result<()> {
     if let Some(link) = shortcut(&FOLDERID_Programs) {
         shell::link(&link, &exe).map_err(io::Error::other)?;
     }
-    if let Some(link) = shortcut(&FOLDERID_Desktop) {
-        if options.desktop {
-            shell::link(&link, &exe).map_err(io::Error::other)?;
-        } else {
-            let _ = fs::remove_file(link);
-        }
+    set_desktop(options.desktop)?;
+    set_menu(options.menu)
+}
+
+/// Pone o quita el acceso directo del escritorio.
+pub fn set_desktop(on: bool) -> io::Result<()> {
+    match shortcut(&FOLDERID_Desktop) {
+        Some(link) if on => shell::link(&link, &target()).map_err(io::Error::other),
+        Some(link) if link.exists() => fs::remove_file(link),
+        _ => Ok(()),
     }
+}
+
+/// Pone o quita «Abrir en Rastro» del clic derecho.
+pub fn set_menu(on: bool) -> io::Result<()> {
+    let exe = target();
     for (key, folder) in MENUS {
-        if options.menu {
+        if on {
             write_text(key, "", "Abrir en Rastro")?;
             write_text(key, "Icon", &exe.to_string_lossy())?;
             write_text(&format!(r"{key}\command"), "", &format!("\"{}\" \"{folder}\"", exe.display()))?;
@@ -100,6 +112,79 @@ pub fn install(options: Options) -> io::Result<()> {
     }
     unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, null(), null()) };
     Ok(())
+}
+
+/// Lo que hace que Windows abra carpetas, discos y Win+E con Rastro. Las órdenes van antes que quien las usa.
+fn takeover(exe: &Path) -> [(&'static str, &'static str, String); 6] {
+    const WIN_E: &str = r"CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow\command";
+    let open = format!("\"{}\" \"%1\"", exe.display());
+    [
+        (r"Directory\shell\open\command", "", open.clone()),
+        (r"Drive\shell\open\command", "", open),
+        (r"Directory\shell", "", "open".into()),
+        (r"Drive\shell", "", "open".into()),
+        (WIN_E, "", format!("\"{}\"", exe.display())),
+        // Vacío: tapa el de Windows, que manda más que la orden.
+        (WIN_E, "DelegateExecute", String::new()),
+    ]
+}
+
+pub fn opens_folders() -> bool {
+    takeover(&target()).iter().all(|(key, name, ours)| read_text(&format!(r"{CLASSES}\{key}"), name).as_ref() == Some(ours))
+}
+
+/// Abre las carpetas con Rastro, o vuelve a lo que hubiera antes.
+pub fn set_opens_folders(on: bool) -> io::Result<()> {
+    let done = if on { take_folders(CLASSES, BEFORE, &target()) } else { give_folders_back(CLASSES, BEFORE, &target()) };
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, null(), null()) };
+    done
+}
+
+fn take_folders(classes: &str, before: &str, exe: &Path) -> io::Result<()> {
+    let take = || {
+        for (key, name, ours) in takeover(exe) {
+            let path = format!(r"{classes}\{key}");
+            let old = read_text(&path, name);
+            if old.as_ref() == Some(&ours) {
+                continue;
+            }
+            let saved = format!("{key}|{name}");
+            match old {
+                Some(old) => write_text(before, &saved, &old)?,
+                // Hay algo que no se sabría devolver: mejor no tocarlo.
+                None if has_value(&path, name) => return Err(io::ErrorKind::Unsupported.into()),
+                None => delete_value(before, &saved)?,
+            }
+            write_text(&path, name, &ours)?;
+        }
+        Ok(())
+    };
+    // A medias, las carpetas podrían no abrirse.
+    take().inspect_err(|_| drop(give_folders_back(classes, before, exe)))
+}
+
+fn give_folders_back(classes: &str, before: &str, exe: &Path) -> io::Result<()> {
+    let mut done = Ok(());
+    for (key, name, ours) in takeover(exe).into_iter().rev() {
+        let path = format!(r"{classes}\{key}");
+        // Si otro programa lo ha cambiado después, es suyo.
+        if read_text(&path, name) == Some(ours) {
+            let back = match read_text(before, &format!("{key}|{name}")) {
+                Some(old) => write_text(&path, name, &old),
+                None => delete_value(&path, name),
+            };
+            done = done.and(back);
+        }
+        // Las claves que se queden vacías, de dentro afuera.
+        let mut empty = path.as_str();
+        while empty.len() > classes.len() && unsafe { SHDeleteEmptyKeyW(HKEY_CURRENT_USER, wide(empty).as_ptr()) } == 0 {
+            empty = empty.rsplit_once('\\').map_or("", |(parent, _)| parent);
+        }
+    }
+    if done.is_ok() {
+        delete_key(before);
+    }
+    done
 }
 
 /// Pone otro ejecutable en su sitio. Windows deja renombrar un programa abierto, pero no sobrescribirlo.
@@ -139,12 +224,14 @@ fn clean(home: &Path) {
     }
 }
 
-/// Tras una actualización, la versión nueva pone al día su registro al abrirse.
-pub fn settle() {
+/// Tras una actualización, la versión nueva pone al día su registro al abrirse. Dice si era el caso.
+pub fn settle() -> bool {
     clean(&home());
-    if read_text(ENTRY, "DisplayVersion").as_deref() != Some(VERSION) {
+    let updated = read_text(ENTRY, "DisplayVersion").as_deref() != Some(VERSION);
+    if updated {
         let _ = register();
     }
+    updated
 }
 
 /// La ficha de «Aplicaciones instaladas» de Windows.
@@ -169,6 +256,8 @@ fn register() -> io::Result<()> {
 
 /// Quita accesos y registro. Los archivos se borran en `erase`, cuando este programa termine.
 pub fn uninstall() {
+    // Lo primero: sin el programa, las carpetas dejarían de abrirse.
+    let _ = set_opens_folders(false);
     unsafe { EnumWindows(Some(close_window), 0) };
     for folder in [&FOLDERID_Programs, &FOLDERID_Desktop] {
         if let Some(link) = shortcut(folder) {
@@ -248,6 +337,18 @@ pub fn read_number(key: &str, name: &str) -> Option<u32> {
     (code == 0).then_some(out)
 }
 
+fn has_value(key: &str, name: &str) -> bool {
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, wide(key).as_ptr(), wide(name).as_ptr(), RRF_RT_ANY, null_mut(), null_mut(), null_mut()) == 0 }
+}
+
+fn delete_value(key: &str, name: &str) -> io::Result<()> {
+    match unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, wide(key).as_ptr(), wide(name).as_ptr()) } {
+        // 2: ya no estaba.
+        0 | 2 => Ok(()),
+        code => Err(io::Error::from_raw_os_error(code as i32)),
+    }
+}
+
 fn delete_key(key: &str) {
     unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(key).as_ptr()) };
 }
@@ -255,6 +356,41 @@ fn delete_key(key: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folders_go_back_to_how_they_were() {
+        let root = format!(r"Software\RastroTest-{}", std::process::id());
+        let (classes, before) = (format!(r"{root}\Classes"), format!(r"{root}\Before"));
+        let exe = Path::new(r"C:\Rastro\rastro.exe");
+        let at = |key: &str| format!(r"{classes}\{key}");
+        let all = || takeover(exe).map(|(key, name, _)| (has_value(&at(key), name), read_text(&at(key), name)));
+        // Otro explorador ya puesto en las carpetas, y otra entrada en los discos.
+        write_text(&at(r"Directory\shell"), "", "otro").unwrap();
+        write_text(&at(r"Directory\shell\open\command"), "", "otro.exe").unwrap();
+        write_text(&at(r"Drive\shell\Otro"), "", "Otro").unwrap();
+        let start = all();
+        // Activarlo dos veces no debe perder lo que había.
+        take_folders(&classes, &before, exe).unwrap();
+        take_folders(&classes, &before, exe).unwrap();
+        assert!(takeover(exe).iter().all(|(key, name, ours)| read_text(&at(key), name).as_ref() == Some(ours)));
+        give_folders_back(&classes, &before, exe).unwrap();
+        assert_eq!(all(), start);
+        assert_eq!(read_text(&at(r"Drive\shell\Otro"), "").as_deref(), Some("Otro"));
+        // No quedan claves nuestras vacías: borrarlas daría «no existe».
+        for key in [r"CLSID", r"Drive\shell\open"] {
+            assert_eq!(unsafe { SHDeleteEmptyKeyW(HKEY_CURRENT_USER, wide(&at(key)).as_ptr()) }, 2, "{key}");
+        }
+        // Lo que otro programa cambie después se respeta.
+        take_folders(&classes, &before, exe).unwrap();
+        write_text(&at(r"Drive\shell"), "", "nuevo").unwrap();
+        give_folders_back(&classes, &before, exe).unwrap();
+        assert_eq!(read_text(&at(r"Drive\shell"), "").as_deref(), Some("nuevo"));
+        // Lo que no se sabe devolver no se toca, y no queda nada a medias.
+        write_number(&at(r"Drive\shell"), "", 7).unwrap();
+        assert!(take_folders(&classes, &before, exe).is_err());
+        assert_eq!(all()[..3], start[..3]);
+        delete_key(&root);
+    }
 
     #[test]
     fn a_running_program_can_be_replaced() {

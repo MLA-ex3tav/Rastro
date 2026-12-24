@@ -39,6 +39,7 @@ use crate::{
     folder::{self, History, Key, Move, Place, Row, crumbs, wide},
     install, shell,
     preview::{Preview, WM_VIEW},
+    settings::{self, Action},
     style::{self, Bitmap, Theme, draw, fill, round, text_of, text_width, thousands},
     update::{self, News},
 };
@@ -52,6 +53,9 @@ const TIMER_COUNT: usize = 1;
 const TIMER_RETRY: usize = 2;
 const TIMER_SLOW: usize = 3;
 const TIMER_DELETE: usize = 4;
+const TIMER_CHECK: usize = 5;
+/// Una ventana puede quedarse abierta días: también mira de vez en cuando si hay versión nueva.
+const CHECK_EVERY: u32 = 30 * 60 * 1000;
 /// Lado de las miniaturas.
 const THUMB: i32 = 96;
 const CF_HDROP: u32 = 15;
@@ -73,8 +77,12 @@ const RENAME: usize = 18;
 const DELETE: usize = 19;
 const THUMBS: usize = 20;
 const PANEL: usize = 21;
-const EVERYWHERE: usize = 22;
-const UPDATE: usize = 23;
+const SETTINGS: usize = 22;
+const EVERYWHERE: usize = 23;
+const UPDATE: usize = 24;
+// Los del aviso.
+const NOW: usize = 25;
+const LATER: usize = 26;
 // Solo en menús y teclado.
 const TERMINAL: usize = 30;
 const PROPERTIES: usize = 31;
@@ -96,7 +104,7 @@ const fn icon_button(id: usize, glyph: &'static str, name: &'static str, tip: &'
     Button { id, glyph, name, tip, wide: false }
 }
 
-const BUTTONS: [Button; 14] = [
+const BUTTONS: [Button; 17] = [
     icon_button(BACK, "\u{E72B}", "Atrás", "Atrás (Alt+Izquierda)"),
     icon_button(FORWARD, "\u{E72A}", "Adelante", "Adelante (Alt+Derecha)"),
     icon_button(UP, "\u{E74A}", "Subir", "Subir una carpeta (Alt+Arriba)"),
@@ -109,9 +117,20 @@ const BUTTONS: [Button; 14] = [
     icon_button(DELETE, "\u{E74D}", "Eliminar", "Eliminar (Supr)"),
     icon_button(THUMBS, "\u{E8A9}", "Miniaturas", "Miniaturas o lista (Ctrl+Mayús+2 y Ctrl+Mayús+6)"),
     icon_button(PANEL, "\u{E89F}", "Vista previa", "Panel de vista previa (Alt+P). Espacio: verlo en grande"),
+    icon_button(SETTINGS, "\u{E713}", "Ajustes", "Ajustes (Ctrl+,)"),
     Button { id: EVERYWHERE, glyph: "\u{E721}", name: "Buscar en todos los discos", tip: "Pide permiso de administrador para leer los nombres", wide: true },
     Button { id: UPDATE, glyph: "\u{E896}", name: "Actualizar Rastro", tip: "Descarga la versión nueva y vuelve a abrir esta carpeta", wide: true },
+    Button { id: NOW, glyph: "", name: "Actualizar ahora", tip: "Descarga la versión nueva y vuelve a abrir esta carpeta", wide: true },
+    Button { id: LATER, glyph: "", name: "Más tarde", tip: "Vuelve a avisar mañana", wide: true },
 ];
+
+/// El aviso de versión nueva, sobre la esquina de la lista.
+#[derive(Clone, Copy, PartialEq)]
+enum Notice {
+    Offer,
+    Working,
+    Failed(&'static str),
+}
 
 struct Column {
     key: Key,
@@ -190,6 +209,7 @@ struct Ui {
     header: HWND,
     tree: HWND,
     buttons: Vec<HWND>,
+    card: HWND,
     app: &'static App,
     events: Receiver<Event>,
     searcher: Sender<Query>,
@@ -242,6 +262,7 @@ struct Ui {
     /// Versión nueva disponible, y si ya se está descargando.
     newer: RefCell<Option<String>>,
     updating: Cell<bool>,
+    notice: Cell<Option<Notice>>,
 
     nodes: RefCell<Vec<Option<Node>>>,
     computer: Cell<usize>,
@@ -280,7 +301,7 @@ pub fn run(start: Option<&str>) {
         create(start.map_or(Place::Computer, |p| Place::of(&folder::typed_path(p))));
         let mut message: MSG = zeroed();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
-            if !ui().is_some_and(|ui| ui.key(&message)) {
+            if !settings::takes(&message) && !ui().is_some_and(|ui| ui.key(&message)) {
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
@@ -321,6 +342,9 @@ unsafe fn create(start: Place) {
         let list_style = LVS_REPORT | LVS_OWNERDATA | LVS_EDITLABELS | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS;
         let list = child(WC_LISTVIEWW, "Archivos", WS_VISIBLE | WS_CLIPSIBLINGS | list_style, ID_LIST);
 
+        let card = child(w!("STATIC"), "", WS_CLIPSIBLINGS, 0);
+        SetWindowLongPtrW(card, GWL_STYLE, GetWindowLongPtrW(card, GWL_STYLE) & !(WS_TABSTOP as isize));
+
         let extended = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_HEADERDRAGDROP | LVS_EX_LABELTIP;
         SendMessageW(list, LVM_SETEXTENDEDLISTVIEWSTYLE, extended as usize, extended as isize);
         SendMessageW(list, LVM_SETCALLBACKMASK, LVIS_CUT as usize, 0);
@@ -345,13 +369,14 @@ unsafe fn create(start: Place) {
             header: SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND,
             tree,
             buttons,
+            card,
             app,
             events,
             searcher: app.searcher(),
             icon_reader: app.icons(),
             thumb_reader: app.thumbs(),
             preview: Preview::new(window, style::theme(), dpi),
-            panel: Cell::new(false),
+            panel: Cell::new(settings::panel()),
             large: Cell::new(false),
             viewed: RefCell::default(),
             as_thumbs: Cell::new(false),
@@ -385,6 +410,7 @@ unsafe fn create(start: Place) {
             last_focus: Cell::new(list),
             newer: RefCell::default(),
             updating: Cell::new(false),
+            notice: Cell::new(None),
             nodes: RefCell::default(),
             computer: Cell::new(0),
             kinds: RefCell::default(),
@@ -399,6 +425,7 @@ unsafe fn create(start: Place) {
         UI.with(|u| u.set(ui).ok().unwrap());
 
         SetWindowSubclass(list, Some(list_procedure), 1, 0);
+        SetWindowSubclass(card, Some(card_procedure), 1, 0);
         ui.tooltips();
         ui.apply_theme();
         ui.apply_dpi();
@@ -408,12 +435,21 @@ unsafe fn create(start: Place) {
         GetWindowRect(window, &mut r);
         SetWindowPos(window, null_mut(), r.left, r.top, ui.px(1120), ui.px(700), SWP_NOZORDER | SWP_NOACTIVATE);
         ui.update_buttons();
+        if settings::thumbs() {
+            ui.show_thumbs(true);
+        }
         ui.navigate(start, Move::New, None);
         ShowWindow(window, SW_SHOWNORMAL);
+        // Con Win+E, Windows pide que la primera orden de mostrarse no valga.
+        if IsWindowVisible(window) == 0 {
+            ShowWindow(window, SW_SHOWNORMAL);
+            SetForegroundWindow(window);
+        }
         SetFocus(list);
         // Una copia suelta o en desarrollo no se actualiza sola.
         if install::is_installed_copy() {
-            update::check(app, false);
+            update::start(app);
+            SetTimer(window, TIMER_CHECK, CHECK_EVERY, None);
         }
     }
 }
@@ -558,7 +594,9 @@ impl Ui {
                 place(self.button(id), x, top, size, tall);
                 x += self.px(40);
             }
-            let mut right = a.all.right - self.px(8);
+            let mut right = a.all.right - self.px(8) - size;
+            place(self.button(SETTINGS), right, top, size, tall);
+            right -= self.px(8);
             let (update, wanted) = (self.button(UPDATE), self.px(160));
             let updates = self.newer.borrow().is_some() && right - x > wanted;
             place(update, right - wanted, top, wanted, tall);
@@ -580,7 +618,71 @@ impl Ui {
             // La vista previa vive en otro hilo: se le pide que se coloque, sin esperarla.
             let flags = SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS | if shown { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
             SetWindowPos(self.preview.window, HWND_TOP, from, first, (a.all.right - from).max(0), height.max(0), flags);
+            self.place_card(a.all.right - a.panel, a.foot);
             InvalidateRect(self.window, null(), 0);
+        }
+    }
+
+    /// El aviso va encima de la lista, sin tapar su barra de desplazamiento ni la vista previa.
+    unsafe fn place_card(&self, right: i32, foot: i32) {
+        let notice = self.notice.get().filter(|_| !self.large.get());
+        let (width, height) = (self.px(360), self.px(if self.notice.get() == Some(Notice::Working) { 76 } else { 120 }));
+        let (x, y) = (right - width - self.px(24), foot - height - self.px(24));
+        let show = |control, on: bool, x, y, w, h| unsafe {
+            SetWindowPos(control, HWND_TOP, x, y, w, h, SWP_NOACTIVATE | if on { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW });
+            InvalidateRect(control, null(), 0);
+        };
+        show(self.card, notice.is_some(), x, y, width, height);
+        let asks = notice.is_some_and(|n| n != Notice::Working);
+        let (tall, top) = (self.px(32), y + height - self.px(48));
+        // El último queda delante, y es el primero al que llega la tecla Tab.
+        show(self.button(LATER), asks, x + self.px(172), top, self.px(110), tall);
+        show(self.button(NOW), asks, x + self.px(16), top, self.px(148), tall);
+    }
+
+    fn set_notice(&self, notice: Option<Notice>) {
+        self.notice.set(notice);
+        let (title, detail) = self.notice_text();
+        unsafe {
+            // Para los lectores de pantalla.
+            SetWindowTextW(self.card, wide(&format!("{title}. {detail}")).as_ptr());
+            SetWindowTextW(self.button(NOW), wide(self.now_name()).as_ptr());
+            if notice.is_none_or(|n| n == Notice::Working) && [self.button(NOW), self.button(LATER)].contains(&GetFocus()) {
+                SetFocus(self.list);
+            }
+        }
+        self.layout();
+    }
+
+    fn now_name(&self) -> &'static str {
+        if matches!(self.notice.get(), Some(Notice::Failed(_))) { "Reintentar" } else { "Actualizar ahora" }
+    }
+
+    fn notice_text(&self) -> (String, &'static str) {
+        let version = self.newer.borrow().clone().unwrap_or_default();
+        match self.notice.get() {
+            None => (String::new(), ""),
+            Some(Notice::Offer) => (format!("Ya está disponible Rastro {version}"), "Tarda unos segundos y vuelve a abrir esta carpeta."),
+            Some(Notice::Working) => (format!("Actualizando a Rastro {version}…"), "Se volverá a abrir solo en cuanto termine."),
+            Some(Notice::Failed(problem)) => (problem.into(), "Puedes volver a intentarlo ahora o más tarde."),
+        }
+    }
+
+    unsafe fn paint_card(&self) {
+        unsafe {
+            let mut paint: PAINTSTRUCT = zeroed();
+            let dc = BeginPaint(self.card, &mut paint);
+            let mut area: RECT = zeroed();
+            GetClientRect(self.card, &mut area);
+            let (t, fonts) = (self.theme.get(), self.fonts());
+            fill(dc, &area, t.content);
+            round(dc, &area, self.px(8), t.card, t.line);
+            let (title, detail) = self.notice_text();
+            let line = |top: i32| RECT { left: self.px(48), top: self.px(top), right: area.right - self.px(12), bottom: self.px(top + 24) };
+            draw(dc, fonts.glyph, t.accent, "\u{E896}", RECT { left: self.px(14), right: self.px(42), ..line(14) }, DT_CENTER);
+            draw(dc, fonts.text, t.text, &title, line(14), DT_END_ELLIPSIS);
+            draw(dc, fonts.text, t.quiet, detail, line(38), DT_END_ELLIPSIS);
+            EndPaint(self.card, &paint);
         }
     }
 
@@ -690,6 +792,16 @@ impl Ui {
         let Some(info) = BUTTONS.get(draw_info.hdr.idFrom.wrapping_sub(BACK)) else { return };
         let (t, fonts, dc, area) = (self.theme.get(), self.fonts(), draw_info.hdc, draw_info.rc);
         let is = |state| draw_info.uItemState & state != 0;
+        if matches!(info.id, NOW | LATER) {
+            let on = is(CDIS_HOT) || is(CDIS_SELECTED);
+            let (back, color, border) = match info.id {
+                NOW => (if on { t.accent_hot } else { t.accent }, t.on_accent, t.accent),
+                _ => (if on { t.hot } else { t.card }, t.text, t.line),
+            };
+            fill(dc, &area, t.card);
+            round(dc, &area, self.px(4), back, if is(CDIS_FOCUS) { t.text } else { border });
+            return draw(dc, fonts.text, color, if info.id == NOW { self.now_name() } else { info.name }, area, DT_CENTER);
+        }
         fill(dc, &area, t.bar);
         let disabled = is(CDIS_DISABLED);
         let back = match () {
@@ -920,25 +1032,36 @@ impl Ui {
 
     fn update_news(&self, news: News) {
         match news {
-            News::Available(version) => {
-                if self.newer.borrow().as_ref() != Some(&version) {
-                    self.say(&format!("Hay una versión nueva de Rastro: la {version}"));
-                }
+            // Ya se está poniendo.
+            News::Available { .. } if self.updating.get() => {}
+            News::Available { version, notify } => {
+                // Con los ajustes abiertos se cuenta allí, junto al botón.
+                let notify = !settings::status(&format!("Disponible la versión {version}"), Action::Update) && notify;
                 *self.newer.borrow_mut() = Some(version);
-                self.layout();
+                if notify {
+                    self.say("");
+                }
+                self.set_notice(if notify { Some(Notice::Offer) } else { self.notice.get() });
             }
-            News::UpToDate => self.say(&format!("Tienes la última versión de Rastro: la {}", install::VERSION)),
+            News::Updated => self.say(&format!("Rastro se ha actualizado a la versión {}", install::VERSION)),
+            News::UpToDate => {
+                settings::status("Tienes la última versión", Action::Check);
+            }
             News::Installed => {
                 if new_window(self.now().folder()).is_ok() {
                     unsafe { PostMessageW(self.window, WM_CLOSE, 0, 0) };
                 } else {
+                    self.set_notice(None);
                     self.say("Rastro se ha actualizado: ciérralo y vuelve a abrirlo");
                 }
             }
-            News::Failed(problem) => {
-                self.updating.set(false);
+            News::Failed(problem) if self.updating.replace(false) => {
                 self.update_buttons();
-                self.say(problem);
+                settings::status(problem, Action::Update);
+                self.set_notice(Some(Notice::Failed(problem)));
+            }
+            News::Failed(problem) => {
+                settings::status(problem, Action::Check);
             }
         }
     }
@@ -1267,7 +1390,7 @@ impl Ui {
                 matches!(history.now, Place::Folder(_)) && ready
             }
             CUT | DELETE | DELETE_FOREVER | RENAME => files && unsafe { SendMessageW(self.list, LVM_GETSELECTEDCOUNT, 0, 0) } > 0,
-            UPDATE => !self.updating.get(),
+            UPDATE | NOW => !self.updating.get(),
             COPY | COPY_PATH | OPEN => unsafe { SendMessageW(self.list, LVM_GETSELECTEDCOUNT, 0, 0) > 0 },
             _ => true,
         }
@@ -1373,14 +1496,28 @@ impl Ui {
                 });
             }
             EVERYWHERE => self.app.index_everything(),
-            UPDATE => {
+            UPDATE | NOW => {
                 self.updating.set(true);
                 self.update_buttons();
-                self.say("Descargando la versión nueva de Rastro…");
+                self.set_notice(Some(Notice::Working));
+                settings::status("Actualizando…", Action::Wait);
                 update::install(self.app);
             }
+            LATER => {
+                update::postpone();
+                self.set_notice(None);
+            }
+            SETTINGS => {
+                let newer = self.newer.borrow().clone();
+                let (text, action) = match newer {
+                    _ if self.updating.get() => ("Actualizando…".into(), Action::Wait),
+                    Some(version) => (format!("Disponible la versión {version}"), Action::Update),
+                    None => ("Explorador de archivos".into(), Action::Check),
+                };
+                settings::open(self.window, &text, action);
+            }
             CHECK_UPDATE => {
-                self.say("Buscando actualizaciones…");
+                settings::status("Buscando…", Action::Wait);
                 update::check(self.app, true);
             }
             _ => {}
@@ -1588,14 +1725,12 @@ impl Ui {
                 (TERMINAL, "Abrir terminal aquí"),
                 (0, ""),
                 (PROPERTIES, "Propiedades\tAlt+Entrar"),
+                (0, ""),
+                (SETTINGS, "Ajustes de Rastro\tCtrl+,"),
             ];
             for (id, text) in entries {
                 let grey = if id == 0 || self.allowed(id) { 0 } else { MF_GRAYED };
                 AppendMenuW(menu, if id == 0 { MF_SEPARATOR } else { MF_STRING | grey }, id, wide(text).as_ptr());
-            }
-            if install::is_installed_copy() {
-                AppendMenuW(menu, MF_SEPARATOR, 0, null());
-                AppendMenuW(menu, MF_STRING, CHECK_UPDATE, w!("Buscar actualizaciones de Rastro"));
             }
             let command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, 0, self.window, null()) as usize;
             DestroyMenu(menu);
@@ -1644,6 +1779,7 @@ impl Ui {
             P if alt => self.command(PANEL),
             _ if alt => return false,
             VK_F5 => self.command(REFRESH),
+            VK_OEM_COMMA if control => self.command(SETTINGS),
             L if control => self.edit_address(),
             F if control => self.focus_search(),
             VK_F3 => self.focus_search(),
@@ -1673,12 +1809,16 @@ impl Ui {
                 }
                 unsafe { SetFocus(self.list) };
             }
+            VK_ESCAPE if focus == self.button(NOW) || focus == self.button(LATER) => self.command(LATER),
             VK_RETURN if self.buttons.contains(&focus) => unsafe {
                 SendMessageW(focus, BM_CLICK, 0, 0);
             },
             _ if !in_list => return false,
             VK_SPACE if !control && !typing => self.show_large(!self.large.get()),
             VK_ESCAPE if self.large.get() => self.show_large(false),
+            VK_PRIOR | VK_NEXT | VK_HOME | VK_END if self.large.get() => unsafe {
+                PostMessageW(self.preview.window, WM_KEYDOWN, key as usize, 0);
+            },
             VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN if self.large.get() => {
                 let count = self.rows.borrow().len();
                 let step = if matches!(key, VK_LEFT | VK_UP) { -1 } else { 1 };
@@ -2179,6 +2319,17 @@ unsafe extern "system" fn list_procedure(list: HWND, message: u32, wparam: WPARA
     }
 }
 
+unsafe extern "system" fn card_procedure(card: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, _: usize, _: usize) -> LRESULT {
+    unsafe {
+        match (message, ui()) {
+            (WM_PAINT, Some(ui)) => ui.paint_card(),
+            (WM_ERASEBKGND, _) => return 1,
+            _ => return DefSubclassProc(card, message, wparam, lparam),
+        }
+        0
+    }
+}
+
 impl Ui {
     fn color_field(&self, dc: HDC) -> LRESULT {
         let theme = self.theme.get();
@@ -2214,6 +2365,10 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                     TIMER_COUNT => ui.count(),
                     TIMER_SLOW => ui.still_opening(),
                     TIMER_DELETE => ui.delete_now(),
+                    TIMER_CHECK => {
+                        update::check(ui.app, false);
+                        SetTimer(window, TIMER_CHECK, CHECK_EVERY, None);
+                    }
                     TIMER_RETRY if matches!(ui.now(), Place::Search { .. }) => ui.refresh(None),
                     _ => {}
                 }
@@ -2227,7 +2382,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                         ShowWindow(ui.address, SW_HIDE);
                         ui.repaint_bars();
                     }
-                    (BACK..=UPDATE, BN_CLICKED) => {
+                    (BACK..=LATER, BN_CLICKED) => {
                         SetFocus(ui.list);
                         ui.command(id);
                     }
@@ -2305,6 +2460,27 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             _ => return DefWindowProcW(window, message, wparam, lparam),
         }
         0
+    }
+}
+
+// Lo que piden los ajustes.
+pub fn use_thumbs(on: bool) {
+    if let Some(ui) = ui() {
+        ui.show_thumbs(on);
+    }
+}
+
+pub fn use_panel(on: bool) {
+    if let Some(ui) = ui().filter(|ui| ui.panel.get() != on) {
+        ui.panel.set(on);
+        ui.layout();
+        ui.view_chosen();
+    }
+}
+
+pub fn update_now(known: bool) {
+    if let Some(ui) = ui() {
+        ui.command(if known { UPDATE } else { CHECK_UPDATE });
     }
 }
 

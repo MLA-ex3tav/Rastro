@@ -46,6 +46,11 @@ pub struct Theme {
     pub row_hot: COLORREF,
     pub selected: COLORREF,
     pub selected_hot: COLORREF,
+    /// Fondo del aviso, y el botón principal con su texto.
+    pub card: COLORREF,
+    pub accent: COLORREF,
+    pub accent_hot: COLORREF,
+    pub on_accent: COLORREF,
 }
 
 const LIGHT: Theme = Theme {
@@ -62,6 +67,10 @@ const LIGHT: Theme = Theme {
     row_hot: rgb(0xF2F2F2),
     selected: rgb(0xCCE8FF),
     selected_hot: rgb(0xBDE0FB),
+    card: rgb(0xF9F9F9),
+    accent: rgb(0x005FB8),
+    accent_hot: rgb(0x1A6FBF),
+    on_accent: rgb(0xFFFFFF),
 };
 const DARK: Theme = Theme {
     dark: true,
@@ -77,6 +86,10 @@ const DARK: Theme = Theme {
     row_hot: rgb(0x2A2A2A),
     selected: rgb(0x3F3F3F),
     selected_hot: rgb(0x4A4A4A),
+    card: rgb(0x2B2B2B),
+    accent: rgb(0x60CDFF),
+    accent_hot: rgb(0x5ABCE9),
+    on_accent: rgb(0x000000),
 };
 
 /// El tema que la persona eligió en Windows.
@@ -247,6 +260,7 @@ pub struct Bitmap {
     handle: HBITMAP,
     pub width: i32,
     pub height: i32,
+    opaque: bool,
 }
 
 impl Drop for Bitmap {
@@ -277,7 +291,7 @@ impl Bitmap {
                 return None;
             }
             picture.pixels.as_ptr().copy_to_nonoverlapping(bits.cast(), picture.pixels.len());
-            Some(Bitmap { handle, width, height })
+            Some(Bitmap { handle, width, height, opaque: picture.pixels.iter().all(|p| p >> 24 == 255) })
         }
     }
 
@@ -296,6 +310,22 @@ impl Bitmap {
         let how = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: if faded { 120 } else { 255 }, AlphaFormat: AC_SRC_ALPHA as u8 };
         self.with(dc, |source| unsafe {
             AlphaBlend(dc, x, y, self.width, self.height, source, 0, 0, self.width, self.height, how);
+        });
+    }
+
+    /// Estirada hasta llenar un hueco, con transparencia.
+    pub fn fit(&self, dc: HDC, to: &RECT) {
+        let how = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+        self.with(dc, |source| unsafe {
+            SetStretchBltMode(dc, HALFTONE);
+            SetBrushOrgEx(dc, 0, 0, null_mut());
+            let (w, h) = (to.right - to.left, to.bottom - to.top);
+            // Mezclar no suaviza al reducir: solo cuando hace falta.
+            if self.opaque {
+                StretchBlt(dc, to.left, to.top, w, h, source, 0, 0, self.width, self.height, SRCCOPY);
+            } else {
+                AlphaBlend(dc, to.left, to.top, w, h, source, 0, 0, self.width, self.height, how);
+            }
         });
     }
 

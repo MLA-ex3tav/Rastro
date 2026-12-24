@@ -10,10 +10,10 @@ use windows::{
             Imaging::*,
         },
         System::{
-            Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, StructuredStorage::PROPVARIANT},
+            Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IStream, StructuredStorage::PROPVARIANT},
             Variant::VT_UI2,
         },
-        UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY},
+        UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SHCreateMemStream, SIIGBF, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY},
     },
     core::{Error, HSTRING, Result, w},
 };
@@ -82,6 +82,25 @@ pub fn photo(path: &str, limit: u32) -> Result<Picture> {
     unsafe {
         let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
         let decoder = factory.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
+        decode(&factory, &decoder, limit)
+    }
+}
+
+/// Lo mismo con una imagen que ya está en memoria, como las de un documento.
+pub fn photo_in(bytes: &[u8], limit: u32) -> Result<Picture> {
+    photo_from(&unsafe { SHCreateMemStream(Some(bytes)) }.ok_or_else(Error::empty)?, limit)
+}
+
+pub fn photo_from(stream: &IStream, limit: u32) -> Result<Picture> {
+    unsafe {
+        let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let decoder = factory.CreateDecoderFromStream(stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
+        decode(&factory, &decoder, limit)
+    }
+}
+
+unsafe fn decode(factory: &IWICImagingFactory, decoder: &IWICBitmapDecoder, limit: u32) -> Result<Picture> {
+    unsafe {
         let frame = decoder.GetFrame(0)?;
         let mut original = (0, 0);
         frame.GetSize(&mut original.0, &mut original.1)?;

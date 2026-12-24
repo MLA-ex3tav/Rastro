@@ -1,9 +1,10 @@
-//! Vista previa: fotos, texto y los visores instalados en Windows (PDF, Office...).
+//! Vista previa: fotos, texto, documentos y, para lo demás, los visores instalados en Windows.
 //!
 //! Vive en su propio hilo con su propia ventana: un visor lento o colgado no para el explorador.
 
 use std::{
     cell::{Cell, OnceCell, RefCell},
+    collections::HashMap,
     fs::File,
     io::Read,
     os::windows::fs::MetadataExt,
@@ -40,7 +41,10 @@ use windows_sys::{
 };
 
 use crate::{
+    document::{Document, Page, Painter},
     folder::{Row, wide},
+    office,
+    pdf::{self, Pdf, Problem, Requests},
     picture::{self, Picture},
     shell,
     style::{self, Bitmap, Theme, draw, fill},
@@ -51,6 +55,8 @@ pub const WM_VIEW: u32 = WM_APP + 3;
 const WM_COMMANDS: u32 = WM_APP;
 const LIMIT: u32 = 4096;
 const TEXT_LIMIT: usize = 256 * 1024;
+const TABLE_LIMIT: usize = 4 * 1024 * 1024;
+const OFFICE_LIMIT: u64 = 300 * 1024 * 1024;
 const HANDLER_LIMIT: u64 = 100 * 1024 * 1024;
 
 enum Command {
@@ -58,6 +64,8 @@ enum Command {
     Clear(&'static str),
     Look(Theme, u32),
     Loaded(u64, Loaded),
+    /// Una página de un PDF, a un ancho.
+    Sheet(u64, usize, u32, Picture),
 }
 
 enum Content {
@@ -66,7 +74,30 @@ enum Content {
     /// Icono o miniatura con una explicación debajo.
     Badge(Option<Bitmap>, String),
     Text,
+    Pages(Box<Pages>),
     Handler(IPreviewHandler),
+}
+
+/// Un documento por páginas, una debajo de otra.
+struct Pages {
+    sizes: Vec<(f32, f32)>,
+    drawn: Vec<Page>,
+    images: Vec<Option<Bitmap>>,
+    painter: Painter,
+    /// A su tamaño, aunque no quepa a lo ancho.
+    natural: bool,
+    /// Las páginas de un PDF llegan de una en una.
+    pdf: Option<Requests>,
+    ready: RefCell<HashMap<usize, (u32, Bitmap)>>,
+    asked: RefCell<Vec<(usize, u32)>>,
+}
+
+impl Pages {
+    fn new(sizes: Vec<(f32, f32)>) -> Pages {
+        Pages {
+            sizes, drawn: Vec::new(), images: Vec::new(), painter: Painter::new(), natural: false, pdf: None, ready: RefCell::default(), asked: RefCell::default(),
+        }
+    }
 }
 
 struct Loaded {
@@ -78,6 +109,8 @@ enum Found {
     Photo(Picture),
     Badge(Option<Picture>, String),
     Text(String),
+    Document(Document),
+    Pdf(Pdf),
     Handler(GUID, Vec<u8>),
 }
 
@@ -136,6 +169,7 @@ struct View {
     host: HWND,
     commands: Receiver<Command>,
     loader: Sender<(u64, Row, u32)>,
+    again: Sender<Command>,
     holds: Arc<AtomicBool>,
     content: RefCell<Content>,
     name: RefCell<String>,
@@ -145,6 +179,8 @@ struct View {
     /// Zoom sobre el tamaño ajustado y desplazamiento desde el centro.
     zoom: Cell<f64>,
     shift: Cell<(f64, f64)>,
+    /// Lo que se ha bajado y movido a la derecha en un documento.
+    scroll: Cell<(f64, f64)>,
     grab: Cell<Option<(i32, i32)>>,
     theme: Cell<Theme>,
     dpi: Cell<u32>,
@@ -175,7 +211,7 @@ fn run(parent: isize, theme: Theme, dpi: u32, send: Sender<Command>, commands: R
         let text = child(w!("EDIT"), window, edit);
         SendMessageW(text, EM_SETLIMITTEXT, 0, 0);
         let host = child(w!("STATIC"), window, WS_CLIPCHILDREN);
-        let loader = loader(window as isize, send);
+        let loader = loader(window as isize, send.clone());
         let view: &'static View = Box::leak(Box::new(View {
             window,
             parent: parent as HWND,
@@ -183,6 +219,7 @@ fn run(parent: isize, theme: Theme, dpi: u32, send: Sender<Command>, commands: R
             host,
             commands,
             loader,
+            again: send,
             holds,
             content: RefCell::new(Content::Empty),
             name: RefCell::default(),
@@ -191,6 +228,7 @@ fn run(parent: isize, theme: Theme, dpi: u32, send: Sender<Command>, commands: R
             turn: Cell::new(0),
             zoom: Cell::new(1.0),
             shift: Cell::default(),
+            scroll: Cell::default(),
             grab: Cell::default(),
             theme: Cell::new(theme),
             dpi: Cell::new(dpi),
@@ -220,7 +258,9 @@ fn loader(window: isize, send: Sender<Command>) -> Sender<(u64, Row, u32)> {
         shell::start();
         while let Ok(job) = jobs.recv() {
             let (turn, row, back) = jobs.try_iter().last().unwrap_or(job);
-            let mut loaded = load(&row);
+            // Un documento que rompa un lector solo se queda sin vista previa.
+            let mut loaded = std::panic::catch_unwind(|| load(&row))
+                .unwrap_or_else(|_| Loaded { info: String::new(), found: Found::Badge(None, "Este archivo parece dañado".into()) });
             if let Found::Photo(p) | Found::Badge(Some(p), _) = &mut loaded.found {
                 p.flatten(back);
             }
@@ -258,8 +298,33 @@ fn load(row: &Row) -> Loaded {
             info = format!("{} × {}   {info}", photo.original.0, photo.original.1);
             return Found::Photo(photo);
         }
-        if !matches!(extension.as_str(), "rtf" | "eml" | "pdf")
-            && let Some(text) = read_text(&path)
+        if extension == "pdf" {
+            if meta.len() > pdf::LIMIT {
+                return badge("Es demasiado grande para la vista previa");
+            }
+            return match std::fs::read(&path).map(|bytes| Pdf::open(&bytes)) {
+                Ok(Ok(pdf)) => {
+                    let count = pdf.sizes.len();
+                    info = format!("{count} {}   {info}", if count == 1 { "página" } else { "páginas" });
+                    Found::Pdf(pdf)
+                }
+                Ok(Err(Problem::Locked)) => badge("Está protegido con contraseña"),
+                _ => badge("Este PDF está dañado o no se puede leer"),
+            };
+        }
+        let title = row.shown();
+        let document = match extension.as_str() {
+            "csv" | "tsv" => read_text(&path, TABLE_LIMIT, false).and_then(|text| office::table(&text, title)),
+            "zip" | "jar" | "apk" | "cbz" | "nupkg" | "vsix" | "whl" => office::listing(&path),
+            extension if meta.len() < OFFICE_LIMIT => office::open(&path, extension),
+            _ => None,
+        };
+        if let Some(document) = document {
+            info = format!("{}   {info}", document.summary);
+            return Found::Document(document);
+        }
+        if !matches!(extension.as_str(), "rtf" | "eml")
+            && let Some(text) = read_text(&path, TEXT_LIMIT, true)
         {
             return Found::Text(text);
         }
@@ -283,12 +348,12 @@ fn load(row: &Row) -> Loaded {
 }
 
 /// El principio de un archivo de texto, o `None` si es otra cosa.
-fn read_text(path: &str) -> Option<String> {
+fn read_text(path: &str, limit: usize, note: bool) -> Option<String> {
     let mut bytes = Vec::new();
-    File::open(path).ok()?.take(TEXT_LIMIT as u64 + 1).read_to_end(&mut bytes).ok()?;
-    let cut = bytes.len() > TEXT_LIMIT;
+    File::open(path).ok()?.take(limit as u64 + 1).read_to_end(&mut bytes).ok()?;
+    let cut = bytes.len() > limit;
     let mut out = as_text(&bytes, cut)?.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n");
-    if cut {
+    if cut && note {
         out += "\r\n\r\n[Solo se muestra el principio]";
     }
     Some(out)
@@ -340,7 +405,9 @@ impl View {
             SendMessageW(self.text, WM_SETFONT, fonts[1] as usize, 1);
             DeleteObject(self.fixed.replace(fonts[1]));
             DeleteObject(self.brush.replace(CreateSolidBrush(theme.content)));
-            style::dress(self.text, theme.dark, (w!("DarkMode_Explorer"), w!("Explorer")));
+            for control in [self.text, self.window] {
+                style::dress(control, theme.dark, (w!("DarkMode_Explorer"), w!("Explorer")));
+            }
         }
         self.layout();
     }
@@ -362,6 +429,7 @@ impl View {
             }
             InvalidateRect(self.window, null(), 0);
         }
+        self.move_to(self.scroll.get());
         let handler = if let Content::Handler(h) = &*self.content.borrow() { Some(h.clone()) } else { None };
         if let Some(handler) = handler {
             let _ = unsafe { handler.SetRect(&Area { left: 0, top: 0, right: w, bottom: h }) };
@@ -376,6 +444,7 @@ impl View {
         self.holds.store(false, Ordering::SeqCst);
         self.zoom.set(1.0);
         self.shift.set((0.0, 0.0));
+        self.move_to((0.0, 0.0));
         let content = self.content.borrow();
         unsafe {
             ShowWindow(self.text, if matches!(*content, Content::Text) { SW_SHOWNA } else { SW_HIDE });
@@ -411,10 +480,32 @@ impl View {
                         unsafe { SetWindowTextW(self.text, wide(&text).as_ptr()) };
                         self.set(Content::Text);
                     }
+                    Found::Document(document) => {
+                        let mut pages = Pages::new(document.pages.iter().map(|p| (p.width, p.height)).collect());
+                        pages.images = document.images.iter().map(Bitmap::new).collect();
+                        (pages.drawn, pages.natural) = (document.pages, document.natural);
+                        self.set(Content::Pages(Box::new(pages)));
+                    }
+                    Found::Pdf(pdf) => {
+                        let mut pages = Pages::new(pdf.sizes.clone());
+                        let (send, window) = (self.again.clone(), self.window as isize);
+                        pages.pdf = Some(pdf.serve(move |page, width, picture| {
+                            if send.send(Command::Sheet(turn, page, width, picture)).is_ok() {
+                                unsafe { PostMessageW(window as HWND, WM_COMMANDS, 0, 0) };
+                            }
+                        }));
+                        self.set(Content::Pages(Box::new(pages)));
+                    }
                     Found::Handler(id, bytes) => self.start_handler(id, &bytes),
                 }
             }
-            Command::Loaded(..) => {}
+            Command::Sheet(turn, page, width, picture) if turn == self.turn.get() => {
+                if let (Content::Pages(pages), Some(bitmap)) = (&*self.content.borrow(), Bitmap::new(&picture)) {
+                    pages.ready.borrow_mut().insert(page, (width, bitmap));
+                    unsafe { InvalidateRect(self.window, null(), 0) };
+                }
+            }
+            Command::Loaded(..) | Command::Sheet(..) => {}
         }
     }
 
@@ -479,8 +570,141 @@ impl View {
         (scale, (w - photo.width as f64 * scale) / 2.0 + x, (h - photo.height as f64 * scale) / 2.0 + y)
     }
 
+    /// Escala de un documento y lo que ocupa entero.
+    fn extent(&self, pages: &Pages) -> (f64, f64, f64) {
+        let (area, gap, base) = (self.area(), self.px(12) as f64, self.dpi.get() as f64 / 96.0);
+        let widest = pages.sizes.iter().map(|s| s.0).fold(1.0, f32::max) as f64;
+        let fit = if pages.natural { base } else { ((area.right as f64 - gap * 2.0).max(20.0) / widest).min(base * 1.35) };
+        let scale = fit * self.zoom.get();
+        let tall: f64 = pages.sizes.iter().map(|s| s.1 as f64 * scale + gap).sum();
+        (scale, widest * scale + gap * 2.0, tall + gap)
+    }
+
+    /// Mueve un documento a ese punto, sin pasarse, y pone las barras al día.
+    fn move_to(&self, (x, y): (f64, f64)) {
+        let content = self.content.borrow();
+        let Content::Pages(pages) = &*content else {
+            drop(content);
+            unsafe { ShowScrollBar(self.window, SB_BOTH, 0) };
+            return;
+        };
+        let (_, wide, tall) = self.extent(pages);
+        drop(content);
+        let area = self.area();
+        let to = (x.clamp(0.0, (wide - area.right as f64).max(0.0)), y.clamp(0.0, (tall - area.bottom as f64).max(0.0)));
+        self.scroll.set(to);
+        // Windows cuenta con enteros de 32 bits: un documento larguísimo se cuenta a menor escala.
+        for (bar, whole, seen, at) in [(SB_HORZ, wide, area.right, to.0), (SB_VERT, tall, area.bottom, to.1)] {
+            let info = SCROLLINFO {
+                cbSize: size_of::<SCROLLINFO>() as u32,
+                fMask: SIF_RANGE | SIF_PAGE | SIF_POS | if bar == SB_VERT { SIF_DISABLENOSCROLL } else { 0 },
+                nMin: 0,
+                nMax: (whole.min(2e9) as i32 - 1).max(0),
+                nPage: seen.max(1) as u32,
+                nPos: at.min(2e9) as i32,
+                nTrackPos: 0,
+            };
+            unsafe { SetScrollInfo(self.window, bar, &info, 1) };
+        }
+        unsafe { InvalidateRect(self.window, null(), 0) };
+    }
+
+    fn scroll_by(&self, x: f64, y: f64) {
+        let at = self.scroll.get();
+        self.move_to((at.0 + x, at.1 + y));
+    }
+
+    fn scroll_bar(&self, bar: i32, code: i32) {
+        let area = self.area();
+        let (at, seen) = if bar == SB_VERT { (self.scroll.get().1, area.bottom) } else { (self.scroll.get().0, area.right) };
+        let mut info = SCROLLINFO { cbSize: size_of::<SCROLLINFO>() as u32, fMask: SIF_TRACKPOS, ..unsafe { std::mem::zeroed() } };
+        unsafe { GetScrollInfo(self.window, bar, &mut info) };
+        let (line, page) = (self.px(60) as f64, (seen - self.px(40)).max(10) as f64);
+        let to = match code {
+            SB_LINEUP => at - line,
+            SB_LINEDOWN => at + line,
+            SB_PAGEUP => at - page,
+            SB_PAGEDOWN => at + page,
+            SB_TOP => 0.0,
+            SB_BOTTOM => f64::MAX,
+            SB_THUMBTRACK | SB_THUMBPOSITION => info.nTrackPos as f64,
+            _ => return,
+        };
+        self.move_to(if bar == SB_VERT { (self.scroll.get().0, to) } else { (to, self.scroll.get().1) });
+    }
+
+    /// Teclas de un documento. Dice si era una de ellas.
+    fn key(&self, key: u16) -> bool {
+        let (bar, code) = match key {
+            VK_PRIOR => (SB_VERT, SB_PAGEUP),
+            VK_NEXT => (SB_VERT, SB_PAGEDOWN),
+            VK_HOME => (SB_VERT, SB_TOP),
+            VK_END => (SB_VERT, SB_BOTTOM),
+            VK_UP => (SB_VERT, SB_LINEUP),
+            VK_DOWN => (SB_VERT, SB_LINEDOWN),
+            VK_LEFT => (SB_HORZ, SB_LINEUP),
+            VK_RIGHT => (SB_HORZ, SB_LINEDOWN),
+            _ => return false,
+        };
+        let is = matches!(&*self.content.borrow(), Content::Pages(_));
+        if is {
+            self.scroll_bar(bar, code);
+        }
+        is
+    }
+
+    fn paint_pages(&self, dc: HDC, pages: &Pages, area: &RECT) -> usize {
+        let (scale, wide, _) = self.extent(pages);
+        let gap = self.px(12) as f64;
+        let at = self.scroll.get();
+        let middle = if wide < area.right as f64 { area.right as f64 / 2.0 } else { wide / 2.0 - at.0 };
+        fill(dc, area, if self.theme.get().dark { style::rgb(0x202020) } else { style::rgb(0xE8E8E8) });
+        let (mut y, mut wanted, mut current) = (gap - at.1, Vec::new(), 0);
+        for (i, (w, h)) in pages.sizes.iter().enumerate() {
+            let (w, h) = (*w as f64 * scale, *h as f64 * scale);
+            if y < area.bottom as f64 / 2.0 {
+                current = i;
+            }
+            if y + h >= 0.0 && y <= area.bottom as f64 {
+                let x = middle - w / 2.0;
+                if let Some(page) = pages.drawn.get(i) {
+                    pages.painter.page(dc, page, &pages.images, x, y, scale, area);
+                } else {
+                    let place = RECT { left: x.round() as i32, top: y.round() as i32, right: (x + w).round() as i32, bottom: (y + h).round() as i32 };
+                    let width = (w.round() as u32).max(1);
+                    match pages.ready.borrow().get(&i) {
+                        Some((_, bitmap)) => bitmap.fit(dc, &place),
+                        None => fill(dc, &place, 0xFF_FFFF),
+                    }
+                    if pages.ready.borrow().get(&i).is_none_or(|(known, _)| *known != width) {
+                        wanted.push((i, width));
+                    }
+                }
+            }
+            y += h + gap;
+        }
+        if let Some(pdf) = &pages.pdf {
+            // Lejos de lo que se ve, fuera de la memoria.
+            pages.ready.borrow_mut().retain(|i, _| i.abs_diff(current) < 8);
+            if !wanted.is_empty() && *pages.asked.borrow() != wanted {
+                pdf.want(wanted.clone());
+            }
+            *pages.asked.borrow_mut() = wanted;
+        }
+        current
+    }
+
     fn zoom_at(&self, steps: f64, x: f64, y: f64) {
         let content = self.content.borrow();
+        if let Content::Pages(_) = &*content {
+            drop(content);
+            let old = self.zoom.get();
+            let new = (old * 1.2f64.powf(steps)).clamp(0.3, 6.0);
+            self.zoom.set(new);
+            let at = self.scroll.get();
+            // El punto bajo el ratón se queda donde está.
+            return self.move_to(((at.0 + x) * new / old - x, (at.1 + y) * new / old - y));
+        }
         let Content::Photo(photo) = &*content else { return };
         let (old, left, top) = self.placement(photo);
         let zoom = (self.zoom.get() * 1.25f64.powf(steps)).clamp(1.0, 32.0);
@@ -516,7 +740,14 @@ impl View {
     fn paint_on(&self, dc: HDC, all: RECT) {
         let (t, area) = (self.theme.get(), self.area());
         fill(dc, &all, t.content);
+        let mut info = self.info.borrow().clone();
         match &*self.content.borrow() {
+            Content::Pages(pages) => {
+                let current = self.paint_pages(dc, pages, &area);
+                if pages.sizes.len() > 1 && !pages.natural {
+                    info = format!("{} de {info}", current + 1);
+                }
+            }
             Content::Photo(photo) => {
                 let (scale, x, y) = self.placement(photo);
                 photo.stretch(dc, x, y, scale);
@@ -539,7 +770,7 @@ impl View {
         fill(dc, &RECT { top: area.bottom, ..all }, t.content);
         let line = |top: i32| RECT { left: self.px(12), top, right: all.right - self.px(12), bottom: top + self.px(20) };
         draw(dc, self.font.get(), t.text, &self.name.borrow(), line(area.bottom + self.px(6)), DT_CENTER | DT_END_ELLIPSIS);
-        draw(dc, self.font.get(), t.quiet, &self.info.borrow(), line(area.bottom + self.px(26)), DT_CENTER | DT_END_ELLIPSIS);
+        draw(dc, self.font.get(), t.quiet, &info, line(area.bottom + self.px(26)), DT_CENTER | DT_END_ELLIPSIS);
     }
 }
 
@@ -564,14 +795,33 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             WM_MOUSEWHEEL => {
                 let mut point = POINT { x: at.0, y: at.1 };
                 ScreenToClient(window, &mut point);
-                view.zoom_at((wparam >> 16) as i16 as f64 / 120.0, point.x as f64, point.y as f64);
+                // Entre las teclas, 4 es Mayús y 8 es Control.
+                let (steps, keys) = ((wparam >> 16) as i16 as f64 / 120.0, wparam as u32 & 0xFFFF);
+                let document = matches!(&*view.content.borrow(), Content::Pages(_));
+                let far = view.px(110) as f64 * -steps;
+                match () {
+                    _ if document && keys & 4 != 0 => view.scroll_by(far, 0.0),
+                    _ if document && keys & 8 == 0 => view.scroll_by(0.0, far),
+                    _ => view.zoom_at(steps, point.x as f64, point.y as f64),
+                }
             }
+            WM_MOUSEHWHEEL => view.scroll_by(view.px(110) as f64 * ((wparam >> 16) as i16 as f64 / 120.0), 0.0),
+            WM_VSCROLL => view.scroll_bar(SB_VERT, wparam as i32 & 0xFFFF),
+            WM_HSCROLL => view.scroll_bar(SB_HORZ, wparam as i32 & 0xFFFF),
+            WM_KEYDOWN if view.key(wparam as u16) => {}
             WM_LBUTTONDOWN => {
+                if matches!(&*view.content.borrow(), Content::Pages(_)) {
+                    SetFocus(window);
+                }
                 view.grab.set(Some(at));
                 SetCapture(window);
             }
             WM_MOUSEMOVE => {
-                if let Some(from) = view.grab.get()
+                let document = matches!(&*view.content.borrow(), Content::Pages(_));
+                if let Some(from) = view.grab.get().filter(|_| document) {
+                    view.scroll_by((from.0 - at.0) as f64, (from.1 - at.1) as f64);
+                    view.grab.set(Some(at));
+                } else if let Some(from) = view.grab.get()
                     && view.zoom.get() > 1.0
                 {
                     let (x, y) = view.shift.get();

@@ -22,16 +22,21 @@ use crate::{
     app::{App, Event},
     folder::wide,
     install::{self, SETTINGS, VERSION},
+    settings,
 };
 
 const RELEASES: &str = "/MLA-ex3tav/Rastro/releases";
-const HOURS_BETWEEN_CHECKS: u32 = 6;
+/// Con «Más tarde» el aviso no vuelve a salir hasta el día siguiente.
+const HOURS_OF_SILENCE: u32 = 24;
 const MAX_SIZE: usize = 64 << 20;
 
 pub enum News {
-    Available(String),
+    /// `notify`: si toca enseñar el aviso, y no solo el botón de la barra.
+    Available { version: String, notify: bool },
     UpToDate,
     Installed,
+    /// Esta ventana es la primera de una versión recién instalada.
+    Updated,
     Failed(&'static str),
 }
 
@@ -40,18 +45,41 @@ struct Release {
     hash: String,
 }
 
+fn hour() -> u32 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_secs() / 3600) as u32
+}
+
+/// Al abrir la ventana. Solo aquí: una ventana antigua que siga abierta no debe apuntar su versión.
+pub fn start(app: &'static App) {
+    thread::spawn(move || {
+        if install::settle() {
+            app.send(Event::Update(News::Updated));
+        }
+        check(app, false);
+    });
+}
+
+/// La persona prefiere dejarlo para otro momento.
+pub fn postpone() {
+    let _ = install::write_number(SETTINGS, "Postponed", hour());
+}
+
 /// Mira si hay una versión nueva. `asked` indica si lo pidió la persona y espera respuesta.
 pub fn check(app: &'static App, asked: bool) {
     thread::spawn(move || {
-        let hour = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_secs() / 3600) as u32;
+        let hour = hour();
+        let quiet = install::read_number(SETTINGS, "Postponed").is_some_and(|at| hour.abs_diff(at) < HOURS_OF_SILENCE);
+        let available = |version| app.send(Event::Update(News::Available { version, notify: asked || !quiet }));
         if !asked {
-            install::settle();
+            if !settings::auto_check() {
+                return;
+            }
             let known = install::read_text(SETTINGS, "Latest").filter(|v| newer(v, VERSION));
             if let Some(version) = known {
-                app.send(Event::Update(News::Available(version)));
+                available(version);
             }
-            // Cada ventana es un programa aparte: sin esto, cada una preguntaría a GitHub.
-            if install::read_number(SETTINGS, "LastCheck").is_some_and(|last| hour.abs_diff(last) < HOURS_BETWEEN_CHECKS) {
+            // Cada ventana es un programa aparte: sin esto, cada una preguntaría a GitHub. Basta una vez por hora.
+            if install::read_number(SETTINGS, "LastCheck") == Some(hour) {
                 return;
             }
         }
@@ -60,7 +88,7 @@ pub fn check(app: &'static App, asked: bool) {
                 let _ = install::write_number(SETTINGS, "LastCheck", hour);
                 let _ = install::write_text(SETTINGS, "Latest", &release.version);
                 if newer(&release.version, VERSION) {
-                    app.send(Event::Update(News::Available(release.version)));
+                    available(release.version);
                 } else if asked {
                     app.send(Event::Update(News::UpToDate));
                 }
