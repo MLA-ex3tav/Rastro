@@ -3,6 +3,9 @@ on:
   push:
     branches: [main]
     paths: ["web/**", ".github/workflows/pages.yml"]
+  workflow_run:
+    workflows: ["Publicar"]
+    types: [completed]
   workflow_dispatch:
 permissions:
   contents: read
@@ -13,12 +16,21 @@ concurrency:
   cancel-in-progress: true
 jobs:
   deploy:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
+      - name: Descargar instaladores de las últimas versiones
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for tag in $(gh release list -R "${{ github.repository }}" --limit 5 --json tagName --jq '.[].tagName'); do
+            mkdir -p "web/descargas/$tag"
+            gh release download "$tag" -R "${{ github.repository }}" -p "Rastro-Instalador.exe" -D "web/descargas/$tag" || rmdir "web/descargas/$tag"
+          done
       - uses: actions/upload-pages-artifact@v3
         with:
           path: web
