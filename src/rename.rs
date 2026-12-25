@@ -22,6 +22,7 @@ use windows_sys::{
 };
 
 use crate::{
+    lang::Text,
     copy::{self, long},
     folder::wide,
     style::{self, Theme, draw, fill, round, thousands},
@@ -83,23 +84,23 @@ fn problem(items: &[Item], names: &[String]) -> Option<(usize, &'static str)> {
     for (row, ((folder, old, _), name)) in items.iter().zip(names).enumerate() {
         let stem = name.split('.').next().unwrap_or_default().to_uppercase();
         if name.is_empty() || name.starts_with('.') && !old.starts_with('.') {
-            return Some((row, "Alguno se quedaría sin nombre"));
+            return Some((row, t!("Alguno se quedaría sin nombre", "One of them would have no name")));
         }
         if name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) || name.contains(|c: char| c < ' ') {
-            return Some((row, "Un nombre no puede llevar  \\ / : * ? \" < > |"));
+            return Some((row, t!("Un nombre no puede llevar  \\ / : * ? \" < > |", "A name can't contain  \\ / : * ? \" < > |")));
         }
         if name.ends_with(['.', ' ']) || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.ends_with(|c: char| c.is_ascii_digit())) {
-            return Some((row, "Windows no admite alguno de esos nombres"));
+            return Some((row, t!("Windows no admite alguno de esos nombres", "Windows doesn't allow one of those names")));
         }
         if name.encode_utf16().count() > 255 {
-            return Some((row, "Alguno es demasiado largo"));
+            return Some((row, t!("Alguno es demasiado largo", "One of them is too long")));
         }
         let target = key(folder, name);
         if !taken.insert(target.clone()) {
-            return Some((row, "Dos se llamarían igual"));
+            return Some((row, t!("Dos se llamarían igual", "Two would have the same name")));
         }
         if !leaving.contains(&target) && long(&format!("{folder}{name}")).symlink_metadata().is_ok() {
-            return Some((row, "Ya hay otro con ese nombre"));
+            return Some((row, t!("Ya hay otro con ese nombre", "There is already another one with that name")));
         }
     }
     None
@@ -152,10 +153,10 @@ const LIST: usize = 14;
 const WIDTH: i32 = 620;
 const HEIGHT: i32 = 480;
 const MARGIN: i32 = 24;
-const COLUMNS: [&str; 2] = ["Ahora", "Quedará"];
+const COLUMNS: [Text; 2] = [Text("Ahora", "Now"), Text("Quedará", "Will be")];
 const COLUMN: i32 = 278;
 /// Cada cuadro: su nombre, dónde va y su ancho.
-const FIELDS: [(usize, &str, i32, i32, i32); 4] = [(NAME, "Nombre nuevo (vacío: el que tiene)", 24, 16, 420), (FROM, "Numerar desde", 460, 16, 136), (FIND, "Buscar", 24, 80, 278), (PUT, "Cambiar por", 318, 80, 278)];
+const FIELDS: [(usize, Text, i32, i32, i32); 4] = [(NAME, Text("Nombre nuevo (vacío: el que tiene)", "New name (empty: keep the current one)"), 24, 16, 420), (FROM, Text("Numerar desde", "Number from"), 460, 16, 136), (FIND, Text("Buscar", "Find"), 24, 80, 278), (PUT, Text("Cambiar por", "Replace with"), 318, 80, 278)];
 
 struct Dialog {
     window: HWND,
@@ -204,7 +205,7 @@ pub fn open(owner: HWND, items: Vec<Item>) {
         let mut over: RECT = zeroed();
         GetWindowRect(owner, &mut over);
         let (wide_, tall) = (area.right - area.left, area.bottom - area.top);
-        let title = wide(&format!("Cambiar nombre a {}", thousands(items.len())));
+        let title = wide(&tf!("Cambiar nombre a {items}", "Rename {items}", items = thousands(items.len())));
         let window = CreateWindowExW(0, class.lpszClassName, title.as_ptr(), style, (over.left + over.right - wide_) / 2, ((over.top + over.bottom - tall) / 2).max(0), wide_, tall, owner, null_mut(), instance, null());
         if window.is_null() {
             return;
@@ -223,10 +224,10 @@ pub fn open(owner: HWND, items: Vec<Item>) {
         for (id, _, x, y, w) in FIELDS {
             let digits = if id == FROM { ES_NUMBER as u32 } else { 0 };
             let edit = child(w!("EDIT"), if id == FROM { "1" } else { "" }, ES_AUTOHSCROLL as u32 | digits, id, (x + 10, y + 27, w - 20, 18));
-            SendMessageW(edit, EM_SETCUEBANNER, 1, wide(if id == NAME { "Vacaciones" } else { "" }).as_ptr() as isize);
+            SendMessageW(edit, EM_SETCUEBANNER, 1, wide(if id == NAME { t!("Vacaciones", "Holidays") } else { "" }).as_ptr() as isize);
             SendMessageW(edit, EM_LIMITTEXT, if id == FROM { 6 } else { 200 }, 0);
         }
-        let list = child(WC_LISTVIEWW, "Cómo quedarán", LVS_REPORT | LVS_OWNERDATA | LVS_NOCOLUMNHEADER | LVS_SINGLESEL, LIST, (MARGIN - 6, 172, WIDTH - MARGIN * 2 + 12, 240));
+        let list = child(WC_LISTVIEWW, t!("Cómo quedarán", "How they will look"), LVS_REPORT | LVS_OWNERDATA | LVS_NOCOLUMNHEADER | LVS_SINGLESEL, LIST, (MARGIN - 6, 172, WIDTH - MARGIN * 2 + 12, 240));
         SendMessageW(list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize);
         for (what, color) in [(LVM_SETBKCOLOR, theme.bar), (LVM_SETTEXTBKCOLOR, CLR_NONE as u32), (LVM_SETTEXTCOLOR, theme.text)] {
             SendMessageW(list, what, 0, color as isize);
@@ -235,8 +236,8 @@ pub fn open(owner: HWND, items: Vec<Item>) {
             let column = LVCOLUMNW { mask: LVCF_WIDTH, cx: px(COLUMN), ..zeroed() };
             SendMessageW(list, LVM_INSERTCOLUMNW, i, &column as *const _ as isize);
         }
-        child(w!("BUTTON"), "Cambiar nombres", BS_DEFPUSHBUTTON as u32, DO, (WIDTH - MARGIN - 270, HEIGHT - 50, 150, 32));
-        child(w!("BUTTON"), "Cancelar", 0, CLOSE, (WIDTH - MARGIN - 110, HEIGHT - 50, 110, 32));
+        child(w!("BUTTON"), t!("Cambiar nombres", "Rename"), BS_DEFPUSHBUTTON as u32, DO, (WIDTH - MARGIN - 270, HEIGHT - 50, 150, 32));
+        child(w!("BUTTON"), t!("Cancelar", "Cancel"), 0, CLOSE, (WIDTH - MARGIN - 110, HEIGHT - 50, 110, 32));
         let count = items.len();
         let dialog = Rc::new(Dialog {
             window,
@@ -278,9 +279,9 @@ impl Dialog {
         self.bad.set(wrong.map(|w| w.0));
         *self.note.borrow_mut() = match (wrong, changed) {
             (Some((_, why)), _) => why.into(),
-            (None, 0) => "Escribe un nombre, o algo que buscar y cambiar".into(),
-            (None, 1) => "Cambiará 1 nombre".into(),
-            (None, n) => format!("Cambiarán {} nombres", thousands(n)),
+            (None, 0) => t!("Escribe un nombre, o algo que buscar y cambiar", "Type a name, or something to find and replace").into(),
+            (None, 1) => t!("Cambiará 1 nombre", "1 name will change").into(),
+            (None, n) => tf!("Cambiarán {n} nombres", "{n} names will change", n = thousands(n)),
         };
         *self.names.borrow_mut() = names;
         unsafe {
@@ -304,15 +305,15 @@ impl Dialog {
         let done = match problem(&items, &names) {
             Some((_, why)) => Err(why.to_owned()),
             None => change(&items, &names).map_err(|e| match e.kind() {
-                io::ErrorKind::PermissionDenied => "Windows no da permiso, o alguno está abierto: no se ha cambiado ninguno".into(),
-                io::ErrorKind::NotFound => "Alguno ya no está ahí: no se ha cambiado ninguno".into(),
-                _ => "No se pudo: no se ha cambiado ninguno".to_owned(),
+                io::ErrorKind::PermissionDenied => t!("Windows no da permiso, o alguno está abierto: no se ha cambiado ninguno", "Windows denies access, or one is open: nothing was renamed").into(),
+                io::ErrorKind::NotFound => t!("Alguno ya no está ahí: no se ha cambiado ninguno", "One is no longer there: nothing was renamed").into(),
+                _ => t!("No se pudo: no se ha cambiado ninguno", "It didn't work: nothing was renamed").to_owned(),
             }),
         };
         *self.note.borrow_mut() = match &done {
             Err(why) => why.clone(),
-            Ok(()) if undoing => "Los nombres están como antes".into(),
-            Ok(()) => "Hecho".into(),
+            Ok(()) if undoing => t!("Los nombres están como antes", "The names are back as they were").into(),
+            Ok(()) => t!("Hecho", "Done").into(),
         };
         if done.is_ok() {
             let old: Vec<String> = items.iter_mut().zip(names).map(|(item, name)| std::mem::replace(&mut item.1, name)).collect();
@@ -325,8 +326,8 @@ impl Dialog {
                 for (id, ..) in FIELDS {
                     EnableWindow(self.control(id), 0);
                 }
-                SetWindowTextW(self.control(DO), w!("Deshacer"));
-                SetWindowTextW(self.control(CLOSE), w!("Cerrar"));
+                SetWindowTextW(self.control(DO), tw!("Deshacer", "Undo"));
+                SetWindowTextW(self.control(CLOSE), tw!("Cerrar", "Close"));
                 SetFocus(self.control(CLOSE));
                 EnableWindow(self.control(DO), !undoing as i32);
             }
@@ -344,13 +345,13 @@ impl Dialog {
             fill(dc, &all, t.bar);
             for (_, name, x, y, w) in FIELDS {
                 let area = |top: i32, bottom: i32| RECT { left: self.px(x), top: self.px(y + top), right: self.px(x + w), bottom: self.px(y + bottom) };
-                draw(dc, self.fonts[0], t.quiet, name, area(0, 18), DT_END_ELLIPSIS);
+                draw(dc, self.fonts[0], t.quiet, &name, area(0, 18), DT_END_ELLIPSIS);
                 round(dc, &area(20, 52), self.px(4), t.field, t.line);
             }
             for (i, title) in COLUMNS.into_iter().enumerate() {
                 let left = MARGIN + COLUMN * i as i32;
                 let area = RECT { left: self.px(left), top: self.px(148), right: self.px(left + COLUMN - 8), bottom: self.px(168) };
-                draw(dc, self.fonts[1], t.text, title, area, 0);
+                draw(dc, self.fonts[1], t.text, &title, area, 0);
             }
             let note = RECT { left: self.px(MARGIN), top: self.px(HEIGHT - 50), right: self.px(WIDTH - MARGIN - 282), bottom: self.px(HEIGHT - 18) };
             draw(dc, self.fonts[0], if self.bad.get().is_some() { t.text } else { t.quiet }, &self.note.borrow(), note, DT_END_ELLIPSIS);

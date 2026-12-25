@@ -330,11 +330,11 @@ fn loader(window: isize, send: Sender<Command>) -> Sender<Job> {
 fn prepare(row: &Row, back: u32) -> Loaded {
     // Un documento que rompa un lector solo se queda sin vista previa.
     let mut loaded = std::panic::catch_unwind(|| load(row))
-        .unwrap_or_else(|_| Loaded { info: String::new(), found: Found::Badge(None, "Este archivo parece dañado".into()) });
+        .unwrap_or_else(|_| Loaded { info: String::new(), found: Found::Badge(None, t!("Este archivo parece dañado", "This file seems to be damaged").into()) });
     loaded.found = match loaded.found {
         Found::Photo(mut p) => {
             p.flatten(p.legible(back));
-            Photo::new(p).map_or(Found::Badge(None, "No hay memoria para verla".into()), Found::Ready)
+            Photo::new(p).map_or(Found::Badge(None, t!("No hay memoria para verla", "Not enough memory to show it").into()), Found::Ready)
         }
         Found::Badge(Some(mut p), note) => {
             p.flatten(back);
@@ -388,10 +388,10 @@ fn load(row: &Row) -> Loaded {
         if row.dir {
             return badge("");
         }
-        let Ok(meta) = std::fs::metadata(&path) else { return badge("No se puede leer este archivo") };
+        let Ok(meta) = std::fs::metadata(&path) else { return badge(t!("No se puede leer este archivo", "This file can't be read")) };
         // Leerlo lo descargaría entero. 0x400000 es FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.
         if meta.file_attributes() & 0x40_0000 != 0 {
-            return badge("Está solo en la nube: ábrelo para descargarlo");
+            return badge(t!("Está solo en la nube: ábrelo para descargarlo", "It's only in the cloud: open it to download it"));
         }
         if picture::is_photo(&extension)
             && let Ok(photo) = picture::photo(&path, LIMIT)
@@ -428,16 +428,16 @@ fn load(row: &Row) -> Loaded {
         let inside = || File::open(&path).is_ok_and(|mut f| { let mut mark = [0; 5]; f.read_exact(&mut mark).is_ok() && &mark == b"%PDF-" });
         if extension == "pdf" || extension == "ai" && inside() {
             if meta.len() > pdf::LIMIT {
-                return badge("Es demasiado grande para la vista previa");
+                return badge(t!("Es demasiado grande para la vista previa", "It's too large to preview"));
             }
             return match std::fs::read(&path).map(|bytes| Pdf::open(&bytes)) {
                 Ok(Ok(pdf)) => {
                     let count = pdf.sizes.len();
-                    info = format!("{count} {}   {info}", if count == 1 { "página" } else { "páginas" });
+                    info = format!("{count} {}   {info}", if count == 1 { t!("página", "page") } else { t!("páginas", "pages") });
                     Found::Pdf(pdf)
                 }
-                Ok(Err(Problem::Locked)) => badge("Está protegido con contraseña"),
-                _ => badge("Este PDF está dañado o no se puede leer"),
+                Ok(Err(Problem::Locked)) => badge(t!("Está protegido con contraseña", "It's password protected")),
+                _ => badge(t!("Este PDF está dañado o no se puede leer", "This PDF is damaged or can't be read")),
             };
         }
         let title = row.shown();
@@ -461,10 +461,10 @@ fn load(row: &Row) -> Loaded {
         }
         if let Some(handler) = handler_for(&extension) {
             if from_internet(&path) {
-                return badge("Viene de Internet: ábrelo si confías en quien te lo envió");
+                return badge(t!("Viene de Internet: ábrelo si confías en quien te lo envió", "It came from the Internet: open it if you trust who sent it"));
             }
             if meta.len() > HANDLER_LIMIT {
-                return badge("Es demasiado grande para la vista previa");
+                return badge(t!("Es demasiado grande para la vista previa", "It's too large to preview"));
             }
             if let Ok(bytes) = std::fs::read(&path) {
                 return Found::Handler(handler, bytes);
@@ -472,7 +472,7 @@ fn load(row: &Row) -> Loaded {
         }
         match picture::thumbnail(&path, 1024, false) {
             Ok(thumbnail) => Found::Badge(Some(thumbnail), String::new()),
-            Err(_) => badge("Sin vista previa para este tipo de archivo"),
+            Err(_) => badge(t!("Sin vista previa para este tipo de archivo", "No preview for this type of file")),
         }
     })();
     Loaded { info, found }
@@ -485,7 +485,7 @@ fn read_text(path: &str, limit: usize, note: bool) -> Option<String> {
     let cut = bytes.len() > limit;
     let mut out = as_text(&bytes, cut)?.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n");
     if cut && note {
-        out += "\r\n\r\n[Solo se muestra el principio]";
+        out += t!("\r\n\r\n[Solo se muestra el principio]", "\r\n\r\n[Only the beginning is shown]");
     }
     Some(out)
 }
@@ -588,7 +588,7 @@ impl View {
 
     fn cannot_play(&self) {
         let picture = if let Content::Media(picture, _) = &mut *self.content.borrow_mut() { picture.take() } else { return };
-        self.set(Content::Badge(picture, "Windows no tiene con qué reproducir este archivo".into()));
+        self.set(Content::Badge(picture, t!("Windows no tiene con qué reproducir este archivo", "Windows has nothing to play this file with").into()));
     }
 
     /// Se escondió la vista previa: que no siga sonando.
@@ -732,7 +732,7 @@ impl View {
                 self.set(Content::Handler(handler));
                 self.holds.store(holds, Ordering::SeqCst);
             }
-            Err(_) => self.set(Content::Badge(None, "El visor de este tipo de archivo no pudo abrirlo".into())),
+            Err(_) => self.set(Content::Badge(None, t!("El visor de este tipo de archivo no pudo abrirlo", "The viewer for this type of file couldn't open it").into())),
         }
     }
 
@@ -934,7 +934,7 @@ impl View {
             Content::Pages(pages) => {
                 let current = self.paint_pages(dc, pages, &area);
                 if pages.sizes.len() > 1 && !pages.natural {
-                    info = format!("{} de {info}", current + 1);
+                    info = tf!("{current} de {info}", "{current} of {info}", current = current + 1, info = info);
                 }
             }
             Content::Photo(photo) => {

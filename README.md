@@ -16,6 +16,11 @@ puede avisar, y se continúa con «Más información» y «Ejecutar de todas for
 - `window.rs`: la ventana, las pestañas y los dos lados, con los controles del propio Windows. Nunca espera al disco para listar o buscar.
 - `window/sweep.rs`: el recuadro para elegir varios arrastrando.
 - `window/peek.rs`: abre solo el panel de vista previa al elegir algo que se puede ver.
+- `lang/`: los demás idiomas, un archivo de texto cada uno ([cómo traducir](lang/README.md)). Para añadir uno: copiar `lang/plantilla.txt` a `lang/fr.txt`
+  (el código del idioma), poner su nombre y traducir las líneas `tr:`. No hay que tocar código. `cargo test` pone al día
+  la plantilla y los idiomas cuando cambian los textos.
+- `lang.rs`: español o inglés, el que vaya antes en los idiomas de Windows (si no está ninguno, inglés). Cada texto lleva los
+  dos juntos: `t!("Copiar", "Copy")`. En «Ajustes», «Idioma» permite elegir uno fijo.
 - `style.rs`: colores, fuentes e iconos según el tema del sistema.
 - `folder.rs`: lectura, orden e historial de carpetas. Cada disco se consulta aparte: uno dormido no retrasa a los demás.
 - `shell.rs`: el menú contextual y lo demás que hace Windows.
@@ -89,7 +94,7 @@ El embudo del cuadro de búsqueda escribe los filtros por ti. También se pueden
     informe tipo:pdf fecha:semana
 
 `tipo:` admite carpetas, fotos, vídeos, música, documentos, comprimidos, programas o una extensión. `tamaño:` lleva `>` o `<` y
-una cantidad, y `fecha:` admite hoy, ayer, semana, mes y año. Por tamaño salen primero los más grandes, y por fecha los más nuevos.
+una cantidad, y `fecha:` admite hoy, ayer, semana, mes y año. También se entienden en inglés: `type:videos size:>1gb date:week`. Por tamaño salen primero los más grandes, y por fecha los más nuevos.
 
 ## Comprobar
 

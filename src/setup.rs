@@ -91,7 +91,7 @@ pub fn run(remove: bool) {
             ..zeroed()
         };
         RegisterClassExW(&class);
-        let title = if remove { w!("Desinstalar Rastro") } else { w!("Instalar Rastro") };
+        let title = if remove { tw!("Desinstalar Rastro", "Uninstall Rastro") } else { tw!("Instalar Rastro", "Install Rastro") };
         let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
         let window = CreateWindowExW(0, class.lpszClassName, title, style, CW_USEDEFAULT, CW_USEDEFAULT, 100, 100, null_mut(), null_mut(), instance, null());
         assert!(!window.is_null(), "no se pudo crear la ventana");
@@ -99,8 +99,8 @@ pub fn run(remove: bool) {
             CreateWindowExW(0, w!("BUTTON"), text, WS_CHILD | WS_TABSTOP | style as u32, 0, 0, 0, 0, window, id as HMENU, instance, null())
         };
         let checks = [
-            button(w!("Crear un acceso directo en el escritorio"), BS_AUTOCHECKBOX, DESKTOP),
-            button(w!("Añadir «Abrir en Rastro» al menú contextual"), BS_AUTOCHECKBOX, MENU),
+            button(tw!("Crear un acceso directo en el escritorio", "Create a desktop shortcut"), BS_AUTOCHECKBOX, DESKTOP),
+            button(tw!("Añadir «Abrir en Rastro» al menú contextual", "Add “Open in Rastro” to the right-click menu"), BS_AUTOCHECKBOX, MENU),
         ];
         let options = install::options();
         for (check, on) in checks.iter().zip([options.desktop, options.menu]) {
@@ -186,32 +186,32 @@ impl Setup {
         match self.page.get() {
             Page::Install => {
                 let (lead, accept) = match &self.before {
-                    None => ("Instalar Rastro".into(), "Instalar"),
-                    Some(v) if v == VERSION => (format!("Rastro {v} ya está instalado"), "Reinstalar"),
-                    Some(v) if newer(VERSION, v) => (format!("Se actualizará Rastro {v} a la {VERSION}"), "Actualizar"),
-                    Some(v) => (format!("Tienes una versión más nueva: la {v}"), "Instalar esta"),
+                    None => (t!("Instalar Rastro", "Install Rastro").into(), t!("Instalar", "Install")),
+                    Some(v) if v == VERSION => (tf!("Rastro {v} ya está instalado", "Rastro {v} is already installed", v = v), t!("Reinstalar", "Reinstall")),
+                    Some(v) if newer(VERSION, v) => (tf!("Se actualizará Rastro {v} a la {VERSION}", "Rastro {v} will be updated to {VERSION}", v = v, VERSION = VERSION), t!("Actualizar", "Update")),
+                    Some(v) => (tf!("Tienes una versión más nueva: la {v}", "You have a newer version: {v}", v = v), t!("Instalar esta", "Install this one")),
                 };
-                (lead, ["Carpeta de instalación para tu usuario".into(), home], accept, "Cancelar")
+                (lead, [t!("Carpeta de instalación para tu usuario", "Install folder for your user").into(), home], accept, t!("Cancelar", "Cancel"))
             }
             Page::Ask => (
-                "¿Abrir las carpetas con Rastro?".into(),
-                ["Rastro abrirá las carpetas y los discos de forma predeterminada.".into(), "Puedes cambiarlo cuando quieras en los ajustes de Rastro.".into()],
-                "Sí, usar Rastro",
-                "Ahora no",
+                t!("¿Abrir las carpetas con Rastro?", "Open folders with Rastro?").into(),
+                [t!("Rastro abrirá las carpetas y los discos de forma predeterminada.", "Rastro will open folders and drives by default.").into(), t!("Puedes cambiarlo cuando quieras en los ajustes de Rastro.", "You can change this at any time in Rastro's settings.").into()],
+                t!("Sí, usar Rastro", "Yes, use Rastro"),
+                t!("Ahora no", "Not now"),
             ),
             Page::Installed => (
-                "Rastro está instalado".into(),
-                ["Lo encontrarás en el menú Inicio.".into(), "Cuando haya una versión nueva, te avisará en la propia ventana.".into()],
-                "Abrir Rastro",
-                "Cerrar",
+                t!("Rastro está instalado", "Rastro is installed").into(),
+                [t!("Lo encontrarás en el menú Inicio.", "You'll find it in the Start menu.").into(), t!("Cuando haya una versión nueva, te avisará en la propia ventana.", "When there's a new version, it will tell you in its own window.").into()],
+                t!("Abrir Rastro", "Open Rastro"),
+                t!("Cerrar", "Close"),
             ),
             Page::Remove => (
-                "¿Quitar Rastro de este equipo?".into(),
-                ["Se cerrarán sus ventanas. Tus archivos no se tocan.".into(), String::new()],
-                "Desinstalar",
-                "Cancelar",
+                t!("¿Quitar Rastro de este equipo?", "Remove Rastro from this PC?").into(),
+                [t!("Se cerrarán sus ventanas. Tus archivos no se tocan.", "Its windows will close. Your files won't be touched.").into(), String::new()],
+                t!("Desinstalar", "Uninstall"),
+                t!("Cancelar", "Cancel"),
             ),
-            Page::Removed => ("Rastro se ha desinstalado".into(), ["Ya puedes cerrar esta ventana.".into(), String::new()], "Cerrar", ""),
+            Page::Removed => (t!("Rastro se ha desinstalado", "Rastro has been uninstalled").into(), [t!("Ya puedes cerrar esta ventana.", "You can close this window.").into(), String::new()], t!("Cerrar", "Close"), ""),
         }
     }
 
@@ -242,7 +242,7 @@ impl Setup {
                     Ok(()) if self.before.is_none() && !install::opens_folders() => self.show(Page::Ask),
                     Ok(()) => self.show(Page::Installed),
                     Err(error) => {
-                        *self.problem.borrow_mut() = format!("No se pudo instalar: {error}");
+                        *self.problem.borrow_mut() = tf!("No se pudo instalar: {error}", "Couldn't install: {error}", error = error);
                         unsafe { InvalidateRect(self.window, null(), 0) };
                     }
                 }
@@ -250,7 +250,7 @@ impl Setup {
             Page::Ask => match install::set_opens_folders(true) {
                 Ok(()) => self.show(Page::Installed),
                 Err(_) => {
-                    *self.problem.borrow_mut() = "No se pudo cambiar. Prueba más tarde en los ajustes de Rastro.".into();
+                    *self.problem.borrow_mut() = t!("No se pudo cambiar. Prueba más tarde en los ajustes de Rastro.", "Couldn't change it. Try later in Rastro's settings.").into();
                     self.show(Page::Installed);
                 }
             },
@@ -306,7 +306,7 @@ impl Setup {
             DrawIconEx(dc, self.px(51), self.px(84), self.icon.get(), side, side, 0, null_mut(), DI_NORMAL);
             let label = |y, h| RECT { top: self.px(y), bottom: self.px(y + h), ..band };
             draw(dc, fonts.name, PAPER, "Rastro", label(216, 48), DT_CENTER);
-            draw(dc, fonts.text, PALE, &format!("Versión {VERSION}"), label(268, 22), DT_CENTER);
+            draw(dc, fonts.text, PALE, &tf!("Versión {VERSION}", "Version {VERSION}", VERSION = VERSION), label(268, 22), DT_CENTER);
             let line = |y: i32, height: i32| RECT { left: self.px(BAND + MARGIN), top: self.px(y), right: all.right - self.px(MARGIN), bottom: self.px(y + height) };
             fill(dc, &line(HEIGHT - 88, 1), t.line);
 

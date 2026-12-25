@@ -47,8 +47,10 @@ impl Ui {
 
     pub fn peek_now(&self) {
         unsafe { KillTimer(self.window, TIMER_PEEK) };
-        // Arrastrando o pulsando no se mueve nada de sitio.
-        if pressed(VK_LBUTTON) {
+        // Arrastrando o pulsando no se mueve nada de sitio. Si el botón se soltó en otra ventana, esta sigue creyéndolo
+        // pulsado: se mira también el ratón (los dos botones, por si están cambiados).
+        let held = [VK_LBUTTON, VK_RBUTTON].into_iter().any(|key| unsafe { GetAsyncKeyState(key as i32) } < 0);
+        if held && pressed(VK_LBUTTON) {
             unsafe { SetTimer(self.window, TIMER_PEEK, 100, None) };
         } else if self.may_peek() && !self.editing() {
             *self.auto.borrow_mut() = Some(self.now());

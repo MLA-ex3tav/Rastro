@@ -26,7 +26,7 @@ const TIGHT: &[&str] = &[
 impl Order {
     pub fn unpack(path: &str) -> Result<Order, &'static str> {
         let source = Path::new(path);
-        let (Some(folder), Some(name)) = (source.parent(), source.file_name()) else { return Err("No se encuentra el archivo") };
+        let (Some(folder), Some(name)) = (source.parent(), source.file_name()) else { return Err(t!("No se encuentra el archivo", "File not found")) };
         let from = vec![(path.to_owned(), archive::stem(&name.to_string_lossy()))];
         Ok(Order { task: Task::Unpack, to: folder.to_string_lossy().into_owned(), from, ..Order::empty() })
     }
@@ -42,7 +42,7 @@ impl Order {
     pub fn pack(sources: &[String], folder: &str) -> Result<Order, &'static str> {
         let (mut from, mut used) = (Vec::new(), HashSet::new());
         for path in sources {
-            let Some(name) = Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()) else { return Err("Un disco entero no se comprime así: entra y elige lo que quieras") };
+            let Some(name) = Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()) else { return Err(t!("Un disco entero no se comprime así: entra y elige lo que quieras", "A whole drive can't be compressed like this: open it and choose what you want")) };
             let dir = long(path).is_dir();
             // En los resultados de una búsqueda puede haber varios con el mismo nombre.
             let name = names(&name, dir).find(|n| !used.contains(&n.to_lowercase())).unwrap();
@@ -50,10 +50,10 @@ impl Order {
             from.push((path.clone(), name));
         }
         let base = match sources {
-            [] => return Err("No hay nada elegido"),
+            [] => return Err(t!("No hay nada elegido", "Nothing is selected")),
             [one] if long(one).is_dir() => from[0].1.clone(),
             [_] => Path::new(&from[0].1).file_stem().unwrap_or_default().to_string_lossy().into_owned(),
-            _ => Path::new(folder).file_name().map_or("Archivos".into(), |n| n.to_string_lossy().into_owned()),
+            _ => Path::new(folder).file_name().map_or(t!("Archivos", "Files").into(), |n| n.to_string_lossy().into_owned()),
         };
         let room = long(folder);
         let name = names(&format!("{base}.zip"), false).find(|n| !exists(&room.join(n))).unwrap();
@@ -123,7 +123,7 @@ impl Write for Patient<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         loop {
             if !self.job.go_on() {
-                return Err(io::Error::other("Cancelado"));
+                return Err(io::Error::other(t!("Cancelado", "Cancelled")));
             }
             let error = match self.file.write(bytes) {
                 Err(error) => error,
@@ -246,14 +246,14 @@ impl Job {
         };
         if locked {
             order.sweep_scratch();
-            return self.refuse(&source, "Tiene contraseña: ábrelo con el programa con el que se hizo".into());
+            return self.refuse(&source, t!("Tiene contraseña: ábrelo con el programa con el que se hizo", "It has a password: open it with the program that created it").into());
         }
         let mut found: Vec<PathBuf> = fs::read_dir(&room).into_iter().flatten().flatten().map(|f| f.path()).collect();
         let done = match (found.pop(), found.is_empty()) {
             (None, _) => {
                 order.sweep_scratch();
                 if self.failures.lock().unwrap().is_empty() {
-                    self.fail(&source, "No tiene nada dentro".into());
+                    self.fail(&source, t!("No tiene nada dentro", "There's nothing inside").into());
                 }
                 return Ok(());
             }
@@ -267,7 +267,7 @@ impl Job {
         if let Err(Trouble::File(reason)) = done {
             // Extraído está: que al menos se vea.
             show(&room, true);
-            self.fail(&room, format!("No se le pudo poner su nombre. {reason}"));
+            self.fail(&room, tf!("No se le pudo poner su nombre. {reason}", "It couldn't be given its name. {reason}", reason = reason));
             return Ok(());
         }
         done
@@ -278,7 +278,7 @@ impl Job {
         let mut reading = match Reading::start(file, true) {
             Ok(reading) => reading,
             Err(_) => {
-                self.fail(source, "No se pudo empezar a leer".into());
+                self.fail(source, t!("No se pudo empezar a leer", "Couldn't start reading it").into());
                 return Ok(false);
             }
         };
@@ -319,7 +319,7 @@ impl Job {
 
     fn receive(&self, reading: &mut Reading, source: &Path, room: &Path, stem: &str, mark: Option<&[u8]>, send: &std::sync::mpsc::SyncSender<Small>) -> Result<bool, Trouble> {
         let len = self.bytes.load(Relaxed);
-        let broken = || self.fail(source, "Está dañado o incompleto, o Windows no sabe abrirlo".into());
+        let broken = || self.fail(source, t!("Está dañado o incompleto, o Windows no sabe abrirlo", "It's damaged or incomplete, or Windows can't open it").into());
         let mut made = HashSet::new();
         loop {
             self.halted()?;
@@ -342,8 +342,8 @@ impl Job {
                 _ => None,
             };
             let mut problem = match (&to, kind) {
-                (None, _) => Some("Quería salirse de la carpeta".to_owned()),
-                (_, Kind::Other) => Some("Es un enlace, y no se extrae".into()),
+                (None, _) => Some(t!("Quería salirse de la carpeta", "It tried to write outside the folder").to_owned()),
+                (_, Kind::Other) => Some(t!("Es un enlace, y no se extrae", "It's a link, so it isn't extracted").into()),
                 _ => None,
             };
             if let Some(folder) = folder.filter(|f| !made.contains(*f)) {
@@ -379,7 +379,7 @@ impl Job {
                         _ => return Err(io::ErrorKind::InvalidData.into()),
                     }
                     if !self.go_on() {
-                        return Err(io::Error::other("Cancelado"));
+                        return Err(io::Error::other(t!("Cancelado", "Cancelled")));
                     }
                 }
             };
@@ -413,7 +413,7 @@ impl Job {
             match state {
                 Some(State::Fine) => {}
                 Some(State::Locked) => return Ok(true),
-                Some(State::Damaged) => problem = problem.or(Some("Está dañado".into())),
+                Some(State::Damaged) => problem = problem.or(Some(t!("Está dañado", "It's damaged").into())),
                 None => {
                     broken();
                     return Ok(false);
@@ -504,7 +504,7 @@ impl Job {
         }
         show(&part, true);
         match self.settle(order, &part, to.parent().unwrap(), &to.file_name().unwrap_or_default().to_string_lossy()) {
-            Err(Trouble::File(reason)) => self.refuse(&part, format!("No se le pudo poner su nombre. {reason}")),
+            Err(Trouble::File(reason)) => self.refuse(&part, tf!("No se le pudo poner su nombre. {reason}", "It couldn't be given its name. {reason}", reason = reason)),
             other => other,
         }
     }
@@ -516,7 +516,7 @@ impl Job {
             Err(error) => return self.refuse(from, describe(&error)),
         };
         if meta.is_symlink() {
-            return self.refuse(from, "Es un enlace, y no se comprime".into());
+            return self.refuse(from, t!("Es un enlace, y no se comprime", "It's a link, so it isn't compressed").into());
         }
         if from == part {
             return Ok(());
@@ -545,7 +545,7 @@ impl Job {
         let (mut at, mut kept) = (0, 0);
         while let Some(piece) = pieces.get(at) {
             if !self.go_on() {
-                return Err(io::Error::other("Cancelado").into());
+                return Err(io::Error::other(t!("Cancelado", "Cancelled")).into());
             }
             if piece.dir {
                 zip.add_directory(&*piece.name, options(piece))?;

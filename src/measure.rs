@@ -126,7 +126,7 @@ pub fn sizes(rows: &mut [Row], again: bool, known: &Known, stop: &AtomicBool, mu
             while matches!(done_rx.recv_timeout(Duration::from_millis(400)), Err(mpsc::RecvTimeoutError::Timeout)) {
                 if !stop.load(Relaxed) {
                     let total = share(rows);
-                    tell(rows, format!("Midiendo… {} en {} archivos", short_size(total), thousands(scale.files.load(Relaxed))));
+                    tell(rows, tf!("Midiendo… {size} en {files} archivos", "Measuring… {size} in {files} files", size = short_size(total), files = thousands(scale.files.load(Relaxed))));
                 }
             }
         });
@@ -137,10 +137,10 @@ pub fn sizes(rows: &mut [Row], again: bool, known: &Known, stop: &AtomicBool, mu
     let total = share(rows);
     let closed = match scale.closed.load(Relaxed) {
         0 => String::new(),
-        1 => ". Una carpeta no se pudo medir: Windows no da permiso".into(),
-        n => format!(". {} carpetas no se pudieron medir: Windows no da permiso", thousands(n)),
+        1 => t!(". Una carpeta no se pudo medir: Windows no da permiso", ". One folder couldn't be measured: Windows denies access").into(),
+        n => tf!(". {n} carpetas no se pudieron medir: Windows no da permiso", ". {n} folders couldn't be measured: Windows denies access", n = thousands(n)),
     };
-    tell(rows, format!("Ocupa {} en total{closed}", short_size(total)));
+    tell(rows, tf!("Ocupa {size} en total{closed}", "{size} in total{closed}", size = short_size(total), closed = closed));
 }
 
 struct Candidate {
@@ -261,8 +261,8 @@ pub fn twins(folder: &str, hidden: bool, stop: &AtomicBool, mut tell: impl FnMut
         while matches!(done_rx.recv_timeout(Duration::from_millis(300)), Err(mpsc::RecvTimeoutError::Timeout)) {
             if !stop.load(Relaxed) {
                 tell(vec![], match (read.load(Relaxed) * 100).checked_div(goal.load(Relaxed)) {
-                    None => format!("Buscando duplicados… {} archivos", thousands(seen.load(Relaxed))),
-                    Some(part) => format!("Comparando el contenido… {} %", part.min(99)),
+                    None => tf!("Buscando duplicados… {files} archivos", "Looking for duplicates… {files} files", files = thousands(seen.load(Relaxed))),
+                    Some(part) => tf!("Comparando el contenido… {percent} %", "Comparing contents… {percent}%", percent = part.min(99)),
                 });
             }
         }
@@ -296,8 +296,8 @@ pub fn twins(folder: &str, hidden: bool, stop: &AtomicBool, mut tell: impl FnMut
     }
     let note = match count {
         0 => String::new(),
-        1 => format!("Un grupo repetido: se pueden liberar {}. Clic derecho › «Elegir las copias» deja uno", short_size(total)),
-        n => format!("{} grupos repetidos: se pueden liberar {}. Clic derecho › «Elegir las copias» deja uno de cada", thousands(n), short_size(total)),
+        1 => tf!("Un grupo repetido: se pueden liberar {size}. Clic derecho › «Elegir las copias» deja uno", "One group of duplicates: {size} can be freed. Right-click › “Select the copies” keeps one", size = short_size(total)),
+        n => tf!("{n} grupos repetidos: se pueden liberar {size}. Clic derecho › «Elegir las copias» deja uno de cada", "{n} groups of duplicates: {size} can be freed. Right-click › “Select the copies” keeps one of each", n = thousands(n), size = short_size(total)),
     };
     tell(rows, note);
 }

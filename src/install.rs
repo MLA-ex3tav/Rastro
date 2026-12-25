@@ -174,7 +174,7 @@ pub fn set_menu(on: bool) -> io::Result<()> {
 fn set_menu_for(exe: &Path, on: bool) -> io::Result<()> {
     for (key, folder) in MENUS {
         if on {
-            write_text(key, "", "Abrir en Rastro")?;
+            write_text(key, "", t!("Abrir en Rastro", "Open in Rastro"))?;
             write_text(key, "Icon", &exe.to_string_lossy())?;
             write_text(&format!(r"{key}\command"), "", &format!("\"{}\" \"{folder}\"", exe.display()))?;
         } else {
@@ -365,7 +365,7 @@ pub fn replace_elevated(bytes: &[u8]) -> io::Result<()> {
     let _ = fs::remove_file(&temp);
     match done {
         Ok(0) => Ok(()),
-        Ok(code) => Err(io::Error::other(format!("El instalador salió con el código {code}"))),
+        Ok(code) => Err(io::Error::other(tf!("El instalador salió con el código {code}", "The installer exited with code {code}", code = code))),
         Err(error) => Err(error),
     }
 }
@@ -443,7 +443,9 @@ pub fn uninstall() {
         copy::forget_all(&folder);
         let _ = folder.parent().map(fs::remove_dir);
     }
-    let _ = fs::remove_file(std::env::temp_dir().join(copier::FAILED_LIST));
+    for list in [copier::FAILED_LISTS.0, copier::FAILED_LISTS.1] {
+        let _ = fs::remove_file(std::env::temp_dir().join(list));
+    }
     for folder in [&FOLDERID_Programs, &FOLDERID_Desktop, &FOLDERID_CommonPrograms, &FOLDERID_PublicDesktop] {
         if let Some(link) = shortcut(folder) {
             let _ = fs::remove_file(link);

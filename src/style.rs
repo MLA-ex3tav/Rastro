@@ -409,7 +409,7 @@ pub fn thousands(n: usize) -> String {
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
         if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push('.');
+            out.push_str(t!(".", ","));
         }
         out.push(c);
     }

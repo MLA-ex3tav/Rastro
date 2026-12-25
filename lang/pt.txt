@@ -1,0 +1,1882 @@
+# Traducción de Rastro. Para un idioma nuevo, copia este archivo como `lang/<código>.txt` (fr, de, pt-BR...),
+# pon su nombre aquí abajo y escribe la traducción detrás de cada `tr:`. Vacío sale en inglés.
+# Deja igual los huecos como {n} (se pueden cambiar de sitio), y \n y \t.
+# Los textos «.» y «,» sueltos son el separador de decimales y el de miles.
+# Las palabras de los filtros (type, folders, week...) se traducen con una sola palabra.
+name = Português
+
+# es: \r\n\r\n[Solo se muestra el principio]
+en: \r\n\r\n[Only the beginning is shown]
+tr: \r\n\r\n[Apenas o início é mostrado]
+
+# es:  - copia
+en:  - Copy
+tr:  - Cópia
+
+# es:  - copia ({i})
+en:  - Copy ({i})
+tr:  - Cópia ({i})
+
+# es:  · {done} archivos
+en:  · {done} files
+tr:  · {done} arquivos
+
+# es:  · {done} de {total}
+en:  · {done} of {total}
+tr:  · {done} de {total}
+
+# es: .
+en: ,
+tr: .
+
+# es: ,
+en: .
+tr: ,
+
+# es: . Una carpeta no se pudo medir: Windows no da permiso
+en: . One folder couldn't be measured: Windows denies access
+tr: . Não foi possível medir uma pasta: o Windows nega o acesso
+
+# es: . {n} carpetas no se pudieron medir: Windows no da permiso
+en: . {n} folders couldn't be measured: Windows denies access
+tr: . Não foi possível medir {n} pastas: o Windows nega o acesso
+
+# es: 1 elemento
+en: 1 item
+tr: 1 item
+
+# es: queda 1 min
+en: 1 min left
+tr: falta 1 min
+
+# es: Cambiará 1 nombre
+en: 1 name will change
+tr: 1 nome vai mudar
+
+# es: 1 página
+en: 1 page
+tr: 1 página
+
+# es: 1 hoja
+en: 1 sheet
+tr: 1 planilha
+
+# es: 1 diapositiva
+en: 1 slide
+tr: 1 slide
+
+# es: Una carpeta no se puede copiar dentro de sí misma
+en: A folder can't be copied into itself
+tr: Não é possível copiar uma pasta para dentro dela mesma
+
+# es: Un nombre no puede llevar  \\ / : * ? " < > |
+en: A name can't contain  \\ / : * ? " < > |
+tr: Um nome não pode conter  \\ / : * ? " < > |
+
+# es: Un nombre no puede llevar ninguno de estos caracteres:  \\ / : * ? " < > |
+en: A name can't contain any of these characters:  \\ / : * ? " < > |
+tr: Um nome não pode conter nenhum destes caracteres:  \\ / : * ? " < > |
+
+# es: Hay un nombre demasiado largo para una imagen ISO: el máximo son 100 letras
+en: A name is too long for an ISO image: the limit is 100 characters
+tr: Um nome é longo demais para uma imagem ISO: o limite é de 100 caracteres
+
+# es: Un disco entero no se comprime así: entra y elige lo que quieras
+en: A whole drive can't be compressed like this: open it and choose what you want
+tr: Não é possível compactar uma unidade inteira assim: abra-a e escolha o que deseja
+
+# es: Un disco entero no se copia así: entra y elige lo que quieras
+en: A whole drive can't be copied like this: open it and choose what you want
+tr: Não é possível copiar uma unidade inteira assim: abra-a e escolha o que deseja
+
+# es: ABCDEFGHIJKLMNÑOPQRSTUVWXYZ
+en: ABCDEFGHIJKLMNOPQRSTUVWXYZ
+tr:
+
+# es: a. m.
+en: AM
+tr: AM
+
+# es: Añadir a favoritos
+en: Add to favorites
+tr: Adicionar aos favoritos
+
+# es: Añadir «Abrir en Rastro» al menú contextual de las carpetas
+en: Add “Open in Rastro” to the folder context menu
+tr: Adicionar “Abrir no Rastro” ao menu de contexto das pastas
+
+# es: Añadir «Abrir en Rastro» al menú contextual
+en: Add “Open in Rastro” to the right-click menu
+tr: Adicionar “Abrir no Rastro” ao menu do botão direito
+
+# es: Al reiniciar Rastro
+en: After restarting
+tr: Ao reiniciar
+
+# es: Mostrar siempre el panel de vista previa
+en: Always show the preview pane
+tr: Sempre mostrar o painel de visualização
+
+# es: Y {n} más en espera
+en: And {n} more waiting
+tr: E mais {n} na fila
+
+# es: Lo está usando otro programa
+en: Another program is using it
+tr: Outro programa está usando
+
+# es: Cualquiera
+en: Any
+tr: Qualquer
+
+# es: abril
+en: April
+tr: abril
+
+# es: Comprimidos
+en: Archives
+tr: Compactados
+
+# es: Pide permiso de administrador para leer los nombres
+en: Asks for administrator permission to read the names
+tr: Pede permissão de administrador para ler os nomes
+
+# es: agosto
+en: August
+tr: agosto
+
+# es: Automático (Windows)
+en: Automatic (Windows)
+tr: Automático (Windows)
+
+# es: Buscar actualizaciones automáticamente
+en: Automatically check for updates
+tr: Procurar atualizações automaticamente
+
+# es: Atrás
+en: Back
+tr: Voltar
+
+# es: Atrás (Alt+Izquierda)
+en: Back (Alt+Left)
+tr: Voltar (Alt+Esquerda)
+
+# es: 10 segundos atrás
+en: Back 10 seconds
+tr: Voltar 10 segundos
+
+# es: Unidad de CD
+en: CD drive
+tr: Unidade de CD
+
+# es: No se llega a {drive}: conéctalo y reanuda
+en: Can't reach {drive}: connect it and resume
+tr: Não foi possível acessar {drive}: conecte e retome
+
+# es: No se llega a {drive}: puede haberse desconectado
+en: Can't reach {drive}: it may have been disconnected
+tr: Não foi possível acessar {drive}: talvez tenha sido desconectado
+
+# es: No se puede deshacer {what}: ya no está donde se dejó
+en: Can't undo {what}: it's no longer where it was left
+tr: Não é possível desfazer {what}: não está mais onde foi deixado
+
+# es: Cancelar
+en: Cancel
+tr: Cancelar
+
+# es: Cancelado
+en: Cancelled
+tr: Cancelado
+
+# es: Gráfico: se ve al abrirlo
+en: Chart: open the file to see it
+tr: Gráfico: abra o arquivo para ver
+
+# es: Buscar actualizaciones
+en: Check for updates
+tr: Procurar atualizações
+
+# es: Elige dónde extraer
+en: Choose where to extract
+tr: Escolher onde extrair
+
+# es: Cerrar
+en: Close
+tr: Fechar
+
+# es: Comparando el contenido… {percent} %
+en: Comparing contents… {percent}%
+tr: Comparando o conteúdo… {percent}%
+
+# es: Comprimir en ZIP
+en: Compress to ZIP
+tr: Compactar em ZIP
+
+# es: Comprimido
+en: Compressed
+tr: Compactado
+
+# es: Comprimiendo {what} en «{target}»
+en: Compressing {what} in “{target}”
+tr: Compactando {what} em “{target}”
+
+# es: Contenido
+en: Contents
+tr: Conteúdo
+
+# es: Copiado. Quitando los originales…
+en: Copied. Removing the originals…
+tr: Copiado. Removendo os originais…
+
+# es: Copias
+en: Copies
+tr: Cópias
+
+# es: Copiar
+en: Copy
+tr: Copiar
+
+# es: Copiar (Ctrl+C)
+en: Copy (Ctrl+C)
+tr: Copiar (Ctrl+C)
+
+# es: Copiar al otro lado
+en: Copy to the other side
+tr: Copiar para o outro lado
+
+# es: Copiando {what} a «{target}»
+en: Copying {what} to “{target}”
+tr: Copiando {what} para “{target}”
+
+# es: No se pudo acceder a la unidad para expulsarla
+en: Couldn't access the drive to eject it
+tr: Não foi possível acessar a unidade para ejetá-la
+
+# es: No se pudo cambiar. Prueba más tarde en los ajustes de Rastro.
+en: Couldn't change it. Try later in Rastro's settings.
+tr: Não foi possível alterar. Tente mais tarde nas configurações do Rastro.
+
+# es: No se pudo consultar si hay actualizaciones
+en: Couldn't check for updates
+tr: Não foi possível procurar atualizações
+
+# es: No se pudo crear la imagen ISO
+en: Couldn't create the ISO image
+tr: Não foi possível criar a imagem ISO
+
+# es: No se pudo crear la carpeta
+en: Couldn't create the folder
+tr: Não foi possível criar a pasta
+
+# es: No se pudo descargar la actualización
+en: Couldn't download the update
+tr: Não foi possível baixar a atualização
+
+# es: No se pudo expulsar la unidad (puede tener archivos en uso)
+en: Couldn't eject the drive (it may have files in use)
+tr: Não foi possível ejetar a unidade (pode haver arquivos em uso)
+
+# es: No se pudo instalar: {error}
+en: Couldn't install: {error}
+tr: Não foi possível instalar: {error}
+
+# es: No se pudo montar la imagen (puede que ya esté montada o dañada)
+en: Couldn't mount the image (it may be already mounted or damaged)
+tr: Não foi possível montar a imagem (já montada ou danificada)
+
+# es: No se pudo montar la imagen (puede requerir permisos de administrador o estar dañada)
+en: Couldn't mount the image (it may need administrator permission or be damaged)
+tr: Não foi possível montar a imagem (pode precisar de permissão de administrador ou estar danificada)
+
+# es: No se pudo abrir otra ventana
+en: Couldn't open another window
+tr: Não foi possível abrir outra janela
+
+# es: No se pudo abrir la imagen de disco
+en: Couldn't open the disk image
+tr: Não foi possível abrir a imagem de disco
+
+# es: No se pudo abrir la imagen para desmontarla
+en: Couldn't open the image to unmount it
+tr: Não foi possível abrir a imagem para desmontá-la
+
+# es: No se pudo abrir la terminal
+en: Couldn't open the terminal
+tr: Não foi possível abrir o terminal
+
+# es: No se pudo abrir «{name}»
+en: Couldn't open “{name}”
+tr: Não foi possível abrir “{name}”
+
+# es: No se pudo leer una carpeta
+en: Couldn't read a folder
+tr: Não foi possível ler uma pasta
+
+# es: No se pudo leer uno de los archivos elegidos
+en: Couldn't read one of the selected files
+tr: Não foi possível ler um dos arquivos selecionados
+
+# es: No se pudo guardar la imagen ISO
+en: Couldn't save the ISO image
+tr: Não foi possível salvar a imagem ISO
+
+# es: No se pudo guardar el cambio
+en: Couldn't save the change
+tr: Não foi possível salvar a alteração
+
+# es: No se pudo guardar la actualización
+en: Couldn't save the update
+tr: Não foi possível salvar a atualização
+
+# es: No se pudo empezar
+en: Couldn't start
+tr: Não foi possível iniciar
+
+# es: No se pudo empezar a leer
+en: Couldn't start reading it
+tr: Não foi possível começar a leitura
+
+# es: No se pudo empezar la copia
+en: Couldn't start the copy
+tr: Não foi possível iniciar a cópia
+
+# es: No se pudo desmontar la imagen: cierra los archivos abiertos desde ella
+en: Couldn't unmount the image: close any files opened from it
+tr: Não foi possível desmontar a imagem: feche os arquivos abertos a partir dela
+
+# es: Crear imagen ISO
+en: Create ISO image
+tr: Criar imagem ISO
+
+# es: Crear un acceso directo en el escritorio
+en: Create a desktop shortcut
+tr: Criar um atalho na área de trabalho
+
+# es: Creando imagen ISO…
+en: Creating ISO image…
+tr: Criando imagem ISO…
+
+# es: Cortar
+en: Cut
+tr: Recortar
+
+# es: Cortar (Ctrl+X)
+en: Cut (Ctrl+X)
+tr: Recortar (Ctrl+X)
+
+# es: Fecha
+en: Date
+tr: Data
+
+# es: Fecha de modificación
+en: Date modified
+tr: Data de modificação
+
+# es: diciembre
+en: December
+tr: dezembro
+
+# es: Eliminar
+en: Delete
+tr: Excluir
+
+# es: Eliminar (Supr)
+en: Delete (Del)
+tr: Excluir (Del)
+
+# es: Escritorio
+en: Desktop
+tr: Área de Trabalho
+
+# es: No entiendo «{w}»: no se ha tenido en cuenta
+en: Didn't understand “{w}”, so it was ignored
+tr: “{w}” não foi entendido e foi ignorado
+
+# es: Quitar
+en: Dismiss
+tr: Dispensar
+
+# es: Documentos
+en: Documents
+tr: Documentos
+
+# es: No repetir
+en: Don't repeat
+tr: Não repetir
+
+# es: Hecho
+en: Done
+tr: Concluído
+
+# es: Descargas
+en: Downloads
+tr: Downloads
+
+# es: Descarga la versión nueva y vuelve a abrir esta carpeta
+en: Downloads the new version and reopens this folder
+tr: Baixa a nova versão e reabre esta pasta
+
+# es: Disco ({n})
+en: Drive ({n})
+tr: Unidade ({n})
+
+# es: Unidad {path} expulsada
+en: Drive {path} ejected
+tr: Unidade {path} ejetada
+
+# es: Duplicados en {folder}
+en: Duplicates in {folder}
+tr: Duplicados em {folder}
+
+# es: Expulsar
+en: Eject
+tr: Ejetar
+
+# es: Extraer aquí
+en: Extract here
+tr: Extrair aqui
+
+# es: Extraer en…
+en: Extract to…
+tr: Extrair para…
+
+# es: Extraído
+en: Extracted
+tr: Extraído
+
+# es: Extrayendo {what}
+en: Extracting {what}
+tr: Extraindo {what}
+
+# es: febrero
+en: February
+tr: fevereiro
+
+# es: Archivo
+en: File
+tr: Arquivo
+
+# es: Explorador de archivos
+en: File explorer
+tr: Explorador de arquivos
+
+# es: No se encuentra el archivo
+en: File not found
+tr: Arquivo não encontrado
+
+# es: Transferencia de archivos
+en: File transfers
+tr: Transferência de arquivos
+
+# es: Archivos
+en: Files
+tr: Arquivos
+
+# es: Archivos del otro lado
+en: Files on the other side
+tr: Arquivos do outro lado
+
+# es: Filtros
+en: Filters
+tr: Filtros
+
+# es: Buscar
+en: Find
+tr: Localizar
+
+# es: Buscar duplicados
+en: Find duplicates
+tr: Procurar duplicados
+
+# es: Carpeta
+en: Folder
+tr: Pasta
+
+# es: Carpetas
+en: Folders
+tr: Pastas
+
+# es: Adelante
+en: Forward
+tr: Avançar
+
+# es: Adelante (Alt+Derecha)
+en: Forward (Alt+Right)
+tr: Avançar (Alt+Direita)
+
+# es: 30 segundos adelante
+en: Forward 30 seconds
+tr: Avançar 30 segundos
+
+# es: Espacio disponible
+en: Free space
+tr: Espaço livre
+
+# es: viernes
+en: Friday
+tr: sexta-feira
+
+# es: General
+en: General
+tr: Geral
+
+# es: Preparando la búsqueda…
+en: Getting search ready…
+tr: Preparando a pesquisa…
+
+# es: Grupo
+en: Group
+tr: Grupo
+
+# es: Vacaciones
+en: Holidays
+tr: Férias
+
+# es: Cómo quedarán
+en: How they will look
+tr: Como vão ficar
+
+# es: ISO-9660 no admite archivos individuales mayores de 4 GB
+en: ISO-9660 doesn't allow single files over 4 GB
+tr: O ISO-9660 não permite arquivos com mais de 4 GB
+
+# es: Si es más nuevo
+en: If newer
+tr: Se mais novo
+
+# es: Imagen
+en: Image
+tr: Imagem
+
+# es: Imagen creada: {name}
+en: Image created: {name}
+tr: Imagem criada: {name}
+
+# es: Imagen montada
+en: Image mounted
+tr: Imagem montada
+
+# es: Imagen montada en {drive}
+en: Image mounted at {drive}
+tr: Imagem montada em {drive}
+
+# es: Imagen desmontada
+en: Image unmounted
+tr: Imagem desmontada
+
+# es: Instalar
+en: Install
+tr: Instalar
+
+# es: Instalar Rastro
+en: Install Rastro
+tr: Instalar o Rastro
+
+# es: Instale Rastro para activar las actualizaciones
+en: Install Rastro to enable updates
+tr: Instale o Rastro para ativar as atualizações
+
+# es: Carpeta de instalación para tu usuario
+en: Install folder for your user
+tr: Pasta de instalação do seu usuário
+
+# es: Instalar esta
+en: Install this one
+tr: Instalar esta
+
+# es: Unidad no válida
+en: Invalid drive
+tr: Unidade inválida
+
+# es: Viene de Internet: ábrelo si confías en quien te lo envió
+en: It came from the Internet: open it if you trust who sent it
+tr: Veio da Internet: abra se confiar em quem enviou
+
+# es: Cambió mientras se copiaba: el original se ha dejado donde estaba
+en: It changed while being copied, so the original was left where it was
+tr: Mudou durante a cópia, então o original ficou onde estava
+
+# es: No se le pudo poner su nombre. {reason}
+en: It couldn't be given its name. {reason}
+tr: Não foi possível dar o nome a ele. {reason}
+
+# es: No se pudo leer entero
+en: It couldn't be read completely
+tr: Não foi possível ler por completo
+
+# es: No se pudo: no ha cambiado ningún nombre
+en: It didn't work: no names were changed
+tr: Não deu certo: nenhum nome foi alterado
+
+# es: No se pudo: no se ha cambiado ninguno
+en: It didn't work: nothing was renamed
+tr: Não deu certo: nada foi renomeado
+
+# es: Se acortó mientras se copiaba
+en: It got shorter while it was being copied
+tr: Ficou menor durante a cópia
+
+# es: Tiene contraseña: ábrelo con el programa con el que se hizo
+en: It has a password: open it with the program that created it
+tr: Tem senha: abra com o programa que o criou
+
+# es: Aún no ha terminado: cancélalo en la ventana de copias
+en: It hasn't finished yet: cancel it in the copies window
+tr: Ainda não terminou: cancele na janela de cópias
+
+# es: Se para aquí y podrás seguir la próxima vez que abras Rastro.\n\n¿Dejarla para luego?
+en: It stops here and you can continue the next time you open Rastro.\n\nLeave it for later?
+tr: Vai parar aqui e você poderá continuar na próxima vez que abrir o Rastro.\n\nDeixar para depois?
+
+# es: Tarda unos segundos y vuelve a abrir esta carpeta.
+en: It takes a few seconds and reopens this folder.
+tr: Leva alguns segundos e reabre esta pasta.
+
+# es: Quería salirse de la carpeta
+en: It tried to write outside the folder
+tr: Tentou gravar fora da pasta
+
+# es: Se copió, pero el original no se pudo borrar: {error}
+en: It was copied, but the original couldn't be deleted: {error}
+tr: Foi copiado, mas não foi possível excluir o original: {error}
+
+# es: Se volverá a abrir solo en cuanto termine.
+en: It will reopen by itself when it's done.
+tr: Ele vai reabrir sozinho quando terminar.
+
+# es: Es un enlace a otra carpeta: no se ha seguido
+en: It's a link to another folder, so it wasn't followed
+tr: É um link para outra pasta, por isso não foi seguido
+
+# es: Es un enlace, y no se comprime
+en: It's a link, so it isn't compressed
+tr: É um link, por isso não é compactado
+
+# es: Es un enlace, y no se extrae
+en: It's a link, so it isn't extracted
+tr: É um link, por isso não é extraído
+
+# es: Está dañado
+en: It's damaged
+tr: Está danificado
+
+# es: Está dañado o incompleto, o Windows no sabe abrirlo
+en: It's damaged or incomplete, or Windows can't open it
+tr: Danificado ou incompleto, ou o Windows não consegue abrir
+
+# es: Ya no está ahí
+en: It's no longer there
+tr: Não está mais lá
+
+# es: Está solo en la nube: ábrelo para descargarlo
+en: It's only in the cloud: open it to download it
+tr: Está só na nuvem: abra para baixar
+
+# es: Está protegido con contraseña
+en: It's password protected
+tr: Está protegido por senha
+
+# es: Es demasiado grande para el formato de ese disco
+en: It's too large for that drive's format
+tr: Grande demais para o formato dessa unidade
+
+# es: Es demasiado grande para la vista previa
+en: It's too large to preview
+tr: Grande demais para visualizar
+
+# es: Se cerrarán sus ventanas. Tus archivos no se tocan.
+en: Its windows will close. Your files won't be touched.
+tr: As janelas serão fechadas. Seus arquivos não serão alterados.
+
+# es: enero
+en: January
+tr: janeiro
+
+# es: julio
+en: July
+tr: julho
+
+# es: junio
+en: June
+tr: junho
+
+# es: Dejar los dos
+en: Keep both
+tr: Manter os dois
+
+# es: Idioma
+en: Language
+tr: Idioma
+
+# es: Ver en grande o en el panel (F)
+en: Large view or panel (F)
+tr: Visão ampla ou painel (F)
+
+# es: Últimos 12 meses
+en: Last 12 months
+tr: Últimos 12 meses
+
+# es: Últimos 30 días
+en: Last 30 days
+tr: Últimos 30 dias
+
+# es: Últimos 7 días
+en: Last 7 days
+tr: Últimos 7 dias
+
+# es: Más tarde
+en: Later
+tr: Mais tarde
+
+# es: Se quedó a medias la última vez
+en: Left unfinished last time
+tr: Ficou pela metade da última vez
+
+# es: Disco local
+en: Local disk
+tr: Disco local
+
+# es: Buscando duplicados…
+en: Looking for duplicates…
+tr: Procurando duplicados…
+
+# es: Buscando duplicados… {files} archivos
+en: Looking for duplicates… {files} files
+tr: Procurando duplicados… {files} arquivos
+
+# es: marzo
+en: March
+tr: março
+
+# es: mayo
+en: May
+tr: maio
+
+# es: Midiendo… {size} en {files} archivos
+en: Measuring… {size} in {files} files
+tr: Medindo… {size} em {files} arquivos
+
+# es: lunes
+en: Monday
+tr: segunda-feira
+
+# es: Montar
+en: Mount
+tr: Montar
+
+# es: Montando imagen…
+en: Mounting image…
+tr: Montando imagem…
+
+# es: Mover al otro lado
+en: Move to the other side
+tr: Mover para o outro lado
+
+# es: Moviendo {what} a «{target}»
+en: Moving {what} to “{target}”
+tr: Movendo {what} para “{target}”
+
+# es: Música
+en: Music
+tr: Música
+
+# es: Silenciar (M)
+en: Mute (M)
+tr: Silenciar (M)
+
+# es: Nombre
+en: Name
+tr: Nome
+
+# es: Panel de navegación
+en: Navigation pane
+tr: Painel de navegação
+
+# es: Unidad de red
+en: Network drive
+tr: Unidade de rede
+
+# es: Nueva carpeta
+en: New folder
+tr: Nova pasta
+
+# es: Nueva carpeta\tCtrl+Mayús+N
+en: New folder\tCtrl+Shift+N
+tr: Nova pasta\tCtrl+Shift+N
+
+# es: Nueva carpeta (Ctrl+Mayús+N)
+en: New folder (Ctrl+Shift+N)
+tr: Nova pasta (Ctrl+Shift+N)
+
+# es: Nombre nuevo (vacío: el que tiene)
+en: New name (empty: keep the current one)
+tr: Novo nome (vazio: manter o atual)
+
+# es: Nueva pestaña
+en: New tab
+tr: Nova guia
+
+# es: Nueva pestaña (Ctrl+T)
+en: New tab (Ctrl+T)
+tr: Nova guia (Ctrl+T)
+
+# es: Ningún nombre contiene esas palabras.
+en: No name contains those words.
+tr: Nenhum nome contém essas palavras.
+
+# es: Sin vista previa para este tipo de archivo
+en: No preview for this type of file
+tr: Sem visualização para este tipo de arquivo
+
+# es: No se ha deshecho del todo: {what}
+en: Not completely undone: {what}
+tr: Não foi totalmente desfeito: {what}
+
+# es: No hay memoria para verla
+en: Not enough memory to show it
+tr: Memória insuficiente para exibir
+
+# es: No cabe: faltan {size} en el disco de destino
+en: Not enough room: the destination drive needs {size} more
+tr: Não há espaço: faltam {size} no disco de destino
+
+# es: Ahora no
+en: Not now
+tr: Agora não
+
+# es: No hay nada elegido
+en: Nothing is selected
+tr: Nada está selecionado
+
+# es: noviembre
+en: November
+tr: novembro
+
+# es: Ahora
+en: Now
+tr: Agora
+
+# es: Numerar desde
+en: Number from
+tr: Numerar a partir de
+
+# es: octubre
+en: October
+tr: outubro
+
+# es: Un grupo repetido: se pueden liberar {size}. Clic derecho › «Elegir las copias» deja uno
+en: One group of duplicates: {size} can be freed. Right-click › “Select the copies” keeps one
+tr: Um grupo de duplicados: {size} podem ser liberados. Botão direito › “Selecionar as cópias” mantém um
+
+# es: Uno tiene el mismo tamaño y fecha. ¿Qué hago con lo que ya existe?
+en: One has the same size and date. What should happen to what's already there?
+tr: Um tem o mesmo tamanho e data. O que fazer com o que já existe?
+
+# es: Alguno ya no está ahí: no se ha cambiado ninguno
+en: One is no longer there: nothing was renamed
+tr: Um deles não está mais lá: nada foi renomeado
+
+# es: Un elemento no se comprimió bien
+en: One item wasn't compressed properly
+tr: Um item não foi compactado corretamente
+
+# es: Un elemento no se copió bien
+en: One item wasn't copied properly
+tr: Um item não foi copiado corretamente
+
+# es: Un elemento no se extrajo bien
+en: One item wasn't extracted properly
+tr: Um item não foi extraído corretamente
+
+# es: Un elemento no se movió bien
+en: One item wasn't moved properly
+tr: Um item não foi movido corretamente
+
+# es: Alguno es demasiado largo
+en: One of them is too long
+tr: Um deles é longo demais
+
+# es: Alguno se quedaría sin nombre
+en: One of them would have no name
+tr: Um deles ficaria sem nome
+
+# es: Abrir Rastro
+en: Open Rastro
+tr: Abrir o Rastro
+
+# es: ¿Abrir las carpetas con Rastro?
+en: Open folders with Rastro?
+tr: Abrir pastas com o Rastro?
+
+# es: Abrir en Rastro
+en: Open in Rastro
+tr: Abrir no Rastro
+
+# es: Abrir en otra pestaña
+en: Open in another tab
+tr: Abrir em outra guia
+
+# es: Abrir terminal aquí
+en: Open terminal here
+tr: Abrir o terminal aqui
+
+# es: Abrir el panel al seleccionar un archivo compatible
+en: Open the pane when a supported file is selected
+tr: Abrir o painel ao selecionar um arquivo compatível
+
+# es: Abriendo «{name}»…
+en: Opening “{name}”…
+tr: Abrindo “{name}”…
+
+# es: Abriendo «{name}»… El disco tarda en responder; puedes seguir usando Rastro mientras tanto
+en: Opening “{name}”… The drive is slow to respond; you can keep using Rastro meanwhile
+tr: Abrindo “{name}”… O disco está demorando a responder; você pode continuar usando o Rastro
+
+# es: Más de 1 GB
+en: Over 1 GB
+tr: Mais de 1 GB
+
+# es: Más de 10 GB
+en: Over 10 GB
+tr: Mais de 10 GB
+
+# es: Más de 10 MB
+en: Over 10 MB
+tr: Mais de 10 MB
+
+# es: Más de 100 MB
+en: Over 100 MB
+tr: Mais de 100 MB
+
+# es: p. m.
+en: PM
+tr: PM
+
+# es: Pegar
+en: Paste
+tr: Colar
+
+# es: Pegar\tCtrl+V
+en: Paste\tCtrl+V
+tr: Colar\tCtrl+V
+
+# es: Pegar (Ctrl+V)
+en: Paste (Ctrl+V)
+tr: Colar (Ctrl+V)
+
+# es: Pausar
+en: Pause
+tr: Pausar
+
+# es: Pausar (Espacio)
+en: Pause (Space)
+tr: Pausar (Espaço)
+
+# es: En pausa · {percent}
+en: Paused · {percent}
+tr: Pausado · {percent}
+
+# es: Fotos
+en: Photos
+tr: Fotos
+
+# es: Imágenes
+en: Pictures
+tr: Imagens
+
+# es: Reproducir (Espacio)
+en: Play (Space)
+tr: Reproduzir (Espaço)
+
+# es: Preparando… {total} archivos
+en: Preparing… {total} files
+tr: Preparando… {total} arquivos
+
+# es: Vista previa
+en: Preview
+tr: Visualização
+
+# es: Panel de vista previa (Alt+P). Espacio: verlo en grande
+en: Preview panel (Alt+P). Space: large view
+tr: Painel de visualização (Alt+P). Espaço: visão ampla
+
+# es: Programas
+en: Programs
+tr: Programas
+
+# es: Propiedades\tAlt+Entrar
+en: Properties\tAlt+Enter
+tr: Propriedades\tAlt+Enter
+
+# es: Rastro - lo que no salió.txt
+en: Rastro - what went wrong.txt
+tr: Rastro - o que deu errado.txt
+
+# es: Rastro se ha desinstalado
+en: Rastro has been uninstalled
+tr: O Rastro foi desinstalado
+
+# es: Rastro se ha actualizado a la versión {version}
+en: Rastro has been updated to version {version}
+tr: O Rastro foi atualizado para a versão {version}
+
+# es: Rastro se ha actualizado: ciérralo y vuelve a abrirlo
+en: Rastro has been updated: close it and open it again
+tr: O Rastro foi atualizado: feche e abra de novo
+
+# es: Rastro está instalado
+en: Rastro is installed
+tr: O Rastro está instalado
+
+# es: Ajustes de Rastro
+en: Rastro settings
+tr: Configurações do Rastro
+
+# es: Ajustes de Rastro\tCtrl+,
+en: Rastro settings\tCtrl+,
+tr: Configurações do Rastro\tCtrl+,
+
+# es: Rastro abrirá las carpetas y los discos de forma predeterminada.
+en: Rastro will open folders and drives by default.
+tr: O Rastro vai abrir pastas e unidades por padrão.
+
+# es: Ya está disponible Rastro {version}
+en: Rastro {version} is now available
+tr: O Rastro {version} já está disponível
+
+# es: Rastro {v} ya está instalado
+en: Rastro {v} is already installed
+tr: O Rastro {v} já está instalado
+
+# es: Se actualizará Rastro {v} a la {VERSION}
+en: Rastro {v} will be updated to {VERSION}
+tr: O Rastro {v} será atualizado para a {VERSION}
+
+# es: Leyendo tu carpeta personal para buscar…
+en: Reading your personal folder for searching…
+tr: Lendo sua pasta pessoal para a pesquisa…
+
+# es: Leyendo {drives}…
+en: Reading {drives}…
+tr: Lendo {drives}…
+
+# es: Actualizar
+en: Refresh
+tr: Atualizar
+
+# es: Actualizar\tF5
+en: Refresh\tF5
+tr: Atualizar\tF5
+
+# es: Actualizar (F5)
+en: Refresh (F5)
+tr: Atualizar (F5)
+
+# es: Reinstalar
+en: Reinstall
+tr: Reinstalar
+
+# es: Vuelve a avisar mañana
+en: Reminds you again tomorrow
+tr: Lembra você de novo amanhã
+
+# es: Disco extraíble
+en: Removable drive
+tr: Unidade removível
+
+# es: ¿Quitar Rastro de este equipo?
+en: Remove Rastro from this PC?
+tr: Remover o Rastro deste computador?
+
+# es: Quitar de favoritos
+en: Remove from favorites
+tr: Remover dos favoritos
+
+# es: Cambiar nombre | Cambiar nombres
+en: Rename
+tr: Renomear
+
+# es: Cambiar nombre (F2)
+en: Rename (F2)
+tr: Renomear (F2)
+
+# es: Cambiar nombre a varios…
+en: Rename several…
+tr: Renomear vários…
+
+# es: Cambiar nombre a {items}
+en: Rename {items}
+tr: Renomear {items}
+
+# es: Repetir
+en: Repeat
+tr: Repetir
+
+# es: Reemplazar
+en: Replace
+tr: Substituir
+
+# es: Cambiar por
+en: Replace with
+tr: Substituir por
+
+# es: Restaurar las pestañas de la sesión anterior
+en: Restore tabs from the previous session
+tr: Restaurar as guias da sessão anterior
+
+# es: Resultados
+en: Results
+tr: Resultados
+
+# es: Reanudar
+en: Resume
+tr: Retomar
+
+# es: Mismo tamaño y fecha: parecen iguales. ¿Qué hago?
+en: Same size and date: they look identical. What now?
+tr: Mesmo tamanho e data: parecem iguais. O que fazer?
+
+# es: sábado
+en: Saturday
+tr: sábado
+
+# es: Buscar en todos los discos
+en: Search all drives
+tr: Pesquisar em todos os discos
+
+# es: Buscar por tipo, tamaño o fecha
+en: Search by type, size or date
+tr: Pesquisar por tipo, tamanho ou data
+
+# es: Búsqueda lista en tu carpeta personal
+en: Search is ready in your personal folder
+tr: A pesquisa está pronta na sua pasta pessoal
+
+# es: Búsqueda lista en todos los discos
+en: Search is ready on all drives
+tr: A pesquisa está pronta em todos os discos
+
+# es: Buscar en {cue}
+en: Search {cue}
+tr: Pesquisar {cue}
+
+# es: Buscando…
+en: Searching…
+tr: Pesquisando…
+
+# es: Buscando… {percent} %
+en: Searching… {percent}%
+tr: Pesquisando… {percent}%
+
+# es: Ver qué ocupa espacio
+en: See what takes up space
+tr: Ver o que ocupa espaço
+
+# es: Elige un archivo para verlo
+en: Select a file to see it
+tr: Selecione um arquivo para vê-lo
+
+# es: Elegir las copias
+en: Select the copies
+tr: Selecionar as cópias
+
+# es: septiembre
+en: September
+tr: setembro
+
+# es: Ajustes
+en: Settings
+tr: Configurações
+
+# es: Ajustes (Ctrl+,)
+en: Settings (Ctrl+,)
+tr: Configurações (Ctrl+,)
+
+# es: Hay varios elegidos: elige uno para verlo
+en: Several files are selected: select one to see it
+tr: Vários arquivos selecionados: selecione um para ver
+
+# es: Parte del total
+en: Share of total
+tr: Parte do total
+
+# es: Mostrar archivos como miniaturas
+en: Show files as thumbnails
+tr: Mostrar arquivos como miniaturas
+
+# es: Tamaño
+en: Size
+tr: Tamanho
+
+# es: Saltar
+en: Skip
+tr: Ignorar
+
+# es: Diapositiva {i}
+en: Slide {i}
+tr: Slide {i}
+
+# es: Espacio en {folder}
+en: Space in {folder}
+tr: Espaço em {folder}
+
+# es: Velocidad
+en: Speed
+tr: Velocidade
+
+# es: domingo
+en: Sunday
+tr: domingo
+
+# es: Ese disco no admite el nombre
+en: That drive doesn't allow the name
+tr: Essa unidade não aceita o nome
+
+# es: Ese archivo ya no está ahí
+en: That file is no longer there
+tr: Esse arquivo não está mais lá
+
+# es: Esa carpeta aún no se puede buscar: pulsa «Buscar en todos los discos»
+en: That folder can't be searched yet: press “Search all drives”
+tr: Ainda não dá para pesquisar nessa pasta: clique em “Pesquisar em todos os discos”
+
+# es: La copia no salió igual que el original y se ha descartado
+en: The copy didn't match the original and was discarded
+tr: A cópia não batia com o original e foi descartada
+
+# es: El disco de destino se ha llenado
+en: The destination drive is full
+tr: A unidade de destino está cheia
+
+# es: El disco no pudo leerlo o escribirlo
+en: The drive couldn't read or write it
+tr: A unidade não conseguiu ler ou gravar
+
+# es: El disco no confirmó la copia: el original se ha dejado donde estaba
+en: The drive didn't confirm the copy, so the original was left where it was
+tr: A unidade não confirmou a cópia, então o original ficou onde estava
+
+# es: El disco usa FAT32, que no admite archivos de más de 4 GB
+en: The drive uses FAT32, which doesn't allow files over 4 GB
+tr: A unidade usa FAT32, que não permite arquivos com mais de 4 GB
+
+# es: La carpeta en la que estabas ya no existe
+en: The folder you were in no longer exists
+tr: A pasta onde você estava não existe mais
+
+# es: El instalador salió con el código {code}
+en: The installer exited with code {code}
+tr: O instalador saiu com o código {code}
+
+# es: Los nombres están como antes
+en: The names are back as they were
+tr: Os nomes voltaram a ser como antes
+
+# es: El pingüino Wenceslao hizo kilómetros
+en: The quick brown fox jumps
+tr: Um pequeno jabuti xereta
+
+# es: El pingüino Wenceslao hizo kilómetros bajo exhaustiva lluvia y frío.
+en: The quick brown fox jumps over the lazy dog and runs back home.
+tr: Um pequeno jabuti xereta viu dez cegonhas felizes voltando para casa.
+
+# es: El pingüino Wenceslao hizo kilómetros bajo lluvia y frío.
+en: The quick brown fox jumps over the lazy dog.
+tr: Um pequeno jabuti xereta viu dez cegonhas felizes.
+
+# es: El origen y el destino son el mismo archivo
+en: The source and the destination are the same file
+tr: A origem e o destino são o mesmo arquivo
+
+# es: El origen y el destino son la misma carpeta
+en: The source and the destination are the same folder
+tr: A origem e o destino são a mesma pasta
+
+# es: El visor de este tipo de archivo no pudo abrirlo
+en: The viewer for this type of file couldn't open it
+tr: O visualizador desse tipo de arquivo não conseguiu abri-lo
+
+# es: No se encontró la función de discos virtuales
+en: The virtual disk function wasn't found
+tr: A função de disco virtual não foi encontrada
+
+# es: No hay archivos repetidos de más de 10 KB.
+en: There are no duplicate files over 10 KB.
+tr: Não há arquivos duplicados com mais de 10 KB.
+
+# es: En el destino hay un archivo con ese nombre
+en: There is a file with that name at the destination
+tr: Há um arquivo com esse nome no destino
+
+# es: En el destino hay una carpeta con ese nombre
+en: There is a folder with that name at the destination
+tr: Há uma pasta com esse nome no destino
+
+# es: Ya hay un archivo con ese nombre en «{target}»
+en: There is already a file with that name in “{target}”
+tr: Já existe um arquivo com esse nome em “{target}”
+
+# es: Ya hay otro con ese nombre
+en: There is already another one with that name
+tr: Já existe outro com esse nome
+
+# es: No tiene nada dentro
+en: There's nothing inside
+tr: Não há nada dentro
+
+# es: Este equipo
+en: This PC
+tr: Este Computador
+
+# es: Este PDF está dañado o no se puede leer
+en: This PDF is damaged or can't be read
+tr: Este PDF está danificado ou não pode ser lido
+
+# es: No se puede leer este archivo
+en: This file can't be read
+tr: Não é possível ler este arquivo
+
+# es: Este archivo parece dañado
+en: This file seems to be damaged
+tr: Este arquivo parece estar danificado
+
+# es: Esta carpeta está vacía.
+en: This folder is empty.
+tr: Esta pasta está vazia.
+
+# es: Miniaturas
+en: Thumbnails
+tr: Miniaturas
+
+# es: Miniaturas o lista (Ctrl+Mayús+2 y Ctrl+Mayús+6)
+en: Thumbnails or list (Ctrl+Shift+2 and Ctrl+Shift+6)
+tr: Miniaturas ou lista (Ctrl+Shift+2 e Ctrl+Shift+6)
+
+# es: jueves
+en: Thursday
+tr: quinta-feira
+
+# es: Hoy
+en: Today
+tr: Hoje
+
+# es: Son demasiados para abrirlos a la vez: elige 15 como mucho
+en: Too many to open at once: select 15 at most
+tr: Muitos para abrir de uma vez: selecione no máximo 15
+
+# es: Tamaño total
+en: Total size
+tr: Tamanho total
+
+# es: Reintentar
+en: Try again
+tr: Tentar de novo
+
+# es: martes
+en: Tuesday
+tr: terça-feira
+
+# es: Dos carpetas
+en: Two folders
+tr: Duas pastas
+
+# es: Dos carpetas lado a lado (Alt+S). F6 cambia de lado
+en: Two folders side by side (Alt+S). F6 switches sides
+tr: Duas pastas lado a lado (Alt+S). F6 troca de lado
+
+# es: Dos se llamarían igual
+en: Two would have the same name
+tr: Dois ficariam com o mesmo nome
+
+# es: Tipo
+en: Type
+tr: Tipo
+
+# es: Escribe un nombre, o algo que buscar y cambiar
+en: Type a name, or something to find and replace
+tr: Digite um nome ou algo para localizar e substituir
+
+# es: Menos de 1 MB
+en: Under 1 MB
+tr: Menos de 1 MB
+
+# es: Deshacer
+en: Undo
+tr: Desfazer
+
+# es: Deshacer\tCtrl+Z
+en: Undo\tCtrl+Z
+tr: Desfazer\tCtrl+Z
+
+# es: Deshacer {what}\tCtrl+Z
+en: Undo {what}\tCtrl+Z
+tr: Desfazer {what}\tCtrl+Z
+
+# es: Deshaciendo {what}…
+en: Undoing {what}…
+tr: Desfazendo {what}…
+
+# es: Deshecho: {what}
+en: Undone: {what}
+tr: Desfeito: {what}
+
+# es: Deshecho: {what}. 1 ya no estaba donde se dejó
+en: Undone: {what}. 1 wasn't where it was left
+tr: Desfeito: {what}. 1 não estava mais onde foi deixado
+
+# es: Deshecho: {what}. {missing} ya no estaban donde se dejaron
+en: Undone: {what}. {missing} weren't where they were left
+tr: Desfeito: {what}. {missing} não estavam mais onde foram deixados
+
+# es: Desinstalar
+en: Uninstall
+tr: Desinstalar
+
+# es: Desinstalar Rastro
+en: Uninstall Rastro
+tr: Desinstalar o Rastro
+
+# es: Desmontar
+en: Unmount
+tr: Desmontar
+
+# es: Desmontando imagen…
+en: Unmounting image…
+tr: Desmontando imagem…
+
+# es: Quitar el silencio (M)
+en: Unmute (M)
+tr: Ativar som (M)
+
+# es: Subir
+en: Up
+tr: Acima
+
+# es: Subir una carpeta (Alt+Arriba)
+en: Up one folder (Alt+Up)
+tr: Subir uma pasta (Alt+Cima)
+
+# es: Actualizar
+en: Update
+tr: Atualizar
+
+# es: Actualizar Rastro
+en: Update Rastro
+tr: Atualizar o Rastro
+
+# es: Actualizar ahora
+en: Update now
+tr: Atualizar agora
+
+# es: Actualizaciones
+en: Updates
+tr: Atualizações
+
+# es: Actualizando a Rastro {version}…
+en: Updating to Rastro {version}…
+tr: Atualizando para o Rastro {version}…
+
+# es: Actualizando…
+en: Updating…
+tr: Atualizando…
+
+# es: Usar Rastro como explorador de carpetas predeterminado
+en: Use Rastro as the default file manager
+tr: Usar o Rastro como gerenciador de arquivos padrão
+
+# es: Usar Rastro para copiar y mover archivos
+en: Use Rastro to copy and move files
+tr: Usar o Rastro para copiar e mover arquivos
+
+# es: Verificar la integridad de cada archivo después de copiarlo
+en: Verify the integrity of each file after copying
+tr: Verificar a integridade de cada arquivo após copiar
+
+# es: Versión {VERSION}
+en: Version {VERSION}
+tr: Versão {VERSION}
+
+# es: Disponible la versión {version}
+en: Version {version} is available
+tr: A versão {version} está disponível
+
+# es: Vídeos
+en: Videos
+tr: Vídeos
+
+# es: Ver la lista
+en: View list
+tr: Ver lista
+
+# es: Windows no tiene disponible el soporte de discos virtuales
+en: Virtual disk support isn't available in this Windows
+tr: Discos virtuais não estão disponíveis neste Windows
+
+# es: Volumen: {percent} %
+en: Volume: {percent}%
+tr: Volume: {percent}%
+
+# es: En espera: hay otro trabajo usando el mismo disco
+en: Waiting: another job is using the same drive
+tr: Aguardando: outra tarefa está usando o mesmo disco
+
+# es: miércoles
+en: Wednesday
+tr: quarta-feira
+
+# es: ¿Qué hago con lo que ya existe?
+en: What should happen to what's already there?
+tr: O que fazer com o que já existe?
+
+# es: Lo que ibas a pegar ya no está
+en: What you were going to paste is no longer there
+tr: O que você ia colar não está mais lá
+
+# es: Cuando haya una versión nueva, te avisará en la propia ventana.
+en: When there's a new version, it will tell you in its own window.
+tr: Quando houver uma nova versão, ele avisará na própria janela.
+
+# es: Quedará
+en: Will be
+tr: Ficará
+
+# es: Windows no pudo copiarlo
+en: Windows couldn't copy it
+tr: O Windows não conseguiu copiar
+
+# es: Windows no pudo abrirlo
+en: Windows couldn't open it
+tr: O Windows não conseguiu abrir
+
+# es: Windows no da permiso, o alguno está abierto: no se ha cambiado ninguno
+en: Windows denies access, or one is open: nothing was renamed
+tr: O Windows nega o acesso, ou um deles está aberto: nada foi renomeado
+
+# es: Windows no admite alguno de esos nombres
+en: Windows doesn't allow one of those names
+tr: O Windows não permite um desses nomes
+
+# es: Windows no te da permiso
+en: Windows doesn't give you permission
+tr: O Windows não dá permissão
+
+# es: Windows no te da permiso para entrar en «{name}»
+en: Windows doesn't give you permission to open “{name}”
+tr: O Windows não permite que você abra “{name}”
+
+# es: Windows no te deja guardar nada en esta carpeta
+en: Windows doesn't let you save anything in this folder
+tr: O Windows não deixa salvar nada nesta pasta
+
+# es: Windows no tiene con qué reproducir este archivo
+en: Windows has nothing to play this file with
+tr: O Windows não tem com que reproduzir este arquivo
+
+# es: Integración con Windows
+en: Windows integration
+tr: Integração com o Windows
+
+# es: Windows te pide permiso para leer los nombres de tus discos
+en: Windows is asking for permission to read the names on your drives
+tr: O Windows está pedindo permissão para ler os nomes dos seus discos
+
+# es: Windows dio el error {code}
+en: Windows returned error {code}
+tr: O Windows retornou o erro {code}
+
+# es: Sí, usar Rastro
+en: Yes, use Rastro
+tr: Sim, usar o Rastro
+
+# es: Ayer
+en: Yesterday
+tr: Ontem
+
+# es: Puedes cambiarlo cuando quieras en los ajustes de Rastro.
+en: You can change this at any time in Rastro's settings.
+tr: Você pode mudar isso a qualquer momento nas configurações do Rastro.
+
+# es: Ya puedes cerrar esta ventana.
+en: You can close this window.
+tr: Você pode fechar esta janela.
+
+# es: Puedes volver a intentarlo ahora o más tarde.
+en: You can try again now or later.
+tr: Você pode tentar de novo agora ou depois.
+
+# es: Tienes una versión más nueva: la {v}
+en: You have a newer version: {v}
+tr: Você tem uma versão mais nova: {v}
+
+# es: Tienes la última versión
+en: You have the latest version
+tr: Você tem a versão mais recente
+
+# es: Lo encontrarás en el menú Inicio.
+en: You'll find it in the Start menu.
+tr: Você o encontra no menu Iniciar.
+
+# es: El antivirus lo ha bloqueado
+en: Your antivirus blocked it
+tr: Seu antivírus bloqueou
+
+# es: quedan unos segundos
+en: a few seconds left
+tr: faltam alguns segundos
+
+# es: abcdefghijklmnñopqrstuvwxyz
+en: abcdefghijklmnopqrstuvwxyz
+tr:
+
+# es: unas {n} páginas
+en: about {n} pages
+tr: cerca de {n} páginas
+
+# es: comprimidos
+en: archives
+tr: compactados
+
+# es: comprimir
+en: compress
+tr: a compactação
+
+# es: copiar
+en: copy
+tr: a cópia
+
+# es: fecha
+en: date
+tr: data
+
+# es: eliminar
+en: delete
+tr: a exclusão
+
+# es: documentos
+en: documents
+tr: documentos
+
+# es: extraer
+en: extract
+tr: a extração
+
+# es: primeras {PAGES} páginas
+en: first {PAGES} pages
+tr: primeiras {PAGES} páginas
+
+# es: primeras {PAGES} {unit}
+en: first {PAGES} {unit}
+tr: primeiras {PAGES} {unit}
+
+# es: carpetas
+en: folders
+tr: pastas
+
+# es: elemento
+en: item
+tr: item
+
+# es: elemento seleccionado
+en: item selected
+tr: item selecionado
+
+# es: elementos
+en: items
+tr: itens
+
+# es: elementos seleccionados
+en: items selected
+tr: itens selecionados
+
+# es: mes
+en: month
+tr: mês
+
+# es: más de {n} elementos
+en: more than {n} items
+tr: mais de {n} itens
+
+# es: mover
+en: move
+tr: a movimentação
+
+# es: música
+en: music
+tr: música
+
+# es: crear la carpeta
+en: new folder
+tr: a criação da pasta
+
+# es: bajo lluvia y frío.
+en: over the lazy dog.
+tr: viu dez cegonhas felizes.
+
+# es: página
+en: page
+tr: página
+
+# es: páginas
+en: pages
+tr: páginas
+
+# es: fotos
+en: photos
+tr: fotos
+
+# es: programas
+en: programs
+tr: programas
+
+# es: cambiar el nombre | cambiar los nombres
+en: rename
+tr: a mudança de nome
+
+# es: resultado
+en: result
+tr: resultado
+
+# es: resultados
+en: results
+tr: resultados
+
+# es: tamaño
+en: size
+tr: tamanho
+
+# es: hoy
+en: today
+tr: hoje
+
+# es: tipo
+en: type
+tr: tipo
+
+# es: vídeos
+en: videos
+tr: vídeos
+
+# es: semana
+en: week
+tr: semana
+
+# es: año
+en: year
+tr: ano
+
+# es: ayer
+en: yesterday
+tr: ontem
+
+# es: dd/mm/yyyy
+en: yyyy-mm-dd
+tr: dd/mm/yyyy
+
+# es: dd/mm/yyyy h:mm
+en: yyyy-mm-dd h:mm
+tr: dd/mm/yyyy h:mm
+
+# es: {alike} tienen el mismo tamaño y fecha. ¿Qué hago con lo que ya existe?
+en: {alike} have the same size and date. What should happen to what's already there?
+tr: {alike} têm o mesmo tamanho e data. O que fazer com o que já existe?
+
+# es: {all} hojas
+en: {all} sheets
+tr: {all} planilhas
+
+# es: {count} de {total} resultados
+en: {count} of {total} results
+tr: {count} de {total} resultados
+
+# es: {current} de {info}
+en: {current} of {info}
+tr: {current} de {info}
+
+# es: quedan {hours} h {minutes} min
+en: {hours} h {minutes} min left
+tr: faltam {hours} h {minutes} min
+
+# es: {many} elementos
+en: {many} items
+tr: {many} itens
+
+# es: quedan {minutes} min
+en: {minutes} min left
+tr: faltam {minutes} min
+
+# es: {n} grupos repetidos: se pueden liberar {size}. Clic derecho › «Elegir las copias» deja uno de cada
+en: {n} groups of duplicates: {size} can be freed. Right-click › “Select the copies” keeps one of each
+tr: {n} grupos de duplicados: {size} podem ser liberados. Botão direito › “Selecionar as cópias” mantém um de cada
+
+# es: {n} elementos
+en: {n} items
+tr: {n} itens
+
+# es: {n} elementos no se comprimieron bien
+en: {n} items weren't compressed properly
+tr: {n} itens não foram compactados corretamente
+
+# es: {n} elementos no se copiaron bien
+en: {n} items weren't copied properly
+tr: {n} itens não foram copiados corretamente
+
+# es: {n} elementos no se extrajeron bien
+en: {n} items weren't extracted properly
+tr: {n} itens não foram extraídos corretamente
+
+# es: {n} elementos no se movieron bien
+en: {n} items weren't moved properly
+tr: {n} itens não foram movidos corretamente
+
+# es: Cambiarán {n} nombres
+en: {n} names will change
+tr: {n} nomes vão mudar
+
+# es: {n} diapositivas
+en: {n} slides
+tr: {n} slides
+
+# es: {n} diapositivas (se ven {SLIDES})
+en: {n} slides ({SLIDES} shown)
+tr: {n} slides ({SLIDES} exibidos)
+
+# es: {percent} % · Copias
+en: {percent}% · Copies
+tr: {percent}% · Cópias
+
+# es: {query}: resultados
+en: {query}: results
+tr: {query}: resultados
+
+# es: {rows} filas
+en: {rows} rows
+tr: {rows} linhas
+
+# es: {same_name} archivos ya existen en «{target}»
+en: {same_name} files already exist in “{target}”
+tr: {same_name} arquivos já existem em “{target}”
+
+# es: quedan {seconds} s
+en: {seconds} s left
+tr: faltam {seconds} s
+
+# es: Ocupa {size} en total{closed}
+en: {size} in total{closed}
+tr: {size} no total{closed}
+
+# es: {summary} (solo el principio)
+en: {summary} (only the beginning)
+tr: {summary} (apenas o início)
+
+# es: {total} archivos
+en: {total} files
+tr: {total} arquivos
+
+# es: {total} hojas
+en: {total} sheets
+tr: {total} planilhas
+
+# es: No se encuentra «{name}»
+en: “{name}” wasn't found
+tr: “{name}” não foi encontrado

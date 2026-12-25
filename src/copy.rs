@@ -7,7 +7,7 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::c_void,
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     os::windows::{
         fs::{FileExt, MetadataExt, OpenOptionsExt},
         io::AsRawHandle,
@@ -41,7 +41,7 @@ mod pack;
 const BIG: u64 = if cfg!(test) { 8 << 20 } else { 128 << 20 };
 const PIECE: usize = 4 << 20;
 /// Cada cuánto se apunta por dónde va un archivo grande.
-const MARK: u64 = if cfg!(test) { 8 << 20 } else { 256 << 20 };
+const MARK: u64 = if cfg!(test) { 8 << 20 } else { 512 << 20 };
 /// Dentro de un mismo disco mecánico se lee y se escribe por tandas: el cabezal va y viene menos.
 const BATCH: usize = if cfg!(test) { 2 } else { 16 };
 const SECTOR: usize = 4096;
@@ -130,18 +130,18 @@ impl Order {
         for path in sources {
             let path = &path.replace('/', "\\");
             let source = Path::new(path);
-            let Some(name) = source.file_name().map(|n| n.to_string_lossy().into_owned()) else { return Err("Un disco entero no se copia así: entra y elige lo que quieras") };
-            let dir = fs::symlink_metadata(long(path)).map_err(|_| "Lo que ibas a pegar ya no está")?.is_dir();
+            let Some(name) = source.file_name().map(|n| n.to_string_lossy().into_owned()) else { return Err(t!("Un disco entero no se copia así: entra y elige lo que quieras", "A whole drive can't be copied like this: open it and choose what you want")) };
+            let dir = fs::symlink_metadata(long(path)).map_err(|_| t!("Lo que ibas a pegar ya no está", "What you were going to paste is no longer there"))?.is_dir();
             let inside = |a: &str, b: &str| a.to_lowercase().starts_with(&format!("{}\\", b.to_lowercase()));
             if dir && (inside(&format!("{base}\\"), path)) {
-                return Err("Una carpeta no se puede copiar dentro de sí misma");
+                return Err(t!("Una carpeta no se puede copiar dentro de sí misma", "A folder can't be copied into itself"));
             }
             let here = source.parent().is_some_and(|p| p.to_string_lossy().trim_end_matches('\\').eq_ignore_ascii_case(base));
             let free = |name: &String| !used.contains(&name.to_lowercase()) && (!here || long(base).join(name).symlink_metadata().is_err());
             let names = std::iter::once(name.clone()).filter(|_| !here);
             let copies = (1..).map(|i| match (here, i) {
-                (true, 1) => with_tail(&name, " - copia", dir),
-                (true, i) => with_tail(&name, &format!(" - copia ({i})"), dir),
+                (true, 1) => with_tail(&name, t!(" - copia", " - Copy"), dir),
+                (true, i) => with_tail(&name, &tf!(" - copia ({i})", " - Copy ({i})", i = i), dir),
                 (false, i) => with_tail(&name, &format!(" ({})", i + 1), dir),
             });
             let name = names.chain(copies).find(free).unwrap();
@@ -474,17 +474,17 @@ fn root_of(path: &Path) -> PathBuf {
 
 fn describe(error: &io::Error) -> String {
     match error.raw_os_error().unwrap_or(0) as u32 {
-        ERROR_ACCESS_DENIED => "Windows no te da permiso".into(),
-        ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION => "Lo está usando otro programa".into(),
-        ERROR_FILE_EXISTS | ERROR_ALREADY_EXISTS => "Ya hay otro con ese nombre".into(),
-        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => "Ya no está ahí".into(),
-        ERROR_CRC | ERROR_IO_DEVICE => "El disco no pudo leerlo o escribirlo".into(),
-        ERROR_FILE_TOO_LARGE => "Es demasiado grande para el formato de ese disco".into(),
-        ERROR_VIRUS_INFECTED | ERROR_VIRUS_DELETED => "El antivirus lo ha bloqueado".into(),
-        ERROR_INVALID_NAME => "Ese disco no admite el nombre".into(),
-        0 if error.kind() == io::ErrorKind::UnexpectedEof => "Se acortó mientras se copiaba".into(),
+        ERROR_ACCESS_DENIED => t!("Windows no te da permiso", "Windows doesn't give you permission").into(),
+        ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION => t!("Lo está usando otro programa", "Another program is using it").into(),
+        ERROR_FILE_EXISTS | ERROR_ALREADY_EXISTS => t!("Ya hay otro con ese nombre", "There is already another one with that name").into(),
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => t!("Ya no está ahí", "It's no longer there").into(),
+        ERROR_CRC | ERROR_IO_DEVICE => t!("El disco no pudo leerlo o escribirlo", "The drive couldn't read or write it").into(),
+        ERROR_FILE_TOO_LARGE => t!("Es demasiado grande para el formato de ese disco", "It's too large for that drive's format").into(),
+        ERROR_VIRUS_INFECTED | ERROR_VIRUS_DELETED => t!("El antivirus lo ha bloqueado", "Your antivirus blocked it").into(),
+        ERROR_INVALID_NAME => t!("Ese disco no admite el nombre", "That drive doesn't allow the name").into(),
+        0 if error.kind() == io::ErrorKind::UnexpectedEof => t!("Se acortó mientras se copiaba", "It got shorter while it was being copied").into(),
         0 => error.to_string(),
-        code => format!("Windows dio el error {code}"),
+        code => tf!("Windows dio el error {code}", "Windows returned error {code}", code = code),
     }
 }
 
@@ -497,17 +497,21 @@ extern "system" fn progress(_: i64, done: i64, _: i64, _: i64, _: u32, _: u32, _
 }
 
 /// Memoria alineada, como pide leer y escribir sin pasar por la caché.
-struct Block(*mut u8);
+struct Block(*mut u8, usize);
 unsafe impl Send for Block {}
 
 impl Block {
     fn new() -> io::Result<Block> {
-        let data = unsafe { VirtualAlloc(null(), PIECE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
-        if data.is_null() { Err(io::Error::last_os_error()) } else { Ok(Block(data.cast())) }
+        Block::sized(PIECE)
+    }
+
+    fn sized(len: usize) -> io::Result<Block> {
+        let data = unsafe { VirtualAlloc(null(), len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+        if data.is_null() { Err(io::Error::last_os_error()) } else { Ok(Block(data.cast(), len)) }
     }
 
     fn all(&mut self) -> &mut [u8] {
-        unsafe { std::slice::from_raw_parts_mut(self.0, PIECE) }
+        unsafe { std::slice::from_raw_parts_mut(self.0, self.1) }
     }
 }
 
@@ -728,12 +732,12 @@ impl Job {
         }
         let code = error.raw_os_error().unwrap_or(0) as u32;
         if matches!(code, ERROR_DISK_FULL | ERROR_HANDLE_DISK_FULL) {
-            return Trouble::All("El disco de destino se ha llenado".into());
+            return Trouble::All(t!("El disco de destino se ha llenado", "The destination drive is full").into());
         }
         for path in [from, to] {
             let root = root_of(path);
             if !exists(&root) {
-                return Trouble::All(format!("No se llega a {}: puede haberse desconectado", plain(&root)));
+                return Trouble::All(tf!("No se llega a {drive}: puede haberse desconectado", "Can't reach {drive}: it may have been disconnected", drive = plain(&root)));
             }
         }
         Trouble::File(describe(&error))
@@ -765,7 +769,7 @@ impl Job {
         for path in [&to].into_iter().chain(&order.from.iter().map(|f| long(&f.0)).collect::<Vec<_>>()) {
             // Puede ser un disco que aún no se ha vuelto a conectar.
             while !exists(&root_of(path)) {
-                self.wait_in(Phase::Halted(format!("No se llega a {}: conéctalo y reanuda", plain(&root_of(path)))))?;
+                self.wait_in(Phase::Halted(tf!("No se llega a {drive}: conéctalo y reanuda", "Can't reach {drive}: connect it and resume", drive = plain(&root_of(path)))))?;
             }
         }
         self.set(Phase::Looking);
@@ -800,7 +804,7 @@ impl Job {
             if !known || size <= free + held {
                 break;
             }
-            self.wait_in(Phase::Halted(format!("No cabe: faltan {} en el disco de destino", crate::style::short_size(size - free - held))))?;
+            self.wait_in(Phase::Halted(tf!("No cabe: faltan {size} en el disco de destino", "Not enough room: the destination drive needs {size} more", size = crate::style::short_size(size - free - held))))?;
         }
         self.set(Phase::Copying);
 
@@ -868,15 +872,15 @@ impl Job {
         let there = if fresh { None } else { fs::symlink_metadata(to).ok() };
         if meta.is_dir() || (meta.is_symlink() && meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0) {
             if meta.is_symlink() {
-                self.fail(from, "Es un enlace a otra carpeta: no se ha seguido".into());
+                self.fail(from, t!("Es un enlace a otra carpeta: no se ha seguido", "It's a link to another folder, so it wasn't followed").into());
                 return Ok(());
             }
             if there.as_ref().is_some_and(|t| !t.is_dir()) {
-                self.fail(from, "En el destino hay un archivo con ese nombre".into());
+                self.fail(from, t!("En el destino hay un archivo con ese nombre", "There is a file with that name at the destination").into());
                 return Ok(());
             }
             if there.is_some() && file_id(from).is_some_and(|id| Some(id) == file_id(to)) {
-                self.fail(from, "El origen y el destino son la misma carpeta".into());
+                self.fail(from, t!("El origen y el destino son la misma carpeta", "The source and the destination are the same folder").into());
                 return Ok(());
             }
             plan.folders.push((from.to_owned(), to.to_owned()));
@@ -900,7 +904,7 @@ impl Job {
         }
         match there {
             None => plan.files.push(item),
-            Some(there) if there.is_dir() => self.fail(from, "En el destino hay una carpeta con ese nombre".into()),
+            Some(there) if there.is_dir() => self.fail(from, t!("En el destino hay una carpeta con ese nombre", "There is a folder with that name at the destination").into()),
             // No estaba al empezar: es un resto de la vez anterior.
             Some(_) if diary.before.as_ref().is_some_and(|b| !b.contains(to)) => {
                 item.over = true;
@@ -908,7 +912,7 @@ impl Job {
             }
             Some(there) => {
                 if file_id(from).is_some_and(|id| Some(id) == file_id(to)) {
-                    self.fail(from, "El origen y el destino son el mismo archivo".into());
+                    self.fail(from, t!("El origen y el destino son el mismo archivo", "The source and the destination are the same file").into());
                     return Ok(());
                 }
                 plan.alike += (there.file_size() == item.size && there.last_write_time() == item.modified) as usize;
@@ -980,7 +984,7 @@ impl Job {
                 }
                 let before = AtomicU64::new(0);
                 let done = match () {
-                    _ if small_fat && item.size > u32::MAX as u64 => Err(Trouble::File("El disco usa FAT32, que no admite archivos de más de 4 GB".into())),
+                    _ if small_fat && item.size > u32::MAX as u64 => Err(Trouble::File(t!("El disco usa FAT32, que no admite archivos de más de 4 GB", "The drive uses FAT32, which doesn't allow files over 4 GB").into())),
                     _ if is_big(item) => self.copy_big(item, &part, order.verify, same, diary.parts.get(&item.from), diary_file, &before),
                     _ => self.copy_small(item, &part, order.verify, &before),
                 };
@@ -1044,7 +1048,7 @@ impl Job {
             trouble
         };
         if verify && !self.alike(&item.from, into, before).map_err(clean)? {
-            return Err(clean(Trouble::File("La copia no salió igual que el original y se ha descartado".into())));
+            return Err(clean(Trouble::File(t!("La copia no salió igual que el original y se ha descartado", "The copy didn't match the original and was discarded").into())));
         }
         if into != item.to {
             rename(into, &item.to, item.over).map_err(|e| clean(self.trouble(e, &item.from, &item.to)))?;
@@ -1081,45 +1085,57 @@ impl Job {
         let hurt = |e| self.trouble(e, &item.from, &item.to);
         // Solo se sigue si el original es el mismo y lo que hay a medias llega hasta donde se apuntó.
         let begun = begun.filter(|b| b.0 == item.size && b.1 == item.modified && b.3.parent() == item.to.parent() && fs::metadata(&b.3).is_ok_and(|m| m.len() >= b.2));
-        let (part, start) = begun.map_or((part, 0), |b| (b.3.as_path(), b.2 / PIECE as u64 * PIECE as u64));
-        // En SSD con archivos medianos (<= 128 MB), usar caché secuencial del SO evita esperas de disco y supera a Windows;
-        // en archivos enormes o disco mecánico se usa E/S directa para no vaciar la RAM.
-        let direct = by_turns || item.size > 128 << 20;
-        let source = open_source(&item.from, if direct { DIRECT } else { FILE_FLAG_SEQUENTIAL_SCAN }).map_err(hurt)?;
+        // En SSD, la caché secuencial del SO aprovecha RAM y cola NVMe;
+        // en disco mecánico se usa E/S directa por tandas para no mover el cabezal.
+        let direct = by_turns;
+        let piece = if direct { PIECE } else { 1 << 20 };
+        let (part, start) = begun.map_or((part, 0), |b| (b.3.as_path(), b.2 / piece as u64 * piece as u64));
+        let mut source = open_source(&item.from, if direct { DIRECT } else { FILE_FLAG_SEQUENTIAL_SCAN }).map_err(hurt)?;
         // Con acceso compartido: el disco se vacía desde otro lado y el antivirus puede mirar.
         let target_flags = if direct { FILE_FLAG_NO_BUFFERING } else { FILE_FLAG_SEQUENTIAL_SCAN };
-        let target = OpenOptions::new().write(true).create(true).truncate(start == 0).custom_flags(target_flags).open(part).map_err(hurt)?;
+        let mut target = OpenOptions::new().write(true).create(true).truncate(start == 0).custom_flags(target_flags).open(part).map_err(hurt)?;
         let discard = |trouble| {
             let _ = fs::remove_file(part);
             trouble
         };
-        // Reservar el sitio de golpe en E/S directa evita fragmentación; en caché del SO `set_len` fuerza relleno de ceros.
+        // Reservar el sitio de golpe evita fragmentación; en caché del SO `FileAllocationInfo` reserva clusters sin rellenar ceros.
         if direct {
             target.set_len(item.size.next_multiple_of(SECTOR as u64)).map_err(|e| discard(hurt(e)))?;
+        } else if start == 0 {
+            let alloc = FILE_ALLOCATION_INFO { AllocationSize: item.size as i64 };
+            unsafe { SetFileInformationByHandle(target.as_raw_handle(), FileAllocationInfo, (&raw const alloc).cast(), size_of::<FILE_ALLOCATION_INFO>() as u32) };
+        }
+        if !direct && start > 0 {
+            source.seek(SeekFrom::Start(start)).map_err(hurt)?;
+            target.seek(SeekFrom::Start(start)).map_err(hurt)?;
         }
         self.bytes_done.fetch_add(start, Relaxed);
         before.fetch_add(start, Relaxed);
 
-        let mark = |at: u64, flush: bool| {
+        let mark = |target: &File, at: u64, flush: bool| {
             (!flush || target.sync_all().is_ok())
                 && append(diary, &format!("parte\t{}\t{}\t{}\t{at}\t{}\n", item.from.display(), item.size, item.modified, part.display())).is_ok()
         };
-        let (full, take) = sync_channel::<io::Result<Vec<(Block, usize)>>>(if direct { 4 } else { 2 });
+        let (full, take) = sync_channel::<io::Result<Vec<(Block, usize)>>>(4);
         let (empty, free) = channel::<Vec<Block>>();
-        // Una tanda sola va y viene: mientras se escribe no se lee. En SSD con 2 bloques se solapan sin desperdiciar VirtualAlloc.
-        let (batches, blocks) = if by_turns { (1, BATCH) } else if direct { (4, 1) } else { (2, 1) };
+        // Una tanda sola va y viene: mientras se escribe no se lee. En SSD se solapan 4 bloques de 1 MB.
+        let (batches, blocks) = if by_turns { (1, BATCH) } else { (4, 1) };
         for _ in 0..batches {
-            let _ = empty.send((0..blocks).map(|_| Block::new()).collect::<io::Result<_>>().map_err(hurt)?);
+            let _ = empty.send((0..blocks).map(|_| Block::sized(piece)).collect::<io::Result<_>>().map_err(hurt)?);
         }
         let result = thread::scope(|scope| {
-            let source = &source;
+            let source_ref = &mut source;
             scope.spawn(move || {
                 let mut at = start;
                 // Al soltarse el otro extremo, esto acaba solo.
                 while at < item.size {
                     let Ok(blocks) = free.recv() else { return };
                     let read = |mut block: Block| {
-                        let n = if at < item.size { read_piece(source, block.all(), at)? } else { 0 };
+                        let n = if at < item.size {
+                            if direct { read_piece(source_ref, block.all(), at)? } else { source_ref.read(block.all())? }
+                        } else {
+                            0
+                        };
                         if n == 0 && at < item.size {
                             return Err(io::ErrorKind::UnexpectedEof.into());
                         }
@@ -1139,21 +1155,20 @@ impl Job {
             while at < item.size {
                 if !self.go_on() {
                     // Sin apuntar, nadie sabría luego que está ahí.
-                    return Err(if mark(at, true) { Trouble::Stopped } else { discard(Trouble::Stopped) });
+                    return Err(if mark(&target, at, true) { Trouble::Stopped } else { discard(Trouble::Stopped) });
                 }
-                let Ok(batch) = take.recv() else { return Err(Trouble::File("No se pudo leer entero".into())) };
-                let mut blocks = Vec::with_capacity(BATCH);
+                let Ok(batch) = take.recv() else { return Err(Trouble::File(t!("No se pudo leer entero", "It couldn't be read completely").into())) };
+                let mut blocks = Vec::with_capacity(blocks);
                 for (mut block, got) in batch.map_err(hurt)? {
-                    let whole = if direct {
-                        let w = got.next_multiple_of(SECTOR);
-                        block.all()[got..w].fill(0);
-                        w
+                    if direct {
+                        let whole = got.next_multiple_of(SECTOR);
+                        block.all()[got..whole].fill(0);
+                        let mut put = 0;
+                        while put < whole {
+                            put += target.seek_write(&block.all()[put..whole], at + put as u64).map_err(hurt)?;
+                        }
                     } else {
-                        got
-                    };
-                    let mut put = 0;
-                    while put < whole {
-                        put += target.seek_write(&block.all()[put..whole], at + put as u64).map_err(hurt)?;
+                        target.write_all(&block.all()[..got]).map_err(hurt)?;
                     }
                     at += got as u64;
                     self.bytes_done.fetch_add(got as u64, Relaxed);
@@ -1162,7 +1177,7 @@ impl Job {
                 }
                 let _ = empty.send(blocks);
                 if at - marked >= MARK && at < item.size {
-                    mark(at, direct);
+                    mark(&target, at, true);
                     marked = at;
                 }
             }
@@ -1209,16 +1224,16 @@ impl Job {
             }
             let same = fs::symlink_metadata(&item.from).is_ok_and(|m| m.file_size() == item.size && m.last_write_time() == item.modified);
             if !same || !exists(&item.to) {
-                self.fail(&item.from, "Cambió mientras se copiaba: el original se ha dejado donde estaba".into());
+                self.fail(&item.from, t!("Cambió mientras se copiaba: el original se ha dejado donde estaba", "It changed while being copied, so the original was left where it was").into());
                 continue;
             }
             if unsure.contains(&item.from) {
-                self.fail(&item.from, "El disco no confirmó la copia: el original se ha dejado donde estaba".into());
+                self.fail(&item.from, t!("El disco no confirmó la copia: el original se ha dejado donde estaba", "The drive didn't confirm the copy, so the original was left where it was").into());
                 continue;
             }
             unlock(&item.from);
             if let Err(error) = fs::remove_file(&item.from) {
-                self.fail(&item.from, format!("Se copió, pero el original no se pudo borrar: {}", describe(&error)));
+                self.fail(&item.from, tf!("Se copió, pero el original no se pudo borrar: {error}", "It was copied, but the original couldn't be deleted: {error}", error = describe(&error)));
             }
         }
         // De dentro afuera; las que aún tengan algo se quedan.

@@ -93,7 +93,7 @@ pub fn check(app: &'static App, asked: bool) {
                     app.send(Event::Update(News::UpToDate));
                 }
             }
-            Err(_) if asked => app.send(Event::Update(News::Failed("No se pudo consultar si hay actualizaciones"))),
+            Err(_) if asked => app.send(Event::Update(News::Failed(t!("No se pudo consultar si hay actualizaciones", "Couldn't check for updates")))),
             Err(_) => {}
         }
     });
@@ -103,9 +103,9 @@ pub fn check(app: &'static App, asked: bool) {
 pub fn install(app: &'static App) {
     thread::spawn(move || {
         let news = match download() {
-            Err(_) => News::Failed("No se pudo descargar la actualización"),
+            Err(_) => News::Failed(t!("No se pudo descargar la actualización", "Couldn't download the update")),
             Ok(bytes) => match if install::is_machine_copy() { install::replace_elevated(&bytes) } else { install::replace(&bytes) } {
-                Err(_) => News::Failed("No se pudo guardar la actualización"),
+                Err(_) => News::Failed(t!("No se pudo guardar la actualización", "Couldn't save the update")),
                 Ok(()) => News::Installed,
             },
         };

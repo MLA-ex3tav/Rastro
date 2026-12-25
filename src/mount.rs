@@ -73,9 +73,9 @@ impl VirtDisk {
         unsafe {
             let lib = LoadLibraryExW(w!("virtdisk.dll"), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
             if lib.is_null() {
-                return Err("Windows no tiene disponible el soporte de discos virtuales");
+                return Err(t!("Windows no tiene disponible el soporte de discos virtuales", "Virtual disk support isn't available in this Windows"));
             }
-            let get = |name: *const u8| GetProcAddress(lib, name).ok_or("No se encontró la función de discos virtuales");
+            let get = |name: *const u8| GetProcAddress(lib, name).ok_or(t!("No se encontró la función de discos virtuales", "The virtual disk function wasn't found"));
             Ok(Self {
                 open: std::mem::transmute(get(s!("OpenVirtualDisk"))?),
                 attach: std::mem::transmute(get(s!("AttachVirtualDisk"))?),
@@ -126,7 +126,7 @@ pub fn mount(path: &str) -> Result<Option<String>, &'static str> {
     let before = unsafe { GetLogicalDrives() };
 
     let (handle, attach_flags) = if read_only {
-        let h = api.open_handle(path, VIRTUAL_DISK_ACCESS_ATTACH_RO | VIRTUAL_DISK_ACCESS_GET_INFO).map_err(|_| "No se pudo abrir la imagen de disco")?;
+        let h = api.open_handle(path, VIRTUAL_DISK_ACCESS_ATTACH_RO | VIRTUAL_DISK_ACCESS_GET_INFO).map_err(|_| t!("No se pudo abrir la imagen de disco", "Couldn't open the disk image"))?;
         (h, ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY | ATTACH_VIRTUAL_DISK_FLAG_PERMANENT_LIFETIME)
     } else {
         // VHD/VHDX: intenta lectura/escritura y, si falta permiso, solo lectura.
@@ -135,7 +135,7 @@ pub fn mount(path: &str) -> Result<Option<String>, &'static str> {
             Err(_) => {
                 let h = api
                     .open_handle(path, VIRTUAL_DISK_ACCESS_ATTACH_RO | VIRTUAL_DISK_ACCESS_GET_INFO)
-                    .map_err(|_| "No se pudo abrir la imagen de disco")?;
+                    .map_err(|_| t!("No se pudo abrir la imagen de disco", "Couldn't open the disk image"))?;
                 (h, ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY | ATTACH_VIRTUAL_DISK_FLAG_PERMANENT_LIFETIME)
             }
         }
@@ -147,10 +147,10 @@ pub fn mount(path: &str) -> Result<Option<String>, &'static str> {
         if !read_only && attach_flags & ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY == 0 {
             let code_ro = unsafe { (api.attach)(handle, null(), ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY | ATTACH_VIRTUAL_DISK_FLAG_PERMANENT_LIFETIME, 0, null(), null()) };
             if code_ro != ERROR_SUCCESS {
-                return Err("No se pudo montar la imagen (puede requerir permisos de administrador o estar dañada)");
+                return Err(t!("No se pudo montar la imagen (puede requerir permisos de administrador o estar dañada)", "Couldn't mount the image (it may need administrator permission or be damaged)"));
             }
         } else {
-            return Err("No se pudo montar la imagen (puede que ya esté montada o dañada)");
+            return Err(t!("No se pudo montar la imagen (puede que ya esté montada o dañada)", "Couldn't mount the image (it may be already mounted or damaged)"));
         }
     }
 
@@ -191,10 +191,10 @@ fn device_of(letter: u8) -> Option<String> {
 /// Desmonta un archivo ISO, IMG, VHD o VHDX previamente montado.
 pub fn unmount(path: &str) -> Result<(), &'static str> {
     let api = VirtDisk::load()?;
-    let handle = api.open_handle(path, VIRTUAL_DISK_ACCESS_DETACH).map_err(|_| "No se pudo abrir la imagen para desmontarla")?;
+    let handle = api.open_handle(path, VIRTUAL_DISK_ACCESS_DETACH).map_err(|_| t!("No se pudo abrir la imagen para desmontarla", "Couldn't open the image to unmount it"))?;
     let _guard = OwnedHandle(handle);
     let code = unsafe { (api.detach)(handle, 0, 0) };
-    if code == ERROR_SUCCESS { Ok(()) } else { Err("No se pudo desmontar la imagen: cierra los archivos abiertos desde ella") }
+    if code == ERROR_SUCCESS { Ok(()) } else { Err(t!("No se pudo desmontar la imagen: cierra los archivos abiertos desde ella", "Couldn't unmount the image: close any files opened from it")) }
 }
 
 /// Unidades que se pueden expulsar: CD/DVD, ISOs montados y memorias extraíbles.
@@ -209,7 +209,7 @@ pub fn can_eject(root: &str) -> bool {
 
 /// Expulsa una unidad (ISO montado, CD/DVD o USB).
 pub fn eject(root: &str) -> Result<(), &'static str> {
-    let letter = root.as_bytes().first().copied().filter(u8::is_ascii_alphabetic).ok_or("Unidad no válida")? as char;
+    let letter = root.as_bytes().first().copied().filter(u8::is_ascii_alphabetic).ok_or(t!("Unidad no válida", "Invalid drive"))? as char;
     let dev = wide(&format!(r"\\.\{letter}:"));
     let handle = unsafe {
         let h = CreateFileW(dev.as_ptr(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, null(), OPEN_EXISTING, 0, null_mut());
@@ -220,7 +220,7 @@ pub fn eject(root: &str) -> Result<(), &'static str> {
         }
     };
     if handle == INVALID_HANDLE_VALUE {
-        return Err("No se pudo acceder a la unidad para expulsarla");
+        return Err(t!("No se pudo acceder a la unidad para expulsarla", "Couldn't access the drive to eject it"));
     }
     let _guard = OwnedHandle(handle);
     let mut returned = 0u32;
@@ -230,7 +230,7 @@ pub fn eject(root: &str) -> Result<(), &'static str> {
         let allow = 0u8;
         let _ = DeviceIoControl(handle, IOCTL_STORAGE_MEDIA_REMOVAL, (&raw const allow).cast(), 1, null_mut(), 0, &mut returned, null_mut());
         if DeviceIoControl(handle, IOCTL_STORAGE_EJECT_MEDIA, null(), 0, null_mut(), 0, &mut returned, null_mut()) == 0 {
-            return Err("No se pudo expulsar la unidad (puede tener archivos en uso)");
+            return Err(t!("No se pudo expulsar la unidad (puede tener archivos en uso)", "Couldn't eject the drive (it may have files in use)"));
         }
     }
     Ok(())
@@ -411,17 +411,17 @@ fn build_path_table(dirs: &[IsoDir], joliet: bool, big_endian: bool) -> Vec<u8> 
 }
 
 fn collect_tree(dirs: &mut Vec<IsoDir>, parent_idx: usize, path: &Path) -> Result<(), &'static str> {
-    let meta = fs::metadata(path).map_err(|_| "No se pudo leer uno de los archivos elegidos")?;
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Archivo".into());
+    let meta = fs::metadata(path).map_err(|_| t!("No se pudo leer uno de los archivos elegidos", "Couldn't read one of the selected files"))?;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| t!("Archivo", "File").into());
     if name.encode_utf16().count() + 2 > LONGEST {
-        return Err("Hay un nombre demasiado largo para una imagen ISO: el máximo son 100 letras");
+        return Err(t!("Hay un nombre demasiado largo para una imagen ISO: el máximo son 100 letras", "A name is too long for an ISO image: the limit is 100 characters"));
     }
     if meta.is_dir() {
         let idx = dirs.len();
         let iso_name = sanitize_iso_name(&name, true, idx);
         dirs.push(IsoDir { name, iso_name, parent: parent_idx, children: Vec::new(), files: Vec::new(), pvd_lba: 0, pvd_len: 0, svd_lba: 0, svd_len: 0 });
         dirs[parent_idx].children.push(idx);
-        let mut entries: Vec<PathBuf> = fs::read_dir(path).map_err(|_| "No se pudo leer una carpeta")?.flatten().map(|e| e.path()).collect();
+        let mut entries: Vec<PathBuf> = fs::read_dir(path).map_err(|_| t!("No se pudo leer una carpeta", "Couldn't read a folder"))?.flatten().map(|e| e.path()).collect();
         entries.sort();
         // Un enlace a otra carpeta podría volver a esta y no acabar nunca.
         for entry in entries.into_iter().filter(|e| !e.is_symlink()) {
@@ -429,7 +429,7 @@ fn collect_tree(dirs: &mut Vec<IsoDir>, parent_idx: usize, path: &Path) -> Resul
         }
     } else if meta.is_file() {
         if meta.len() > u32::MAX as u64 {
-            return Err("ISO-9660 no admite archivos individuales mayores de 4 GB");
+            return Err(t!("ISO-9660 no admite archivos individuales mayores de 4 GB", "ISO-9660 doesn't allow single files over 4 GB"));
         }
         let fidx = dirs[parent_idx].files.len();
         let iso_name = sanitize_iso_name(&name, false, fidx);
@@ -455,16 +455,16 @@ fn free_iso_path(folder: &Path, base: &str) -> PathBuf {
 /// Crea una imagen `.iso` (ISO-9660 + Joliet) con los archivos o carpetas elegidos dentro de `folder`.
 pub fn create_iso(sources: &[String], folder: &str) -> Result<String, &'static str> {
     if sources.is_empty() {
-        return Err("No hay nada elegido");
+        return Err(t!("No hay nada elegido", "Nothing is selected"));
     }
     let out_folder = copy::long(folder);
     if !copy::can_write(&out_folder) {
-        return Err("Windows no te deja guardar nada en esta carpeta");
+        return Err(t!("Windows no te deja guardar nada en esta carpeta", "Windows doesn't let you save anything in this folder"));
     }
 
     let base = match sources {
-        [one] => Path::new(one).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Imagen".into()),
-        _ => Path::new(folder).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Imagen".into()),
+        [one] => Path::new(one).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| t!("Imagen", "Image").into()),
+        _ => Path::new(folder).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| t!("Imagen", "Image").into()),
     };
     let final_path = free_iso_path(&out_folder, &base);
     let temp_path = out_folder.join(format!("~rastro-iso-{}.tmp", std::process::id()));
@@ -630,11 +630,11 @@ pub fn create_iso(sources: &[String], folder: &str) -> Result<String, &'static s
 
     if write_all().is_err() {
         let _ = fs::remove_file(&temp_path);
-        return Err("No se pudo crear la imagen ISO");
+        return Err(t!("No se pudo crear la imagen ISO", "Couldn't create the ISO image"));
     }
     if fs::rename(&temp_path, &final_path).is_err() {
         let _ = fs::remove_file(&temp_path);
-        return Err("No se pudo guardar la imagen ISO");
+        return Err(t!("No se pudo guardar la imagen ISO", "Couldn't save the ISO image"));
     }
     Ok(copy::plain(&final_path))
 }

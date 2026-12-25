@@ -47,7 +47,7 @@ impl Book {
             return None;
         }
         let summary = match pages.len() {
-            _ if full => format!("primeras {PAGES} {}", unit[1]),
+            _ if full => tf!("primeras {PAGES} {unit}", "first {PAGES} {unit}", PAGES = PAGES, unit = unit[1]),
             1 => format!("1 {}", unit[0]),
             n => format!("{n} {}", unit[1]),
         };
@@ -199,7 +199,7 @@ pub fn markdown(text: &str) -> Option<Document> {
         }
     }
     flush(&mut p, &mut mark, 0, 0, paragraph(&body()));
-    book.finish(Vec::new(), ["página", "páginas"])
+    book.finish(Vec::new(), [t!("página", "page"), t!("páginas", "pages")])
 }
 
 /// XHTML sin su DTD, que es por donde un XML pequeño puede crecer sin fin.
@@ -251,7 +251,7 @@ pub fn epub(package: &mut Package) -> Option<Document> {
         web.inside(main, &body(), 0);
         web.flush(paragraph(&body()));
     }
-    book.finish(std::mem::take(&mut package.images), ["página", "páginas"])
+    book.finish(std::mem::take(&mut package.images), [t!("página", "page"), t!("páginas", "pages")])
 }
 
 /// Una página web sencilla, como los capítulos de un libro.
@@ -375,7 +375,7 @@ pub fn fiction(text: &str) -> Option<Document> {
             break;
         }
     }
-    book.finish(Vec::new(), ["página", "páginas"])
+    book.finish(Vec::new(), [t!("página", "page"), t!("páginas", "pages")])
 }
 
 /// Escritura de LibreOffice: texto, hojas de cálculo y presentaciones.
@@ -393,7 +393,7 @@ pub fn libre(package: &mut Package) -> Option<Document> {
     if slides {
         for (i, slide) in kids(root, "page").enumerate() {
             let mut p = paragraph(&body());
-            p.pieces.push(Piece::Text(format!("Diapositiva {}", i + 1), Style { color: rgb(0x808080), ..body() }));
+            p.pieces.push(Piece::Text(tf!("Diapositiva {i}", "Slide {i}", i = i + 1), Style { color: rgb(0x808080), ..body() }));
             reader.book.add(&p, i > 0);
             reader.blocks(slide, 0, 0);
         }
@@ -401,7 +401,7 @@ pub fn libre(package: &mut Package) -> Option<Document> {
         reader.blocks(root, 0, 0);
     }
     let Libre { book, package, .. } = reader;
-    book.finish(std::mem::take(&mut package.images), ["página", "páginas"])
+    book.finish(std::mem::take(&mut package.images), [t!("página", "page"), t!("páginas", "pages")])
 }
 
 struct Libre<'a, 'x> {
@@ -582,7 +582,7 @@ fn sheets(root: Node) -> Option<Document> {
         }
         all.push((get(table, "name").unwrap_or_default().to_owned(), rows, cut));
     }
-    let summary = if all.len() == 1 { "1 hoja".to_owned() } else { format!("{} hojas", all.len()) };
+    let summary = if all.len() == 1 { t!("1 hoja", "1 sheet").to_owned() } else { tf!("{all} hojas", "{all} sheets", all = all.len()) };
     (!all.is_empty()).then(|| sheet::several(all, &summary))
 }
 

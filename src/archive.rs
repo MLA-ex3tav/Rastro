@@ -50,7 +50,7 @@ pub fn stem(name: &str) -> String {
     let (short, extension) = name.rsplit_once('.').unwrap_or((name, ""));
     let twice = matches!(extension.to_lowercase().as_str(), "gz" | "bz2" | "xz" | "zst") && short.to_lowercase().ends_with(".tar");
     let short = if twice { &short[..short.len() - 4] } else { short }.trim_end_matches([' ', '.']);
-    if short.is_empty() { "Extraído".into() } else { short.to_owned() }
+    if short.is_empty() { t!("Extraído", "Extracted").into() } else { short.to_owned() }
 }
 
 // Lo que cuenta el ayudante.
@@ -140,7 +140,7 @@ impl Reading {
 
 pub fn listing(path: &str) -> Option<Document> {
     let mut reading = Reading::start(File::open(path).ok()?, false).ok()?;
-    let mut rows = vec![vec!["Nombre".to_owned(), "Tamaño".into(), "Fecha".into()]];
+    let mut rows = vec![vec![t!("Nombre", "Name").to_owned(), t!("Tamaño", "Size").into(), t!("Fecha", "Date").into()]];
     let mut cut = false;
     // Si se corta a medias, vale lo que haya llegado.
     while let Ok(event) = reading.next() {

@@ -40,7 +40,7 @@ pub fn link(at: &std::path::Path, target: &std::path::Path) -> Result<()> {
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
         link.SetPath(&HSTRING::from(target))?;
-        link.SetDescription(&HSTRING::from("Explorador de archivos"))?;
+        link.SetDescription(&HSTRING::from(t!("Explorador de archivos", "File explorer")))?;
         link.cast::<IPersistFile>()?.Save(&HSTRING::from(at), true)
     }
 }

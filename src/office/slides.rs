@@ -61,9 +61,9 @@ pub fn read(package: &mut Package) -> Option<Document> {
         pages.push(Page { width, height, items });
     }
     let summary = match slides.len() {
-        1 => "1 diapositiva".into(),
-        n if n > SLIDES => format!("{n} diapositivas (se ven {SLIDES})"),
-        n => format!("{n} diapositivas"),
+        1 => t!("1 diapositiva", "1 slide").into(),
+        n if n > SLIDES => tf!("{n} diapositivas (se ven {SLIDES})", "{n} slides ({SLIDES} shown)", n = n, SLIDES = SLIDES),
+        n => tf!("{n} diapositivas", "{n} slides", n = n),
     };
     Some(Document { pages, images: std::mem::take(&mut package.images), summary, natural: false })
 }
@@ -415,7 +415,7 @@ impl<'a> Slide<'a> {
         let Some(table) = deep(node, "tbl") else {
             // Gráficos y SmartArt: se marca el sitio, que es mejor que un hueco sin explicación.
             let style = Style { color: rgb(0x808080), ..Style::new("Segoe UI", 16.0) };
-            let text = "Gráfico: se ve al abrirlo".to_owned();
+            let text = t!("Gráfico: se ve al abrirlo", "Chart: open the file to see it").to_owned();
             let x = area.x + (area.w - self.m.width(&style, &text)) / 2.0;
             self.items.push(Item::Shape { area, shape: Shape::Box, fill: None, line: Some((rgb(0xC0C0C0), 1.0)) });
             self.items.push(Item::Text { x, y: area.y + area.h / 2.0, style, text });

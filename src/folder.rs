@@ -62,11 +62,11 @@ impl Place {
 
     pub fn title(&self) -> String {
         match self {
-            Place::Computer => "Este equipo".into(),
+            Place::Computer => t!("Este equipo", "This PC").into(),
             Place::Folder(path) => crumbs(path).pop().unwrap().0,
-            Place::Search { query, .. } => format!("{query}: resultados"),
-            Place::Sizes(folder) => format!("Espacio en {}", crumbs(folder).pop().unwrap().0),
-            Place::Twins(folder) => format!("Duplicados en {}", crumbs(folder).pop().unwrap().0),
+            Place::Search { query, .. } => tf!("{query}: resultados", "{query}: results", query = query),
+            Place::Sizes(folder) => tf!("Espacio en {folder}", "Space in {folder}", folder = crumbs(folder).pop().unwrap().0),
+            Place::Twins(folder) => tf!("Duplicados en {folder}", "Duplicates in {folder}", folder = crumbs(folder).pop().unwrap().0),
         }
     }
 
@@ -92,7 +92,7 @@ pub fn crumbs(folder: &str) -> Vec<(String, String)> {
             out.push((name, step.to_string_lossy().into_owned()));
         }
     }
-    out.push(("Este equipo".into(), String::new()));
+    out.push((t!("Este equipo", "This PC").into(), String::new()));
     out.reverse();
     out
 }
@@ -214,10 +214,10 @@ pub fn drive_label(root: &str) -> String {
     unsafe { GetVolumeInformationW(path.as_ptr(), label.as_mut_ptr(), 64, null_mut(), null_mut(), null_mut(), null_mut(), 0) };
     let label = String::from_utf16_lossy(&label);
     let label = match (label.trim_end_matches('\0'), unsafe { GetDriveTypeW(path.as_ptr()) }) {
-        ("", 2) => "Disco extraíble",
-        ("", 4) => "Unidad de red",
-        ("", 5) => "Unidad de CD",
-        ("", _) => "Disco local",
+        ("", 2) => t!("Disco extraíble", "Removable drive"),
+        ("", 4) => t!("Unidad de red", "Network drive"),
+        ("", 5) => t!("Unidad de CD", "CD drive"),
+        ("", _) => t!("Disco local", "Local disk"),
         (label, _) => label,
     };
     format!("{label} ({})", &root[..2])
@@ -237,7 +237,7 @@ pub fn drives(mut show: impl FnMut(Vec<Row>)) {
     let mut rows: Vec<Row> = Vec::new();
     // Cada disco por su cuenta: uno lento no retrasa a los demás.
     for (seq, name) in roots.enumerate() {
-        rows.push(Row { label: format!("Disco ({})", &name[..2]), name: name.clone(), dir: true, seq: seq as u32, ..Default::default() });
+        rows.push(Row { label: tf!("Disco ({n})", "Drive ({n})", n = &name[..2]), name: name.clone(), dir: true, seq: seq as u32, ..Default::default() });
         let send = send.clone();
         thread::spawn(move || drop(send.send(drive(seq, name))));
     }

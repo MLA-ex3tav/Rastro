@@ -206,7 +206,7 @@ impl App {
             };
             if matches!(place, Place::Twins(_)) {
                 send(step, None, Ok(vec![]));
-                self.send(Event::Note { turn, text: "Buscando duplicados…".into() });
+                self.send(Event::Note { turn, text: t!("Buscando duplicados…", "Looking for duplicates…").into() });
                 return measure::twins(&folder, folder::shows_hidden(), &stopped, |rows, text| {
                     if !rows.is_empty() {
                         send(Move::Stay, None, Ok(rows));
@@ -410,7 +410,7 @@ impl App {
         let groups = self.index.read().unwrap().gather(&folder, &filter.words, &|name, dir| filter.accepts(name, dir));
         let place = Place::Search { folder, query: text };
         if filter.needs_disk() {
-            self.send(Event::Note { turn, text: "Buscando…".into() });
+            self.send(Event::Note { turn, text: t!("Buscando…", "Searching…").into() });
         }
         let send = |step, rows: io::Result<Vec<Row>>, total| self.send(Event::Listed { turn, listing: Listing { place: place.clone(), step, choose: None, rows, total } });
         let Some(mut groups) = groups else {
@@ -455,7 +455,7 @@ impl App {
             if first && shown.elapsed() > Duration::from_millis(400) {
                 tidy(&mut best);
                 send(std::mem::replace(&mut step, Move::Stay), Ok(rows(&best)), total.max(counted));
-                self.send(Event::Note { turn, text: format!("Buscando… {} %", (done + 1) * 128 * 100 / groups.len().max(1).next_multiple_of(128)) });
+                self.send(Event::Note { turn, text: tf!("Buscando… {percent} %", "Searching… {percent}%", percent = (done + 1) * 128 * 100 / groups.len().max(1).next_multiple_of(128)) });
                 shown = Instant::now();
             }
             if best.len() > MAX_FILTERED * 4 {
@@ -464,7 +464,7 @@ impl App {
         }
         tidy(&mut best);
         send(step, Ok(rows(&best)), if filter.needs_disk() { counted } else { total });
-        self.send(Event::Note { turn, text: filter.odd.as_ref().map(|w| format!("No entiendo «{w}»: no se ha tenido en cuenta")).unwrap_or_default() });
+        self.send(Event::Note { turn, text: filter.odd.as_ref().map(|w| tf!("No entiendo «{w}»: no se ha tenido en cuenta", "Didn't understand “{w}”, so it was ignored", w = w)).unwrap_or_default() });
         None
     }
 

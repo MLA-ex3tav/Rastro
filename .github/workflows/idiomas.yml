@@ -1,0 +1,14 @@
+# Comprueba las traducciones que llegan en un pull request.
+name: Idiomas
+on:
+  pull_request:
+    paths: ["lang/**"]
+permissions:
+  contents: read
+jobs:
+  comprobar:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --release --locked lang::

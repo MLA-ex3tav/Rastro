@@ -36,6 +36,7 @@ use windows_sys::{
 };
 
 use crate::{
+    lang::Text,
     archive, filter,
     app::{App, Event, Listing, Phase, Query, ThumbKey, Watch},
     copier, copy, drop,
@@ -129,37 +130,37 @@ const MAKE_ISO: usize = 52;
 struct Button {
     id: usize,
     glyph: &'static str,
-    name: &'static str,
-    tip: &'static str,
+    name: Text,
+    tip: Text,
     /// Con el nombre escrito al lado del icono.
     wide: bool,
 }
 
-const fn icon_button(id: usize, glyph: &'static str, name: &'static str, tip: &'static str) -> Button {
+const fn icon_button(id: usize, glyph: &'static str, name: Text, tip: Text) -> Button {
     Button { id, glyph, name, tip, wide: false }
 }
 
 const BUTTONS: [Button; 20] = [
-    icon_button(BACK, "\u{E72B}", "Atrás", "Atrás (Alt+Izquierda)"),
-    icon_button(FORWARD, "\u{E72A}", "Adelante", "Adelante (Alt+Derecha)"),
-    icon_button(UP, "\u{E74A}", "Subir", "Subir una carpeta (Alt+Arriba)"),
-    icon_button(REFRESH, "\u{E72C}", "Actualizar", "Actualizar (F5)"),
-    Button { id: NEW_FOLDER, glyph: "\u{E8F4}", name: "Nueva carpeta", tip: "Nueva carpeta (Ctrl+Mayús+N)", wide: true },
-    icon_button(CUT, "\u{E8C6}", "Cortar", "Cortar (Ctrl+X)"),
-    icon_button(COPY, "\u{E8C8}", "Copiar", "Copiar (Ctrl+C)"),
-    icon_button(PASTE, "\u{E77F}", "Pegar", "Pegar (Ctrl+V)"),
-    icon_button(RENAME, "\u{E8AC}", "Cambiar nombre", "Cambiar nombre (F2)"),
-    icon_button(DELETE, "\u{E74D}", "Eliminar", "Eliminar (Supr)"),
-    icon_button(THUMBS, "\u{E8A9}", "Miniaturas", "Miniaturas o lista (Ctrl+Mayús+2 y Ctrl+Mayús+6)"),
-    icon_button(PANEL, "\u{E89F}", "Vista previa", "Panel de vista previa (Alt+P). Espacio: verlo en grande"),
-    icon_button(SPLIT, "\u{E89A}", "Dos carpetas", "Dos carpetas lado a lado (Alt+S). F6 cambia de lado"),
-    icon_button(NEW_TAB, "\u{E710}", "Nueva pestaña", "Nueva pestaña (Ctrl+T)"),
-    icon_button(SETTINGS, "\u{E713}", "Ajustes", "Ajustes (Ctrl+,)"),
-    Button { id: EVERYWHERE, glyph: "\u{E721}", name: "Buscar en todos los discos", tip: "Pide permiso de administrador para leer los nombres", wide: true },
-    Button { id: UPDATE, glyph: "\u{E896}", name: "Actualizar Rastro", tip: "Descarga la versión nueva y vuelve a abrir esta carpeta", wide: true },
-    Button { id: NOW, glyph: "", name: "Actualizar ahora", tip: "Descarga la versión nueva y vuelve a abrir esta carpeta", wide: true },
-    Button { id: LATER, glyph: "", name: "Más tarde", tip: "Vuelve a avisar mañana", wide: true },
-    icon_button(FILTER, "\u{E71C}", "Filtros", "Buscar por tipo, tamaño o fecha"),
+    icon_button(BACK, "\u{E72B}", Text("Atrás", "Back"), Text("Atrás (Alt+Izquierda)", "Back (Alt+Left)")),
+    icon_button(FORWARD, "\u{E72A}", Text("Adelante", "Forward"), Text("Adelante (Alt+Derecha)", "Forward (Alt+Right)")),
+    icon_button(UP, "\u{E74A}", Text("Subir", "Up"), Text("Subir una carpeta (Alt+Arriba)", "Up one folder (Alt+Up)")),
+    icon_button(REFRESH, "\u{E72C}", Text("Actualizar", "Refresh"), Text("Actualizar (F5)", "Refresh (F5)")),
+    Button { id: NEW_FOLDER, glyph: "\u{E8F4}", name: Text("Nueva carpeta", "New folder"), tip: Text("Nueva carpeta (Ctrl+Mayús+N)", "New folder (Ctrl+Shift+N)"), wide: true },
+    icon_button(CUT, "\u{E8C6}", Text("Cortar", "Cut"), Text("Cortar (Ctrl+X)", "Cut (Ctrl+X)")),
+    icon_button(COPY, "\u{E8C8}", Text("Copiar", "Copy"), Text("Copiar (Ctrl+C)", "Copy (Ctrl+C)")),
+    icon_button(PASTE, "\u{E77F}", Text("Pegar", "Paste"), Text("Pegar (Ctrl+V)", "Paste (Ctrl+V)")),
+    icon_button(RENAME, "\u{E8AC}", Text("Cambiar nombre", "Rename"), Text("Cambiar nombre (F2)", "Rename (F2)")),
+    icon_button(DELETE, "\u{E74D}", Text("Eliminar", "Delete"), Text("Eliminar (Supr)", "Delete (Del)")),
+    icon_button(THUMBS, "\u{E8A9}", Text("Miniaturas", "Thumbnails"), Text("Miniaturas o lista (Ctrl+Mayús+2 y Ctrl+Mayús+6)", "Thumbnails or list (Ctrl+Shift+2 and Ctrl+Shift+6)")),
+    icon_button(PANEL, "\u{E89F}", Text("Vista previa", "Preview"), Text("Panel de vista previa (Alt+P). Espacio: verlo en grande", "Preview panel (Alt+P). Space: large view")),
+    icon_button(SPLIT, "\u{E89A}", Text("Dos carpetas", "Two folders"), Text("Dos carpetas lado a lado (Alt+S). F6 cambia de lado", "Two folders side by side (Alt+S). F6 switches sides")),
+    icon_button(NEW_TAB, "\u{E710}", Text("Nueva pestaña", "New tab"), Text("Nueva pestaña (Ctrl+T)", "New tab (Ctrl+T)")),
+    icon_button(SETTINGS, "\u{E713}", Text("Ajustes", "Settings"), Text("Ajustes (Ctrl+,)", "Settings (Ctrl+,)")),
+    Button { id: EVERYWHERE, glyph: "\u{E721}", name: Text("Buscar en todos los discos", "Search all drives"), tip: Text("Pide permiso de administrador para leer los nombres", "Asks for administrator permission to read the names"), wide: true },
+    Button { id: UPDATE, glyph: "\u{E896}", name: Text("Actualizar Rastro", "Update Rastro"), tip: Text("Descarga la versión nueva y vuelve a abrir esta carpeta", "Downloads the new version and reopens this folder"), wide: true },
+    Button { id: NOW, glyph: "", name: Text("Actualizar ahora", "Update now"), tip: Text("Descarga la versión nueva y vuelve a abrir esta carpeta", "Downloads the new version and reopens this folder"), wide: true },
+    Button { id: LATER, glyph: "", name: Text("Más tarde", "Later"), tip: Text("Vuelve a avisar mañana", "Reminds you again tomorrow"), wide: true },
+    icon_button(FILTER, "\u{E71C}", Text("Filtros", "Filters"), Text("Buscar por tipo, tamaño o fecha", "Search by type, size or date")),
 ];
 
 /// El aviso de versión nueva, sobre la esquina de la lista.
@@ -172,12 +173,12 @@ enum Notice {
 
 struct Column {
     key: Key,
-    title: &'static str,
+    title: Text,
     width: i32,
     right: bool,
 }
 
-const fn column(key: Key, title: &'static str, width: i32, right: bool) -> Column {
+const fn column(key: Key, title: Text, width: i32, right: bool) -> Column {
     Column { key, title, width, right }
 }
 
@@ -186,34 +187,34 @@ const KINDS: usize = 5;
 /// Columnas de una carpeta, de una búsqueda, de "Este equipo", del espacio y de los duplicados.
 const COLUMNS: [&[Column]; KINDS] = [
     &[
-        column(Key::Name, "Nombre", 360, false),
-        column(Key::Modified, "Fecha de modificación", 150, false),
-        column(Key::Kind, "Tipo", 190, false),
-        column(Key::Size, "Tamaño", 100, true),
+        column(Key::Name, Text("Nombre", "Name"), 360, false),
+        column(Key::Modified, Text("Fecha de modificación", "Date modified"), 150, false),
+        column(Key::Kind, Text("Tipo", "Type"), 190, false),
+        column(Key::Size, Text("Tamaño", "Size"), 100, true),
     ],
     &[
-        column(Key::Name, "Nombre", 270, false),
-        column(Key::Folder, "Carpeta", 270, false),
-        column(Key::Modified, "Fecha de modificación", 140, false),
-        column(Key::Size, "Tamaño", 90, true),
+        column(Key::Name, Text("Nombre", "Name"), 270, false),
+        column(Key::Folder, Text("Carpeta", "Folder"), 270, false),
+        column(Key::Modified, Text("Fecha de modificación", "Date modified"), 140, false),
+        column(Key::Size, Text("Tamaño", "Size"), 90, true),
     ],
     &[
-        column(Key::Name, "Nombre", 360, false),
-        column(Key::Size, "Tamaño total", 130, true),
-        column(Key::Free, "Espacio disponible", 150, true),
+        column(Key::Name, Text("Nombre", "Name"), 360, false),
+        column(Key::Size, Text("Tamaño total", "Total size"), 130, true),
+        column(Key::Free, Text("Espacio disponible", "Free space"), 150, true),
     ],
     &[
-        column(Key::Name, "Nombre", 360, false),
-        column(Key::Weight, "Tamaño", 110, true),
-        column(Key::Share, "Parte del total", 220, false),
-        column(Key::Modified, "Fecha de modificación", 150, false),
+        column(Key::Name, Text("Nombre", "Name"), 360, false),
+        column(Key::Weight, Text("Tamaño", "Size"), 110, true),
+        column(Key::Share, Text("Parte del total", "Share of total"), 220, false),
+        column(Key::Modified, Text("Fecha de modificación", "Date modified"), 150, false),
     ],
     &[
-        column(Key::Name, "Nombre", 270, false),
-        column(Key::Group, "Grupo", 70, true),
-        column(Key::Folder, "Carpeta", 300, false),
-        column(Key::Size, "Tamaño", 90, true),
-        column(Key::Modified, "Fecha de modificación", 140, false),
+        column(Key::Name, Text("Nombre", "Name"), 270, false),
+        column(Key::Group, Text("Grupo", "Group"), 70, true),
+        column(Key::Folder, Text("Carpeta", "Folder"), 300, false),
+        column(Key::Size, Text("Tamaño", "Size"), 90, true),
+        column(Key::Modified, Text("Fecha de modificación", "Date modified"), 140, false),
     ],
 ];
 
@@ -567,15 +568,15 @@ unsafe fn create(start: Place, session: &str, keeps: bool) {
             CreateWindowExW(0, class, wide(text).as_ptr(), WS_CHILD | WS_TABSTOP | style, 0, 0, 0, 0, window, id as HMENU, instance, null())
         };
         // El orden de creación es el de la tecla Tab.
-        let mut buttons: Vec<HWND> = BUTTONS[..4].iter().map(|b| child(w!("BUTTON"), b.name, WS_VISIBLE, b.id)).collect();
+        let mut buttons: Vec<HWND> = BUTTONS[..4].iter().map(|b| child(w!("BUTTON"), &b.name, WS_VISIBLE, b.id)).collect();
         let address = child(w!("EDIT"), "", ES_AUTOHSCROLL as u32, ID_ADDRESS);
         let search = child(w!("EDIT"), "", WS_VISIBLE | ES_AUTOHSCROLL as u32, ID_SEARCH);
-        buttons.extend(BUTTONS[4..].iter().map(|b| child(w!("BUTTON"), b.name, if b.id >= EVERYWHERE && b.id != FILTER { 0 } else { WS_VISIBLE }, b.id)));
+        buttons.extend(BUTTONS[4..].iter().map(|b| child(w!("BUTTON"), &b.name, if b.id >= EVERYWHERE && b.id != FILTER { 0 } else { WS_VISIBLE }, b.id)));
         let tree_style = TVS_HASBUTTONS | TVS_LINESATROOT | TVS_SHOWSELALWAYS | TVS_FULLROWSELECT | TVS_NONEVENHEIGHT | TVS_DISABLEDRAGDROP | TVS_NOHSCROLL;
-        let tree = child(WC_TREEVIEWW, "Panel de navegación", WS_VISIBLE | WS_CLIPSIBLINGS | tree_style, ID_TREE);
+        let tree = child(WC_TREEVIEWW, t!("Panel de navegación", "Navigation pane"), WS_VISIBLE | WS_CLIPSIBLINGS | tree_style, ID_TREE);
         let list_style = LVS_REPORT | LVS_OWNERDATA | LVS_EDITLABELS | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS;
-        let list = child(WC_LISTVIEWW, "Archivos", WS_VISIBLE | WS_CLIPSIBLINGS | list_style, ID_LIST);
-        let second = child(WC_LISTVIEWW, "Archivos del otro lado", WS_CLIPSIBLINGS | list_style, ID_SECOND);
+        let list = child(WC_LISTVIEWW, t!("Archivos", "Files"), WS_VISIBLE | WS_CLIPSIBLINGS | list_style, ID_LIST);
+        let second = child(WC_LISTVIEWW, t!("Archivos del otro lado", "Files on the other side"), WS_CLIPSIBLINGS | list_style, ID_SECOND);
 
         let card = child(w!("STATIC"), "", WS_CLIPSIBLINGS, 0);
         SetWindowLongPtrW(card, GWL_STYLE, GetWindowLongPtrW(card, GWL_STYLE) & !(WS_TABSTOP as isize));
@@ -1035,7 +1036,7 @@ impl Ui {
         unsafe {
             let tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, null(), WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, 0, 0, 0, 0, self.window, null_mut(), null_mut(), null());
             for (button, info) in self.buttons.iter().zip(&BUTTONS) {
-                let mut text = wide(info.tip);
+                let mut text = wide(&info.tip);
                 let tool = TTTOOLINFOW {
                     cbSize: size_of::<TTTOOLINFOW>() as u32,
                     uFlags: TTF_IDISHWND | TTF_SUBCLASS,
@@ -1303,16 +1304,16 @@ impl Ui {
     }
 
     fn now_name(&self) -> &'static str {
-        if matches!(self.notice.get(), Some(Notice::Failed(_))) { "Reintentar" } else { "Actualizar ahora" }
+        if matches!(self.notice.get(), Some(Notice::Failed(_))) { t!("Reintentar", "Try again") } else { t!("Actualizar ahora", "Update now") }
     }
 
     fn notice_text(&self) -> (String, &'static str) {
         let version = self.newer.borrow().clone().unwrap_or_default();
         match self.notice.get() {
             None => (String::new(), ""),
-            Some(Notice::Offer) => (format!("Ya está disponible Rastro {version}"), "Tarda unos segundos y vuelve a abrir esta carpeta."),
-            Some(Notice::Working) => (format!("Actualizando a Rastro {version}…"), "Se volverá a abrir solo en cuanto termine."),
-            Some(Notice::Failed(problem)) => (problem.into(), "Puedes volver a intentarlo ahora o más tarde."),
+            Some(Notice::Offer) => (tf!("Ya está disponible Rastro {version}", "Rastro {version} is now available", version = version), t!("Tarda unos segundos y vuelve a abrir esta carpeta.", "It takes a few seconds and reopens this folder.")),
+            Some(Notice::Working) => (tf!("Actualizando a Rastro {version}…", "Updating to Rastro {version}…", version = version), t!("Se volverá a abrir solo en cuanto termine.", "It will reopen by itself when it's done.")),
+            Some(Notice::Failed(problem)) => (problem.into(), t!("Puedes volver a intentarlo ahora o más tarde.", "You can try again now or later.")),
         }
     }
 
@@ -1395,11 +1396,11 @@ impl Ui {
         let status = self.app.status();
         let right = match status.phase {
             Phase::Idle => String::new(),
-            Phase::Asking => "Windows te pide permiso para leer los nombres de tus discos".into(),
-            Phase::Reading if status.reading.is_empty() => "Leyendo tu carpeta personal para buscar…".into(),
-            Phase::Reading => format!("Leyendo {}…", status.reading.iter().map(|r| &r[..2]).collect::<Vec<_>>().join(", ")),
-            Phase::Ready => "Búsqueda lista en todos los discos".into(),
-            Phase::Limited => "Búsqueda lista en tu carpeta personal".into(),
+            Phase::Asking => t!("Windows te pide permiso para leer los nombres de tus discos", "Windows is asking for permission to read the names on your drives").into(),
+            Phase::Reading if status.reading.is_empty() => t!("Leyendo tu carpeta personal para buscar…", "Reading your personal folder for searching…").into(),
+            Phase::Reading => tf!("Leyendo {drives}…", "Reading {drives}…", drives = status.reading.iter().map(|r| &r[..2]).collect::<Vec<_>>().join(", ")),
+            Phase::Ready => t!("Búsqueda lista en todos los discos", "Search is ready on all drives").into(),
+            Phase::Limited => t!("Búsqueda lista en tu carpeta personal", "Search is ready in your personal folder").into(),
         };
         if text_width(dc, fonts.text, &left) + text_width(dc, fonts.text, &right) + self.px(24) < foot.right - foot.left {
             draw(dc, fonts.text, t.quiet, &right, foot, DT_RIGHT);
@@ -1418,7 +1419,7 @@ impl Ui {
             }
         }
         if searching {
-            steps.push(("Resultados".into(), steps.last().unwrap().1.clone()));
+            steps.push((t!("Resultados", "Results").into(), steps.last().unwrap().1.clone()));
         }
         let (pad, arrow) = (self.px(8), self.px(16));
         let widths: Vec<i32> = steps.iter().map(|s| text_width(dc, fonts.text, &s.0) + pad * 2).collect();
@@ -1462,7 +1463,7 @@ impl Ui {
             };
             fill(dc, &area, t.card);
             round(dc, &area, self.px(4), back, if is(CDIS_FOCUS) { t.text } else { border });
-            return draw(dc, fonts.text, color, if info.id == NOW { self.now_name() } else { info.name }, area, DT_CENTER);
+            return draw(dc, fonts.text, color, if info.id == NOW { self.now_name() } else { &info.name }, area, DT_CENTER);
         }
         let floor = if info.id == FILTER { t.field } else { t.bar };
         fill(dc, &area, floor);
@@ -1484,7 +1485,7 @@ impl Ui {
         if info.wide {
             let icon = RECT { left: area.left + self.px(8), right: area.left + self.px(28), ..area };
             draw(dc, fonts.glyph, color, info.glyph, icon, DT_CENTER);
-            draw(dc, fonts.text, color, info.name, RECT { left: area.left + self.px(36), ..area }, DT_END_ELLIPSIS);
+            draw(dc, fonts.text, color, &info.name, RECT { left: area.left + self.px(36), ..area }, DT_END_ELLIPSIS);
         } else {
             draw(dc, fonts.glyph, if filtering { t.accent } else { color }, info.glyph, area, DT_CENTER);
         }
@@ -1504,9 +1505,9 @@ impl Ui {
         }
         let name = self.opening.borrow().clone();
         if self.slow.replace(true) {
-            self.say(&format!("Abriendo «{name}»… El disco tarda en responder; puedes seguir usando Rastro mientras tanto"));
+            self.say(&tf!("Abriendo «{name}»… El disco tarda en responder; puedes seguir usando Rastro mientras tanto", "Opening “{name}”… The drive is slow to respond; you can keep using Rastro meanwhile", name = name));
         } else {
-            self.say(&format!("Abriendo «{name}»…"));
+            self.say(&tf!("Abriendo «{name}»…", "Opening “{name}”…", name = name));
             unsafe { SetTimer(self.window, TIMER_SLOW, 1500, None) };
         }
     }
@@ -1758,16 +1759,16 @@ impl Ui {
             News::Available { .. } if self.updating.get() => {}
             News::Available { version, notify } => {
                 // Con los ajustes abiertos se cuenta allí, junto al botón.
-                let notify = !settings::status(&format!("Disponible la versión {version}"), Action::Update) && notify;
+                let notify = !settings::status(&tf!("Disponible la versión {version}", "Version {version} is available", version = version), Action::Update) && notify;
                 *self.newer.borrow_mut() = Some(version);
                 if notify {
                     self.say("");
                 }
                 self.set_notice(if notify { Some(Notice::Offer) } else { self.notice.get() });
             }
-            News::Updated => self.say(&format!("Rastro se ha actualizado a la versión {}", install::VERSION)),
+            News::Updated => self.say(&tf!("Rastro se ha actualizado a la versión {version}", "Rastro has been updated to version {version}", version = install::VERSION)),
             News::UpToDate => {
-                settings::status("Tienes la última versión", Action::Check);
+                settings::status(t!("Tienes la última versión", "You have the latest version"), Action::Check);
             }
             News::Installed => {
                 self.keeps.set(true);
@@ -1777,7 +1778,7 @@ impl Ui {
                     unsafe { PostMessageW(self.window, WM_CLOSE, 0, 0) };
                 } else {
                     self.set_notice(None);
-                    self.say("Rastro se ha actualizado: ciérralo y vuelve a abrirlo");
+                    self.say(t!("Rastro se ha actualizado: ciérralo y vuelve a abrirlo", "Rastro has been updated: close it and open it again"));
                 }
             }
             News::Failed(problem) if self.updating.replace(false) => {
@@ -1810,8 +1811,8 @@ impl Ui {
             }
             Err(_) if matches!(place, Place::Search { .. }) => {
                 *self.note.borrow_mut() = match self.app.status().phase {
-                    Phase::Limited => "Esa carpeta aún no se puede buscar: pulsa «Buscar en todos los discos»".into(),
-                    _ => "Preparando la búsqueda…".into(),
+                    Phase::Limited => t!("Esa carpeta aún no se puede buscar: pulsa «Buscar en todos los discos»", "That folder can't be searched yet: press “Search all drives”").into(),
+                    _ => t!("Preparando la búsqueda…", "Getting search ready…").into(),
                 };
                 vec![]
             }
@@ -1862,7 +1863,7 @@ impl Ui {
             // La carpeta a la vista ha desaparecido: se sube a la primera que siga ahí.
             place if step == Move::Stay && missing => {
                 self.navigate(place.up().unwrap_or(Place::Computer), Move::New, None);
-                self.say("La carpeta en la que estabas ya no existe");
+                self.say(t!("La carpeta en la que estabas ya no existe", "The folder you were in no longer exists"));
             }
             place => {
                 let name = place.title();
@@ -1871,9 +1872,9 @@ impl Ui {
                     self.navigate(Place::Computer, Move::New, None);
                 }
                 self.say(&match error.kind() {
-                    io::ErrorKind::PermissionDenied => format!("Windows no te da permiso para entrar en «{name}»"),
-                    io::ErrorKind::NotFound => format!("No se encuentra «{name}»"),
-                    _ => format!("No se pudo abrir «{name}»"),
+                    io::ErrorKind::PermissionDenied => tf!("Windows no te da permiso para entrar en «{name}»", "Windows doesn't give you permission to open “{name}”", name = name),
+                    io::ErrorKind::NotFound => tf!("No se encuentra «{name}»", "“{name}” wasn't found", name = name),
+                    _ => tf!("No se pudo abrir «{name}»", "Couldn't open “{name}”", name = name),
                 });
                 if self.leads() {
                     let now = self.now();
@@ -1957,7 +1958,7 @@ impl Ui {
         unsafe {
             while SendMessageW(self.list, LVM_DELETECOLUMN, 0, 0) != 0 {}
             for (i, column) in COLUMNS[kind].iter().enumerate() {
-                let mut title = wide(column.title);
+                let mut title = wide(&column.title);
                 let info = LVCOLUMNW {
                     mask: LVCF_WIDTH | LVCF_TEXT | LVCF_FMT,
                     fmt: if column.right { LVCFMT_RIGHT } else { LVCFMT_LEFT },
@@ -1991,7 +1992,7 @@ impl Ui {
             }
             self.quiet.set(false);
         }
-        unsafe { SendMessageW(self.search, EM_SETCUEBANNER, 1, wide(&format!("Buscar en {cue}")).as_ptr() as isize) };
+        unsafe { SendMessageW(self.search, EM_SETCUEBANNER, 1, wide(&tf!("Buscar en {cue}", "Search {cue}", cue = cue)).as_ptr() as isize) };
     }
 
     fn search_typed(&self) {
@@ -2096,12 +2097,12 @@ impl Ui {
         let count = self.rows.borrow().len();
         let plural = |n: usize, one: &str, many: &str| format!("{} {}", thousands(n), if n == 1 { one } else { many });
         let mut text = match now {
-            Place::Search { .. } if self.total.get() > count => format!("{} de {} resultados", thousands(count), thousands(self.total.get())),
-            Place::Search { .. } => plural(count, "resultado", "resultados"),
-            _ => plural(count, "elemento", "elementos"),
+            Place::Search { .. } if self.total.get() > count => tf!("{count} de {total} resultados", "{count} of {total} results", count = thousands(count), total = thousands(self.total.get())),
+            Place::Search { .. } => plural(count, t!("resultado", "result"), t!("resultados", "results")),
+            _ => plural(count, t!("elemento", "item"), t!("elementos", "items")),
         };
         if !chosen.is_empty() {
-            text += &format!("     {}", plural(chosen.len(), "elemento seleccionado", "elementos seleccionados"));
+            text += &format!("     {}", plural(chosen.len(), t!("elemento seleccionado", "item selected"), t!("elementos seleccionados", "items selected")));
             if now != Place::Computer && chosen.iter().all(|r| !r.dir) {
                 text += &format!("  {}", style::short_size(chosen.iter().filter_map(|r| r.size).sum()));
             }
@@ -2186,11 +2187,11 @@ impl Ui {
             }
             NEW_FOLDER => {
                 let folder = self.now().folder().to_owned();
-                let name = folder::free_name(&folder, "Nueva carpeta");
+                let name = folder::free_name(&folder, t!("Nueva carpeta", "New folder"));
                 let (done, steps) = undo::new_folder(window, &folder, &name);
-                Undo::of("crear la carpeta", steps).into_iter().for_each(|u| self.did(u));
+                Undo::of(t!("crear la carpeta", "new folder"), steps).into_iter().for_each(|u| self.did(u));
                 if !done || self.now().folder() != folder {
-                    return self.say("No se pudo crear la carpeta");
+                    return self.say(t!("No se pudo crear la carpeta", "Couldn't create the folder"));
                 }
                 self.name_next.set(true);
                 self.refresh(Some(Path::new(&folder).join(&name).to_string_lossy().into_owned()));
@@ -2202,7 +2203,7 @@ impl Ui {
                 *self.cut.borrow_mut() = (unsafe { GetClipboardSequenceNumber() }, cut);
                 self.repaint_lists();
                 if !done {
-                    self.say("Windows no pudo copiarlo");
+                    self.say(t!("Windows no pudo copiarlo", "Windows couldn't copy it"));
                 }
             }
             PASTE => self.paste(self.now().folder().to_owned()),
@@ -2259,7 +2260,7 @@ impl Ui {
             PACK | UNPACK | UNPACK_TO => {
                 let (app, paths) = (self.app, self.chosen_paths());
                 let folder = if command == UNPACK_TO {
-                    let Some(picked) = mount::pick_folder(self.window, "Elige dónde extraer") else { return };
+                    let Some(picked) = mount::pick_folder(self.window, t!("Elige dónde extraer", "Choose where to extract")) else { return };
                     picked
                 } else {
                     match self.now() {
@@ -2276,21 +2277,21 @@ impl Ui {
                         });
                     };
                     if command == PACK {
-                        tell(copier::pack(&paths, &folder), "comprimir");
+                        tell(copier::pack(&paths, &folder), t!("comprimir", "compress"));
                     } else if command == UNPACK_TO {
-                        paths.iter().for_each(|path| tell(copier::unpack_to(path, &folder), "extraer"));
+                        paths.iter().for_each(|path| tell(copier::unpack_to(path, &folder), t!("extraer", "extract")));
                     } else {
-                        paths.iter().for_each(|path| tell(copier::unpack(path), "extraer"));
+                        paths.iter().for_each(|path| tell(copier::unpack(path), t!("extraer", "extract")));
                     }
                 });
             }
             MOUNT => {
                 if let [path] = self.chosen_paths().as_slice() {
                     let (app, path) = (self.app, path.clone());
-                    self.say("Montando imagen…");
+                    self.say(t!("Montando imagen…", "Mounting image…"));
                     thread::spawn(move || match mount::mount(&path) {
-                        Ok(Some(drive)) => app.send(Event::Mounted { drive: Some(drive.clone()), note: format!("Imagen montada en {drive}") }),
-                        Ok(None) => app.send(Event::Mounted { drive: None, note: "Imagen montada".into() }),
+                        Ok(Some(drive)) => app.send(Event::Mounted { drive: Some(drive.clone()), note: tf!("Imagen montada en {drive}", "Image mounted at {drive}", drive = drive) }),
+                        Ok(None) => app.send(Event::Mounted { drive: None, note: t!("Imagen montada", "Image mounted").into() }),
                         Err(problem) => app.send(Event::Opened { problem: Some(problem) }),
                     });
                 }
@@ -2298,9 +2299,9 @@ impl Ui {
             UNMOUNT => {
                 if let [path] = self.chosen_paths().as_slice() {
                     let (app, path) = (self.app, path.clone());
-                    self.say("Desmontando imagen…");
+                    self.say(t!("Desmontando imagen…", "Unmounting image…"));
                     thread::spawn(move || match mount::unmount(&path) {
-                        Ok(()) => app.send(Event::Mounted { drive: None, note: "Imagen desmontada".into() }),
+                        Ok(()) => app.send(Event::Mounted { drive: None, note: t!("Imagen desmontada", "Image unmounted").into() }),
                         Err(problem) => app.send(Event::Opened { problem: Some(problem) }),
                     });
                 }
@@ -2309,7 +2310,7 @@ impl Ui {
                 if let [path] = self.chosen_paths().as_slice() {
                     let (app, path) = (self.app, path.clone());
                     thread::spawn(move || match mount::eject(&path) {
-                        Ok(()) => app.send(Event::Mounted { drive: None, note: format!("Unidad {path} expulsada") }),
+                        Ok(()) => app.send(Event::Mounted { drive: None, note: tf!("Unidad {path} expulsada", "Drive {path} ejected", path = path) }),
                         Err(problem) => app.send(Event::Opened { problem: Some(problem) }),
                     });
                 }
@@ -2320,11 +2321,11 @@ impl Ui {
                     Place::Folder(folder) => folder,
                     _ => Path::new(&paths[0]).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
                 };
-                self.say("Creando imagen ISO…");
+                self.say(t!("Creando imagen ISO…", "Creating ISO image…"));
                 thread::spawn(move || match mount::create_iso(&paths, &folder) {
                     Ok(iso) => {
                         let name = Path::new(&iso).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(iso);
-                        app.send(Event::Mounted { drive: None, note: format!("Imagen creada: {name}") });
+                        app.send(Event::Mounted { drive: None, note: tf!("Imagen creada: {name}", "Image created: {name}", name = name) });
                     }
                     Err(problem) => app.send(Event::Opened { problem: Some(problem) }),
                 });
@@ -2343,7 +2344,7 @@ impl Ui {
                 thread::spawn(move || {
                     // Con "." y la carpeta aparte, ningún nombre raro se interpreta como argumento.
                     if !execute("wt.exe", "-d .", &folder) && !execute("powershell.exe", "", &folder) {
-                        app.send(Event::Opened { problem: Some("No se pudo abrir la terminal") });
+                        app.send(Event::Opened { problem: Some(t!("No se pudo abrir la terminal", "Couldn't open the terminal")) });
                     }
                 });
             }
@@ -2352,7 +2353,7 @@ impl Ui {
                 self.updating.set(true);
                 self.update_buttons();
                 self.set_notice(Some(Notice::Working));
-                settings::status("Actualizando…", Action::Wait);
+                settings::status(t!("Actualizando…", "Updating…"), Action::Wait);
                 update::install(self.app);
             }
             LATER => {
@@ -2362,14 +2363,14 @@ impl Ui {
             SETTINGS => {
                 let newer = self.newer.borrow().clone();
                 let (text, action) = match newer {
-                    _ if self.updating.get() => ("Actualizando…".into(), Action::Wait),
-                    Some(version) => (format!("Disponible la versión {version}"), Action::Update),
-                    None => ("Explorador de archivos".into(), Action::Check),
+                    _ if self.updating.get() => (t!("Actualizando…", "Updating…").into(), Action::Wait),
+                    Some(version) => (tf!("Disponible la versión {version}", "Version {version} is available", version = version), Action::Update),
+                    None => (t!("Explorador de archivos", "File explorer").into(), Action::Check),
                 };
                 settings::open(self.window, &text, action);
             }
             CHECK_UPDATE => {
-                settings::status("Buscando…", Action::Wait);
+                settings::status(t!("Buscando…", "Searching…"), Action::Wait);
                 update::check(self.app, true);
             }
             _ => {}
@@ -2396,7 +2397,7 @@ impl Ui {
     /// Copia o mueve a una carpeta, con el motor propio o con el de Windows.
     fn transfer(&self, folder: String, paths: Vec<String>, cut: bool, then: impl FnOnce() + Send + 'static) {
         let (app, window, fast) = (self.app, self.window as isize, settings::fast_copy());
-        let what = if cut { "mover" } else { "copiar" };
+        let what = if cut { t!("mover", "move") } else { t!("copiar", "copy") };
         // Fuera de la ventana: el disco puede estar dormido.
         undo::apart(move || match if fast { copier::take(&folder, &paths, cut) } else { Ok(None) } {
             Ok(Some(id)) => {
@@ -2427,32 +2428,33 @@ impl Ui {
         let Some(Undo { what, deed }) = self.undo.borrow_mut().pop() else { return };
         let held = self.release_viewed();
         let (app, window) = (self.app, self.window as isize);
-        self.say(&format!("Deshaciendo {what}…"));
+        self.say(&tf!("Deshaciendo {what}…", "Undoing {what}…", what = what));
         undo::apart(move || {
             if held {
                 // Que el visor suelte el archivo.
                 thread::sleep(std::time::Duration::from_millis(300));
             }
-            let nothing = || format!("No se puede deshacer {what}: ya no está donde se dejó");
+            let nothing = || tf!("No se puede deshacer {what}: ya no está donde se dejó", "Can't undo {what}: it's no longer where it was left", what = what);
             let steps = match &deed {
                 Deed::Steps(steps) => steps.clone(),
                 Deed::Names(items, names) => {
-                    let text = if rename::back(items, names) { format!("Deshecho: {what}") } else { "No se pudo: no ha cambiado ningún nombre".into() };
+                    let text = if rename::back(items, names) { tf!("Deshecho: {what}", "Undone: {what}", what = what) } else { t!("No se pudo: no ha cambiado ningún nombre", "It didn't work: no names were changed").into() };
                     return app.send(Event::Undone { text, again: None });
                 }
                 Deed::Job(id) => match copy::jobs_folder().map(|f| copy::trace(&f, id)) {
                     Some(copy::Trace::Done(steps)) => steps,
                     Some(copy::Trace::Running) => {
-                        return app.send(Event::Undone { text: "Aún no ha terminado: cancélalo en la ventana de copias".into(), again: Some(Undo { what, deed }) });
+                        return app.send(Event::Undone { text: t!("Aún no ha terminado: cancélalo en la ventana de copias", "It hasn't finished yet: cancel it in the copies window").into(), again: Some(Undo { what, deed }) });
                     }
                     _ => return app.send(Event::Undone { text: nothing(), again: None }),
                 },
             };
             let (text, again) = match undo::undo(window, &steps) {
-                undo::Outcome::Done(0) => (format!("Deshecho: {what}"), None),
-                undo::Outcome::Done(missing) => (format!("Deshecho: {what}. {} ya no estaba{} donde se dejó", thousands(missing), if missing == 1 { "" } else { "n" }), None),
+                undo::Outcome::Done(0) => (tf!("Deshecho: {what}", "Undone: {what}", what = what), None),
+                undo::Outcome::Done(1) => (tf!("Deshecho: {what}. 1 ya no estaba donde se dejó", "Undone: {what}. 1 wasn't where it was left", what = what), None),
+                undo::Outcome::Done(missing) => (tf!("Deshecho: {what}. {missing} ya no estaban donde se dejaron", "Undone: {what}. {missing} weren't where they were left", what = what, missing = thousands(missing)), None),
                 undo::Outcome::Nothing => (nothing(), None),
-                undo::Outcome::Stopped => (format!("No se ha deshecho del todo: {what}"), Some(Undo { what, deed })),
+                undo::Outcome::Stopped => (tf!("No se ha deshecho del todo: {what}", "Not completely undone: {what}", what = what), Some(Undo { what, deed })),
             };
             app.send(Event::Undone { text, again });
         });
@@ -2468,13 +2470,13 @@ impl Ui {
                 let part = CreatePopupMenu();
                 let now = filter::value(&text, key);
                 let mut any = false;
-                for (label, value) in [("Cualquiera", "")].iter().chain(choices) {
-                    let on = now.map_or(value.is_empty(), |n| n == *value);
+                for (label, value) in [(Text("Cualquiera", "Any"), Text("", ""))].iter().chain(choices) {
+                    let on = now.map_or(value.is_empty(), |n| n == value.0 || n == value.1);
                     any |= on && !value.is_empty();
                     AppendMenuW(part, MF_STRING | if on { MF_CHECKED } else { 0 }, id, wide(label).as_ptr());
                     id += 1;
                 }
-                AppendMenuW(menu, MF_POPUP | if any { MF_CHECKED } else { 0 }, part as usize, wide(title).as_ptr());
+                AppendMenuW(menu, MF_POPUP | if any { MF_CHECKED } else { 0 }, part as usize, wide(&title).as_ptr());
             }
             let mut r: RECT = zeroed();
             GetWindowRect(self.button(FILTER), &mut r);
@@ -2490,7 +2492,7 @@ impl Ui {
         let mut left = chosen;
         for (_, key, choices) in filter::MENU {
             if left > 0 && left <= choices.len() + 1 {
-                let value = if left == 1 { "" } else { choices[left - 2].1 };
+                let value = if left == 1 { "" } else { choices[left - 2].1.get() };
                 let text = filter::with(&text_in(self.search), key, value);
                 unsafe {
                     SetWindowTextW(self.search, wide(&text).as_ptr());
@@ -2539,7 +2541,7 @@ impl Ui {
             return self.search_again();
         }
         let (app, window) = (self.app, self.window as isize);
-        undo::apart(move || app.send(Event::Did(Undo::of("eliminar", undo::recycle(window, &paths).1))));
+        undo::apart(move || app.send(Event::Did(Undo::of(t!("eliminar", "delete"), undo::recycle(window, &paths).1))));
     }
 
     /// Suelta el archivo si un visor lo tiene abierto. Devuelve si hay que darle un momento.
@@ -2575,8 +2577,8 @@ impl Ui {
                 let next = self.neighbour();
                 self.preview.show(row, next);
             }
-            None if self.selected().is_empty() => self.preview.clear("Elige un archivo para verlo"),
-            None => self.preview.clear("Hay varios elegidos: elige uno para verlo"),
+            None if self.selected().is_empty() => self.preview.clear(t!("Elige un archivo para verlo", "Select a file to see it")),
+            None => self.preview.clear(t!("Hay varios elegidos: elige uno para verlo", "Several files are selected: select one to see it")),
         }
     }
 
@@ -2659,7 +2661,7 @@ impl Ui {
             return self.navigate(if inside { Place::Sizes(path.clone()) } else { Place::of(path) }, Move::New, None);
         }
         if targets.len() > 15 {
-            return self.say("Son demasiados para abrirlos a la vez: elige 15 como mucho");
+            return self.say(t!("Son demasiados para abrirlos a la vez: elige 15 como mucho", "Too many to open at once: select 15 at most"));
         }
         let app = self.app;
         // Fuera del hilo de la ventana: un disco dormido puede tardar segundos en responder.
@@ -2667,12 +2669,12 @@ impl Ui {
             unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
             for (path, dir) in targets {
                 let problem = if std::fs::symlink_metadata(&path).is_err() {
-                    Some("Ese archivo ya no está ahí")
+                    Some(t!("Ese archivo ya no está ahí", "That file is no longer there"))
                 } else if dir {
-                    new_window(&path).err().map(|_| "No se pudo abrir otra ventana")
+                    new_window(&path).err().map(|_| t!("No se pudo abrir otra ventana", "Couldn't open another window"))
                 } else {
                     let folder = Path::new(&path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-                    (!execute(&path, "", &folder)).then_some("Windows no pudo abrirlo")
+                    (!execute(&path, "", &folder)).then_some(t!("Windows no pudo abrirlo", "Windows couldn't open it"))
                 };
                 app.send(Event::Opened { problem });
             }
@@ -2698,11 +2700,11 @@ impl Ui {
         let tasks = self.tasks.take();
         for (row, name) in tasks {
             if name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
-                self.say("Un nombre no puede llevar ninguno de estos caracteres:  \\ / : * ? \" < > |");
+                self.say(t!("Un nombre no puede llevar ninguno de estos caracteres:  \\ / : * ? \" < > |", "A name can't contain any of these characters:  \\ / : * ? \" < > |"));
                 continue;
             }
             let (done, steps) = undo::rename(self.window as isize, &row.path(), &name);
-            Undo::of("cambiar el nombre", steps).into_iter().for_each(|u| self.did(u));
+            Undo::of(t!("cambiar el nombre", "rename"), steps).into_iter().for_each(|u| self.did(u));
             if done && self.now() != Place::Computer {
                 self.search_again();
                 if matches!(self.now(), Place::Folder(_)) {
@@ -2726,7 +2728,7 @@ impl Ui {
                 SendMessageW(self.tree, TVM_HITTEST, 0, &mut hit as *mut _ as isize);
                 let path = self.nodes.borrow().iter().flatten().find(|n| n.item == hit.hItem && hit.hItem != 0).map(|n| n.path.clone());
                 let Some(path) = path.filter(|p| !p.is_empty()) else { return };
-                let mut extras = vec![(OPEN_TAB, "Abrir en otra pestaña"), (SIZES, "Ver qué ocupa espacio"), (TWINS, "Buscar duplicados")];
+                let mut extras = vec![(OPEN_TAB, t!("Abrir en otra pestaña", "Open in another tab")), (SIZES, t!("Ver qué ocupa espacio", "See what takes up space")), (TWINS, t!("Buscar duplicados", "Find duplicates"))];
                 extras.extend(self.pin_text(&path).map(|text| (PIN, text)));
                 match shell::popup(self.window as isize, std::slice::from_ref(&path), point.x, point.y, shift, &["open", OWN_VERB], &extras) {
                     Chosen::Verb(_) => self.navigate(Place::of(&path), Move::New, None),
@@ -2736,7 +2738,7 @@ impl Ui {
                     // Una favorita que ya no existe también se tiene que poder quitar.
                     Chosen::Missing if self.pinned(&path) == Some(true) => {
                         let menu = CreatePopupMenu();
-                        AppendMenuW(menu, MF_STRING, PIN, w!("Quitar de favoritos"));
+                        AppendMenuW(menu, MF_STRING, PIN, tw!("Quitar de favoritos", "Remove from favorites"));
                         if TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, self.window, null()) as usize == PIN {
                             self.turn_pin(&path);
                         }
@@ -2776,21 +2778,21 @@ impl Ui {
             let one_eject = self.now() == Place::Computer && matches!(rows.as_slice(), [one] if one.dir && mount::can_eject(&one.path()));
             let pin = if one_folder { self.pin_text(&paths[0]) } else { None };
             let extras: Vec<(usize, &str)> = [
-                (one_image && !image_mounted, MOUNT, "Montar"),
-                (image_mounted, UNMOUNT, "Desmontar"),
-                (one_eject, EJECT, "Expulsar"),
-                (self.allowed(UNPACK), UNPACK, "Extraer aquí"),
-                (self.allowed(UNPACK_TO), UNPACK_TO, "Extraer en…"),
-                (self.allowed(PACK), PACK, "Comprimir en ZIP"),
-                (self.allowed(MAKE_ISO), MAKE_ISO, "Crear imagen ISO"),
-                (one_folder, OPEN_TAB, "Abrir en otra pestaña"),
+                (one_image && !image_mounted, MOUNT, t!("Montar", "Mount")),
+                (image_mounted, UNMOUNT, t!("Desmontar", "Unmount")),
+                (one_eject, EJECT, t!("Expulsar", "Eject")),
+                (self.allowed(UNPACK), UNPACK, t!("Extraer aquí", "Extract here")),
+                (self.allowed(UNPACK_TO), UNPACK_TO, t!("Extraer en…", "Extract to…")),
+                (self.allowed(PACK), PACK, t!("Comprimir en ZIP", "Compress to ZIP")),
+                (self.allowed(MAKE_ISO), MAKE_ISO, t!("Crear imagen ISO", "Create ISO image")),
+                (one_folder, OPEN_TAB, t!("Abrir en otra pestaña", "Open in another tab")),
                 (pin.is_some(), PIN, pin.unwrap_or_default()),
-                (one_folder, SIZES, "Ver qué ocupa espacio"),
-                (one_folder, TWINS, "Buscar duplicados"),
-                (self.allowed(PICK_COPIES), PICK_COPIES, "Elegir las copias"),
-                (rows.len() > 1 && self.now() != Place::Computer, RENAME_MANY, "Cambiar nombre a varios…"),
-                (self.allowed(COPY_ACROSS), COPY_ACROSS, "Copiar al otro lado"),
-                (self.allowed(MOVE_ACROSS), MOVE_ACROSS, "Mover al otro lado"),
+                (one_folder, SIZES, t!("Ver qué ocupa espacio", "See what takes up space")),
+                (one_folder, TWINS, t!("Buscar duplicados", "Find duplicates")),
+                (self.allowed(PICK_COPIES), PICK_COPIES, t!("Elegir las copias", "Select the copies")),
+                (rows.len() > 1 && self.now() != Place::Computer, RENAME_MANY, t!("Cambiar nombre a varios…", "Rename several…")),
+                (self.allowed(COPY_ACROSS), COPY_ACROSS, t!("Copiar al otro lado", "Copy to the other side")),
+                (self.allowed(MOVE_ACROSS), MOVE_ACROSS, t!("Mover al otro lado", "Move to the other side")),
             ]
             .into_iter()
             .filter(|e| e.0)
@@ -2810,21 +2812,21 @@ impl Ui {
     unsafe fn background_menu(&self, at: POINT) {
         unsafe {
             let menu = CreatePopupMenu();
-            let undo = self.undo.borrow().last().map_or("Deshacer\tCtrl+Z".into(), |u| format!("Deshacer {}\tCtrl+Z", u.what));
+            let undo = self.undo.borrow().last().map_or(t!("Deshacer\tCtrl+Z", "Undo\tCtrl+Z").into(), |u| tf!("Deshacer {what}\tCtrl+Z", "Undo {what}\tCtrl+Z", what = u.what));
             let entries = [
-                (NEW_FOLDER, "Nueva carpeta\tCtrl+Mayús+N"),
-                (PASTE, "Pegar\tCtrl+V"),
+                (NEW_FOLDER, t!("Nueva carpeta\tCtrl+Mayús+N", "New folder\tCtrl+Shift+N")),
+                (PASTE, t!("Pegar\tCtrl+V", "Paste\tCtrl+V")),
                 (UNDO, &undo),
                 (0, ""),
-                (REFRESH, "Actualizar\tF5"),
-                (TERMINAL, "Abrir terminal aquí"),
+                (REFRESH, t!("Actualizar\tF5", "Refresh\tF5")),
+                (TERMINAL, t!("Abrir terminal aquí", "Open terminal here")),
                 (0, ""),
-                (SIZES, "Ver qué ocupa espacio"),
-                (TWINS, "Buscar duplicados"),
+                (SIZES, t!("Ver qué ocupa espacio", "See what takes up space")),
+                (TWINS, t!("Buscar duplicados", "Find duplicates")),
                 (0, ""),
-                (PROPERTIES, "Propiedades\tAlt+Entrar"),
+                (PROPERTIES, t!("Propiedades\tAlt+Entrar", "Properties\tAlt+Enter")),
                 (0, ""),
-                (SETTINGS, "Ajustes de Rastro\tCtrl+,"),
+                (SETTINGS, t!("Ajustes de Rastro\tCtrl+,", "Rastro settings\tCtrl+,")),
             ];
             for (id, text) in entries {
                 let grey = if id == 0 || self.allowed(id) { 0 } else { MF_GRAYED };
@@ -2971,12 +2973,12 @@ impl Ui {
 impl Ui {
     fn fill_tree(&self) {
         let known: [(&str, &GUID); 6] = [
-            ("Escritorio", &FOLDERID_Desktop),
-            ("Descargas", &FOLDERID_Downloads),
-            ("Documentos", &FOLDERID_Documents),
-            ("Imágenes", &FOLDERID_Pictures),
-            ("Música", &FOLDERID_Music),
-            ("Vídeos", &FOLDERID_Videos),
+            (t!("Escritorio", "Desktop"), &FOLDERID_Desktop),
+            (t!("Descargas", "Downloads"), &FOLDERID_Downloads),
+            (t!("Documentos", "Documents"), &FOLDERID_Documents),
+            (t!("Imágenes", "Pictures"), &FOLDERID_Pictures),
+            (t!("Música", "Music"), &FOLDERID_Music),
+            (t!("Vídeos", "Videos"), &FOLDERID_Videos),
         ];
         // Por su identidad y no por su ruta: si no, a veces sale como una carpeta corriente.
         if let (Some(path), Some(icon)) = (known_folder(&FOLDERID_Desktop), desktop_icon()) {
@@ -2990,7 +2992,7 @@ impl Ui {
         for path in settings::favorites() {
             self.add_favorite(path);
         }
-        let computer = self.add_node(None, "Este equipo", String::new(), true);
+        let computer = self.add_node(None, t!("Este equipo", "This PC"), String::new(), true);
         self.computer.set(computer);
         self.app.branch(computer as isize, String::new());
         self.tree_icons();
@@ -3021,8 +3023,8 @@ impl Ui {
     fn pin_text(&self, path: &str) -> Option<&'static str> {
         match self.pinned(path) {
             _ if path.len() <= 3 => None,
-            None => Some("Añadir a favoritos"),
-            Some(true) => Some("Quitar de favoritos"),
+            None => Some(t!("Añadir a favoritos", "Add to favorites")),
+            Some(true) => Some(t!("Quitar de favoritos", "Remove from favorites")),
             Some(false) => None,
         }
     }
@@ -3034,7 +3036,7 @@ impl Ui {
             Some(false) => return,
         };
         if !settings::set_favorite(path, on) {
-            return self.say("No se pudo guardar el cambio");
+            return self.say(t!("No se pudo guardar el cambio", "Couldn't save the change"));
         }
         if on {
             self.add_favorite(path.to_owned());
@@ -3450,10 +3452,10 @@ impl Ui {
                     return CDRF_DODEFAULT as LRESULT;
                 }
                 let text = match self.now() {
-                    Place::Search { .. } if self.app.status().phase == Phase::Reading => "Buscando…",
-                    Place::Search { .. } => "Ningún nombre contiene esas palabras.",
-                    Place::Twins(_) => "No hay archivos repetidos de más de 10 KB.",
-                    _ => "Esta carpeta está vacía.",
+                    Place::Search { .. } if self.app.status().phase == Phase::Reading => t!("Buscando…", "Searching…"),
+                    Place::Search { .. } => t!("Ningún nombre contiene esas palabras.", "No name contains those words."),
+                    Place::Twins(_) => t!("No hay archivos repetidos de más de 10 KB.", "There are no duplicate files over 10 KB."),
+                    _ => t!("Esta carpeta está vacía.", "This folder is empty."),
                 };
                 let mut area: RECT = unsafe { zeroed() };
                 unsafe { GetClientRect(self.list, &mut area) };
@@ -3922,7 +3924,7 @@ fn execute(file: &str, arguments: &str, folder: &str) -> bool {
 pub fn renamed(change: Option<(Vec<rename::Item>, Vec<String>)>) {
     let Some(ui) = ui() else { return };
     match change {
-        Some((items, names)) => ui.did(Undo { what: "cambiar los nombres", deed: Deed::Names(items, names) }),
+        Some((items, names)) => ui.did(Undo { what: t!("cambiar los nombres", "rename"), deed: Deed::Names(items, names) }),
         None => {
             ui.undo.borrow_mut().pop_if(|u| matches!(u.deed, Deed::Names(..)));
         }

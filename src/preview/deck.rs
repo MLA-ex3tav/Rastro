@@ -111,7 +111,7 @@ fn share(line: &RECT, x: i32) -> f64 {
 
 /// 1×, 1,25×…
 fn speed(rate: f32) -> String {
-    format!("{rate}×").replace('.', ",")
+    format!("{rate}×").replace('.', crate::lang::decimal())
 }
 
 impl View {
@@ -415,17 +415,17 @@ impl View {
         let deck = &self.deck;
         Some(match deck.held.get().or(deck.hot.get()).filter(|_| self.is_media())? {
             Picture | Line => return None,
-            Play if deck.playing.get() => "Pausar (Espacio)".into(),
-            Play => "Reproducir (Espacio)".into(),
-            Back => "10 segundos atrás".into(),
-            Forward => "30 segundos adelante".into(),
-            Speaker if deck.muted.get() || deck.volume.get() == 0.0 => "Quitar el silencio (M)".into(),
-            Speaker => "Silenciar (M)".into(),
-            Level => format!("Volumen: {} %", (deck.volume.get() * 100.0).round()),
-            Speed => "Velocidad".into(),
-            Repeat if deck.repeat.get() => "No repetir".into(),
-            Repeat => "Repetir".into(),
-            Large => "Ver en grande o en el panel (F)".into(),
+            Play if deck.playing.get() => t!("Pausar (Espacio)", "Pause (Space)").into(),
+            Play => t!("Reproducir (Espacio)", "Play (Space)").into(),
+            Back => t!("10 segundos atrás", "Back 10 seconds").into(),
+            Forward => t!("30 segundos adelante", "Forward 30 seconds").into(),
+            Speaker if deck.muted.get() || deck.volume.get() == 0.0 => t!("Quitar el silencio (M)", "Unmute (M)").into(),
+            Speaker => t!("Silenciar (M)", "Mute (M)").into(),
+            Level => tf!("Volumen: {percent} %", "Volume: {percent}%", percent = (deck.volume.get() * 100.0).round()),
+            Speed => t!("Velocidad", "Speed").into(),
+            Repeat if deck.repeat.get() => t!("No repetir", "Don't repeat").into(),
+            Repeat => t!("Repetir", "Repeat").into(),
+            Large => t!("Ver en grande o en el panel (F)", "Large view or panel (F)").into(),
         })
     }
 

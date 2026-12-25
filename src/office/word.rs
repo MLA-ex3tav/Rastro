@@ -110,9 +110,9 @@ pub fn read(package: &mut Package) -> Option<Document> {
     });
     let count = flow.pages.len();
     let summary = match count {
-        n if n > PAGES => format!("primeras {PAGES} páginas"),
-        1 => "1 página".into(),
-        n => format!("unas {n} páginas"),
+        n if n > PAGES => tf!("primeras {PAGES} páginas", "first {PAGES} pages", PAGES = PAGES),
+        1 => t!("1 página", "1 page").into(),
+        n => tf!("unas {n} páginas", "about {n} pages", n = n),
     };
     Some(Document { pages: flow.pages, images: std::mem::take(&mut reader.package.images), summary, natural: false })
 }

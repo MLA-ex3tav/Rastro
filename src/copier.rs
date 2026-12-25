@@ -30,6 +30,7 @@ use windows_sys::{
 };
 
 use crate::{
+    lang::Text,
     copy::{self, Disk, Job, Order, Phase, Policy, Task},
     folder::wide,
     shell,
@@ -39,7 +40,7 @@ use crate::{
 
 pub const CLASS: &str = "RastroCopias";
 /// Donde se deja la lista de lo que no salió, en la carpeta temporal.
-pub const FAILED_LIST: &str = "Rastro - lo que no salió.txt";
+pub const FAILED_LISTS: Text = Text("Rastro - lo que no salió.txt", "Rastro - what went wrong.txt");
 /// Hay encargos nuevos en la carpeta.
 const WM_LOOK: u32 = WM_APP;
 /// Una copia ha cambiado de estado.
@@ -129,7 +130,7 @@ pub fn take(to: &str, sources: &[String], cut: bool) -> Result<Option<String>, &
     }
     let order = Order::new(to, sources, cut, crate::settings::verify())?;
     unsafe { AllowSetForegroundWindow(ASFW_ANY) };
-    send(&order).map(|()| Some(order.id)).map_err(|_| "No se pudo empezar la copia")
+    send(&order).map(|()| Some(order.id)).map_err(|_| t!("No se pudo empezar la copia", "Couldn't start the copy"))
 }
 
 /// Extrae un archivo comprimido en su misma carpeta.
@@ -148,10 +149,10 @@ pub fn pack(sources: &[String], folder: &str) -> Result<String, &'static str> {
 
 fn hire(order: Order, folder: Option<&std::path::Path>) -> Result<String, &'static str> {
     if !folder.is_some_and(|f| copy::can_write(&copy::long(&f.to_string_lossy()))) {
-        return Err("Windows no te deja guardar nada en esta carpeta");
+        return Err(t!("Windows no te deja guardar nada en esta carpeta", "Windows doesn't let you save anything in this folder"));
     }
     unsafe { AllowSetForegroundWindow(ASFW_ANY) };
-    send(&order).map(|()| order.id).map_err(|_| "No se pudo empezar")
+    send(&order).map(|()| order.id).map_err(|_| t!("No se pudo empezar", "Couldn't start"))
 }
 
 fn launch(pending: bool) -> std::io::Result<()> {
@@ -222,7 +223,7 @@ unsafe fn open(folder: PathBuf, pending: bool) -> Vec<String> {
             ..zeroed()
         };
         RegisterClassExW(&class);
-        let window = CreateWindowExW(0, class.lpszClassName, w!("Copias"), STYLE, 0, 0, 100, 100, null_mut(), null_mut(), instance, null());
+        let window = CreateWindowExW(0, class.lpszClassName, tw!("Copias", "Copies"), STYLE, 0, 0, 100, 100, null_mut(), null_mut(), instance, null());
         if window.is_null() {
             return vec![];
         }
@@ -266,11 +267,11 @@ const STYLE: u32 = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
 fn time_left(seconds: f64) -> String {
     let seconds = seconds.ceil() as u64;
     match seconds {
-        0..5 => "quedan unos segundos".into(),
-        5..60 => format!("quedan {} s", seconds.next_multiple_of(5)),
-        60..90 => "queda 1 min".into(),
-        90..3600 => format!("quedan {} min", (seconds + 30) / 60),
-        _ => format!("quedan {} h {} min", seconds / 3600, seconds % 3600 / 60),
+        0..5 => t!("quedan unos segundos", "a few seconds left").into(),
+        5..60 => tf!("quedan {seconds} s", "{seconds} s left", seconds = seconds.next_multiple_of(5)),
+        60..90 => t!("queda 1 min", "1 min left").into(),
+        90..3600 => tf!("quedan {minutes} min", "{minutes} min left", minutes = (seconds + 30) / 60),
+        _ => tf!("quedan {hours} h {minutes} min", "{hours} h {minutes} min left", hours = seconds / 3600, minutes = seconds % 3600 / 60),
     }
 }
 
@@ -283,40 +284,40 @@ impl Work {
         let (total, done) = (job.files.load(Relaxed), job.files_done.load(Relaxed));
         let what = match order.from.as_slice() {
             [(path, _)] if total <= 1 || !self.begun.get() => format!("«{}»", std::path::Path::new(path).file_name().unwrap_or_default().to_string_lossy()),
-            many if total == 0 => format!("{} elementos", thousands(many.len())),
-            _ => format!("{} archivos", thousands(total)),
+            many if total == 0 => tf!("{many} elementos", "{many} items", many = thousands(many.len())),
+            _ => tf!("{total} archivos", "{total} files", total = thousands(total)),
         };
         let title = match order.task {
-            Task::Unpack => format!("Extrayendo {what}"),
-            Task::Pack => format!("Comprimiendo {what} en «{target}»"),
-            Task::Copy if order.cut => format!("Moviendo {what} a «{target}»"),
-            Task::Copy => format!("Copiando {what} a «{target}»"),
+            Task::Unpack => tf!("Extrayendo {what}", "Extracting {what}", what = what),
+            Task::Pack => tf!("Comprimiendo {what} en «{target}»", "Compressing {what} in “{target}”", what = what, target = target),
+            Task::Copy if order.cut => tf!("Moviendo {what} a «{target}»", "Moving {what} to “{target}”", what = what, target = target),
+            Task::Copy => tf!("Copiando {what} a «{target}»", "Copying {what} to “{target}”", what = what, target = target),
         };
         let (bytes, bytes_done) = (job.bytes.load(Relaxed), job.bytes_done.load(Relaxed));
         let part = if bytes == 0 { 0.0 } else { (bytes_done as f64 / bytes as f64).min(1.0) };
         let percent = format!("{} %", (part * 100.0) as u32);
         if self.parked.get() {
-            return Face { title, detail: "Se quedó a medias la última vez".into(), bar: None, buttons: vec![(Act::Go, "Reanudar")] };
+            return Face { title, detail: t!("Se quedó a medias la última vez", "Left unfinished last time").into(), bar: None, buttons: vec![(Act::Go, t!("Reanudar", "Resume"))] };
         }
         if !self.begun.get() {
-            return Face { title, detail: "En espera: hay otro trabajo usando el mismo disco".into(), bar: None, buttons: vec![] };
+            return Face { title, detail: t!("En espera: hay otro trabajo usando el mismo disco", "Waiting: another job is using the same drive").into(), bar: None, buttons: vec![] };
         }
         match phase {
-            Phase::Looking => Face { title, detail: format!("Preparando… {} archivos", thousands(total)), bar: Some((0.0, false)), buttons: vec![] },
+            Phase::Looking => Face { title, detail: tf!("Preparando… {total} archivos", "Preparing… {total} files", total = thousands(total)), bar: Some((0.0, false)), buttons: vec![] },
             Phase::Asking { same_name, alike } => {
-                let title = if same_name == 1 { format!("Ya hay un archivo con ese nombre en «{target}»") } else { format!("{} archivos ya existen en «{target}»", thousands(same_name)) };
+                let title = if same_name == 1 { tf!("Ya hay un archivo con ese nombre en «{target}»", "There is already a file with that name in “{target}”", target = target) } else { tf!("{same_name} archivos ya existen en «{target}»", "{same_name} files already exist in “{target}”", same_name = thousands(same_name), target = target) };
                 let detail = match alike {
-                    0 => "¿Qué hago con lo que ya existe?".into(),
-                    _ if alike == same_name => "Mismo tamaño y fecha: parecen iguales. ¿Qué hago?".into(),
-                    1 => "Uno tiene el mismo tamaño y fecha. ¿Qué hago con lo que ya existe?".into(),
-                    _ => format!("{} tienen el mismo tamaño y fecha. ¿Qué hago con lo que ya existe?", thousands(alike)),
+                    0 => t!("¿Qué hago con lo que ya existe?", "What should happen to what's already there?").into(),
+                    _ if alike == same_name => t!("Mismo tamaño y fecha: parecen iguales. ¿Qué hago?", "Same size and date: they look identical. What now?").into(),
+                    1 => t!("Uno tiene el mismo tamaño y fecha. ¿Qué hago con lo que ya existe?", "One has the same size and date. What should happen to what's already there?").into(),
+                    _ => tf!("{alike} tienen el mismo tamaño y fecha. ¿Qué hago con lo que ya existe?", "{alike} have the same size and date. What should happen to what's already there?", alike = thousands(alike)),
                 };
                 let settle = |policy, text| (Act::Settle(policy), text);
-                let buttons = vec![settle(Policy::Replace, "Reemplazar"), settle(Policy::Newer, "Si es más nuevo"), settle(Policy::Skip, "Saltar"), settle(Policy::Both, "Dejar los dos")];
+                let buttons = vec![settle(Policy::Replace, t!("Reemplazar", "Replace")), settle(Policy::Newer, t!("Si es más nuevo", "If newer")), settle(Policy::Skip, t!("Saltar", "Skip")), settle(Policy::Both, t!("Dejar los dos", "Keep both"))];
                 Face { title, detail, bar: None, buttons }
             }
-            Phase::Halted(reason) => Face { title, detail: reason, bar: Some((part, true)), buttons: vec![(Act::Retry, "Reintentar")] },
-            Phase::Copying if job.paused() => Face { title, detail: format!("En pausa · {percent}"), bar: Some((part, true)), buttons: vec![(Act::Go, "Reanudar")] },
+            Phase::Halted(reason) => Face { title, detail: reason, bar: Some((part, true)), buttons: vec![(Act::Retry, t!("Reintentar", "Try again"))] },
+            Phase::Copying if job.paused() => Face { title, detail: tf!("En pausa · {percent}", "Paused · {percent}", percent = percent), bar: Some((part, true)), buttons: vec![(Act::Go, t!("Reanudar", "Resume"))] },
             Phase::Copying => {
                 let samples = self.samples.borrow();
                 let mut detail = percent;
@@ -330,25 +331,29 @@ impl Work {
                     }
                 }
                 if total > 1 {
-                    detail += &format!(" · {} de {}", thousands(done), thousands(total));
+                    detail += &tf!(" · {done} de {total}", " · {done} of {total}", done = thousands(done), total = thousands(total));
                 }
                 if order.task == Task::Unpack && done > 1 {
-                    detail += &format!(" · {} archivos", thousands(done));
+                    detail += &tf!(" · {done} archivos", " · {done} files", done = thousands(done));
                 }
-                Face { title, detail, bar: Some((part, false)), buttons: vec![(Act::Pause, "Pausar")] }
+                Face { title, detail, bar: Some((part, false)), buttons: vec![(Act::Pause, t!("Pausar", "Pause"))] }
             }
-            Phase::Deleting => Face { title, detail: "Copiado. Quitando los originales…".into(), bar: Some((1.0, false)), buttons: vec![] },
+            Phase::Deleting => Face { title, detail: t!("Copiado. Quitando los originales…", "Copied. Removing the originals…").into(), bar: Some((1.0, false)), buttons: vec![] },
             Phase::Done | Phase::Stopped => {
                 let failures = job.failures.lock().unwrap();
-                let what = match order.task {
-                    Task::Unpack => ("se extrajo", "se extrajeron"),
-                    Task::Pack => ("se comprimió", "se comprimieron"),
-                    Task::Copy if order.cut => ("se movió", "se movieron"),
-                    Task::Copy => ("se copió", "se copiaron"),
+                let (one, n) = (failures.len() == 1, thousands(failures.len()));
+                let title = match order.task {
+                    Task::Unpack if one => t!("Un elemento no se extrajo bien", "One item wasn't extracted properly").into(),
+                    Task::Unpack => tf!("{n} elementos no se extrajeron bien", "{n} items weren't extracted properly", n = n),
+                    Task::Pack if one => t!("Un elemento no se comprimió bien", "One item wasn't compressed properly").into(),
+                    Task::Pack => tf!("{n} elementos no se comprimieron bien", "{n} items weren't compressed properly", n = n),
+                    Task::Copy if order.cut && one => t!("Un elemento no se movió bien", "One item wasn't moved properly").into(),
+                    Task::Copy if order.cut => tf!("{n} elementos no se movieron bien", "{n} items weren't moved properly", n = n),
+                    Task::Copy if one => t!("Un elemento no se copió bien", "One item wasn't copied properly").into(),
+                    Task::Copy => tf!("{n} elementos no se copiaron bien", "{n} items weren't copied properly", n = n),
                 };
-                let title = if failures.len() == 1 { format!("Un elemento no {} bien", what.0) } else { format!("{} elementos no {} bien", thousands(failures.len()), what.1) };
                 let detail = failures.first().map(|(path, reason)| format!("{}: {reason}", std::path::Path::new(path).file_name().unwrap_or_default().to_string_lossy())).unwrap_or_default();
-                Face { title, detail, bar: None, buttons: vec![(Act::List, "Ver la lista")] }
+                Face { title, detail, bar: None, buttons: vec![(Act::List, t!("Ver la lista", "View list"))] }
             }
         }
     }
@@ -449,7 +454,7 @@ impl Copier {
             for (slot, (act, text)) in face.buttons.iter().enumerate() {
                 acts[row * SLOTS + slot] = Some((*act, *text));
             }
-            acts[row * SLOTS + SLOTS - 1] = Some((Act::Cancel, if matches!(*work.job.phase.lock().unwrap(), Phase::Done) { "Quitar" } else { "Cancelar" }));
+            acts[row * SLOTS + SLOTS - 1] = Some((Act::Cancel, if matches!(*work.job.phase.lock().unwrap(), Phase::Done) { t!("Quitar", "Dismiss") } else { t!("Cancelar", "Cancel") }));
         }
         unsafe {
             for (i, act) in acts.iter().enumerate() {
@@ -480,7 +485,7 @@ impl Copier {
         }
         let sum = |of: fn(&Work) -> u64| works.iter().map(of).sum::<u64>();
         let (total, done) = (sum(|w| w.job.bytes.load(Relaxed)), sum(|w| w.job.bytes_done.load(Relaxed)));
-        let title = if total > 0 { format!("{} % · Copias", (done.min(total) as f64 / total as f64 * 100.0) as u32) } else { "Copias".into() };
+        let title = if total > 0 { tf!("{percent} % · Copias", "{percent}% · Copies", percent = (done.min(total) as f64 / total as f64 * 100.0) as u32) } else { t!("Copias", "Copies").into() };
         unsafe { SetWindowTextW(self.window, wide(&title).as_ptr()) };
         if let Some(bar) = &self.taskbar {
             let window = windows::Win32::Foundation::HWND(self.window as _);
@@ -543,7 +548,7 @@ impl Copier {
     /// Lo que no salió, en un texto que se abre con el programa de siempre.
     fn list(&self, job: &Job) {
         let text: String = job.failures.lock().unwrap().iter().map(|(path, reason)| format!("{path}\r\n    {reason}\r\n")).collect();
-        let path = std::env::temp_dir().join(FAILED_LIST);
+        let path = std::env::temp_dir().join(FAILED_LISTS.get());
         if std::fs::write(&path, format!("\u{FEFF}{text}")).is_ok() {
             unsafe { ShellExecuteW(self.window, w!("open"), wide(&path.to_string_lossy()).as_ptr(), null(), null(), SW_SHOWNORMAL) };
         }
@@ -634,7 +639,7 @@ impl Copier {
         }
         if works.len() > ROWS {
             let area = RECT { left: self.px(MARGIN), top: self.px(ROWS as i32 * ROW), right: all.right, bottom: all.bottom };
-            draw(dc, fonts.text, t.quiet, &format!("Y {} más en espera", works.len() - ROWS), area, DT_END_ELLIPSIS);
+            draw(dc, fonts.text, t.quiet, &tf!("Y {n} más en espera", "And {n} more waiting", n = works.len() - ROWS), area, DT_END_ELLIPSIS);
         }
     }
 
@@ -679,8 +684,8 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             }
             WM_CLOSE => {
                 let live = copier.works.borrow().iter().any(|w| w.begun.get() && !matches!(*w.job.phase.lock().unwrap(), Phase::Done | Phase::Stopped));
-                let text = w!("Se para aquí y podrás seguir la próxima vez que abras Rastro.\n\n¿Dejarla para luego?");
-                if !live || MessageBoxW(window, text, w!("Copias"), MB_OKCANCEL | MB_ICONQUESTION) == IDOK {
+                let text = tw!("Se para aquí y podrás seguir la próxima vez que abras Rastro.\n\n¿Dejarla para luego?", "It stops here and you can continue the next time you open Rastro.\n\nLeave it for later?");
+                if !live || MessageBoxW(window, text, tw!("Copias", "Copies"), MB_OKCANCEL | MB_ICONQUESTION) == IDOK {
                     copier.leave();
                     DestroyWindow(window);
                 }

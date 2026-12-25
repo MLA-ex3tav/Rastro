@@ -6,6 +6,7 @@ use roxmltree::Node;
 
 use super::{Links, Package, Palette, get, hex, kid, kids, link, number, on, parse};
 use crate::{
+    lang::{self, Text},
     document::{Area, Document, Item, Measure, Page, Shape, Style},
     style::{self, rgb},
 };
@@ -74,7 +75,7 @@ pub fn read(package: &mut Package) -> Option<Document> {
         fill_grid(&mut grid, xml.root_element(), &shared, &looks, old_dates);
         grids.push(grid);
     }
-    let summary = if total == 1 { "1 hoja".into() } else { format!("{total} hojas") };
+    let summary = if total == 1 { t!("1 hoja", "1 sheet").into() } else { tf!("{total} hojas", "{total} sheets", total = total) };
     Some(draw_grids(grids, &looks, summary))
 }
 
@@ -170,12 +171,12 @@ fn built_in(id: u32) -> &'static str {
         9 => "0%",
         10 => "0.00%",
         11 => "0.00E+00",
-        14 => "dd/mm/yyyy",
+        14 => t!("dd/mm/yyyy", "yyyy-mm-dd"),
         15 => "d-mmm-yy",
         16 => "d-mmm",
         17 => "mmm-yy",
         18..=21 => "h:mm:ss",
-        22 => "dd/mm/yyyy h:mm",
+        22 => t!("dd/mm/yyyy h:mm", "yyyy-mm-dd h:mm"),
         41 | 43 => "#,##0.00",
         42 | 44 => "#,##0.00",
         45 => "mm:ss",
@@ -305,23 +306,31 @@ fn shown(n: f64, format: &str, old_dates: bool) -> String {
     }
     if code.is_empty() || lower.contains("general") || code == "@" {
         let text = if n != 0.0 && !(1e-9..1e15).contains(&n.abs()) { format!("{n:E}") } else { format!("{}", (n * 1e9).round() / 1e9) };
-        return format!("{before}{}{after}", text.replace('.', ","));
+        return format!("{before}{}{after}", text.replace('.', lang::decimal()));
     }
     let percent = code.contains('%');
     let n = if percent { n * 100.0 } else { n };
     let decimals = code.split_once('.').map_or(0, |(_, d)| d.chars().take_while(|c| matches!(c, '0' | '#' | '?')).count()).min(15);
     if code.contains(['E', 'e']) {
-        return format!("{n:.decimals$E}").replace('.', ",");
+        return format!("{n:.decimals$E}").replace('.', lang::decimal());
     }
     let text = format!("{:.decimals$}", n.abs());
     let (whole, part) = text.split_once('.').unwrap_or((&text, ""));
     let whole = if code.contains(',') { whole.parse::<usize>().map_or(whole.to_owned(), style::thousands) } else { whole.to_owned() };
     let sign = if n < 0.0 && text.contains(|c: char| ('1'..='9').contains(&c)) { "-" } else { "" };
-    format!("{sign}{before}{whole}{}{part}{}{after}", if part.is_empty() { "" } else { "," }, if percent { "%" } else { "" }).trim().to_owned()
+    format!("{sign}{before}{whole}{}{part}{}{after}", if part.is_empty() { "" } else { lang::decimal() }, if percent { "%" } else { "" }).trim().to_owned()
 }
 
 fn date(n: f64, code: &str, old: bool) -> String {
-    const MONTHS: [&str; 12] = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"];
+    const MONTHS: [Text; 12] = [
+        Text("enero", "January"), Text("febrero", "February"), Text("marzo", "March"), Text("abril", "April"),
+        Text("mayo", "May"), Text("junio", "June"), Text("julio", "July"), Text("agosto", "August"),
+        Text("septiembre", "September"), Text("octubre", "October"), Text("noviembre", "November"), Text("diciembre", "December"),
+    ];
+    const DAYS: [Text; 7] = [
+        Text("domingo", "Sunday"), Text("lunes", "Monday"), Text("martes", "Tuesday"), Text("miércoles", "Wednesday"),
+        Text("jueves", "Thursday"), Text("viernes", "Friday"), Text("sábado", "Saturday"),
+    ];
     if !(0.0..2_958_466.0).contains(&n) {
         return n.to_string();
     }
@@ -350,17 +359,17 @@ fn date(n: f64, code: &str, old: bool) -> String {
             // «m» son minutos junto a horas o segundos, y meses en otro caso.
             'm' if after_hour || letters[at..].iter().find(|l| l.is_alphabetic()) == Some(&'s') => out += &two(time / 60 % 60),
             'm' => {
-                let name = MONTHS[month as usize - 1];
-                out += &match run { 1 | 2 => two(month), 3 => name[..3].to_owned(), _ => name.to_owned() };
+                let name = MONTHS[month as usize - 1].get();
+                out += &match run { 1 | 2 => two(month), 3 => name.chars().take(3).collect(), _ => name.to_owned() };
             }
             'd' if run > 2 => {
-                let name = ["domingo", "lunes", "martes", "miércoles", "jueves", "viernes", "sábado"][(z - 719_468 + 4).rem_euclid(7) as usize];
+                let name = DAYS[(z - 719_468 + 4).rem_euclid(7) as usize].get();
                 out += &if run == 3 { name.chars().take(3).collect::<String>() } else { name.to_owned() };
             }
             'd' => out += &two(day),
             'h' => out += &two(if half { (time / 3600 + 11) % 12 + 1 } else { time / 3600 }),
             's' => out += &two(time % 60),
-            '\u{1}' => out += if time < 43_200 { "a. m." } else { "p. m." },
+            '\u{1}' => out += if time < 43_200 { t!("a. m.", "AM") } else { t!("p. m.", "PM") },
             '0' | '#' | '@' => {}
             c => out.extend(std::iter::repeat_n(c, run)),
         }
@@ -382,7 +391,7 @@ fn draw_grids(grids: Vec<Grid>, looks: &[Look], summary: String) -> Document {
     // Todas con el mismo ancho, para que no bailen al pasar de una a otra.
     let widest = pages.iter().map(|p| p.width).fold(0.0, f32::max);
     pages.iter_mut().for_each(|p| p.width = widest);
-    let summary = if cut { format!("{summary} (solo el principio)") } else { summary };
+    let summary = if cut { tf!("{summary} (solo el principio)", "{summary} (only the beginning)", summary = summary) } else { summary };
     Document { pages, images: Vec::new(), summary, natural: true }
 }
 
@@ -543,7 +552,7 @@ pub fn table(text: &str, title: &str) -> Option<Document> {
 pub fn listing(path: &str) -> Option<Document> {
     let mut package = Package::open(path)?;
     let count = package.zip.len();
-    let mut rows = vec![vec!["Nombre".to_owned(), "Tamaño".into(), "Comprimido".into(), "Fecha".into()]];
+    let mut rows = vec![vec![t!("Nombre", "Name").to_owned(), t!("Tamaño", "Size").into(), t!("Comprimido", "Compressed").into(), t!("Fecha", "Date").into()]];
     for at in 0..count.min(ROWS - 1) {
         let Ok(file) = package.zip.by_index_raw(at) else { continue };
         let sizes = if file.is_dir() { [String::new(), String::new()] } else { [file.size(), file.compressed_size()].map(style::short_size) };
@@ -558,15 +567,15 @@ pub fn listing(path: &str) -> Option<Document> {
 pub fn contents(mut rows: Vec<Vec<String>>, count: usize, cut: bool) -> Document {
     rows.truncate(ROWS);
     let summary = match count {
-        1 => "1 elemento".to_owned(),
-        n if cut => format!("más de {} elementos", style::thousands(n)),
-        n => format!("{} elementos", style::thousands(n)),
+        1 => t!("1 elemento", "1 item").to_owned(),
+        n if cut => tf!("más de {n} elementos", "more than {n} items", n = style::thousands(n)),
+        n => tf!("{n} elementos", "{n} items", n = style::thousands(n)),
     };
-    simple("Contenido", rows, cut || count >= ROWS, &summary, 1)
+    simple(t!("Contenido", "Contents"), rows, cut || count >= ROWS, &summary, 1)
 }
 
 fn simple(title: &str, rows: Vec<Vec<String>>, cut: bool, summary: &str, bold: usize) -> Document {
-    let summary = if summary.is_empty() { format!("{} filas", style::thousands(rows.len())) } else { summary.to_owned() };
+    let summary = if summary.is_empty() { tf!("{rows} filas", "{rows} rows", rows = style::thousands(rows.len())) } else { summary.to_owned() };
     let looks = both_looks();
     draw_grids(vec![grid_of(&looks, title, rows, cut, bold)], &looks, summary)
 }

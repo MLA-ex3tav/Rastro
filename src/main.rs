@@ -1,5 +1,7 @@
 #![windows_subsystem = "windows"]
 
+#[macro_use]
+mod lang;
 mod app;
 mod archive;
 mod copier;

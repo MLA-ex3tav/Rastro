@@ -84,7 +84,7 @@ pub fn run() -> i32 {
 }
 
 fn draw(bytes: &[u8], side: u32, fonts: FontdbResolver) -> Option<(Pixmap, (u32, u32))> {
-    let options = Options { font_family: "Segoe UI".into(), languages: vec!["es".into(), "en".into()], max_depth: 256, ..Options::default() };
+    let options = Options { font_family: "Segoe UI".into(), languages: vec![crate::lang::code().into(), "en".into(), "es".into()], max_depth: 256, ..Options::default() };
     let images = ImageHrefResolver { resolve_string: Box::new(|_, _, _| None), ..ImageHrefResolver::default() };
     let tree = Tree::from_data(bytes, &options, &Resolvers { image_href: images, font: &fonts }).ok()?;
     let (w, h) = (tree.size().width(), tree.size().height());
@@ -107,13 +107,13 @@ fn specimen(bytes: Vec<u8>, side: u32) -> Option<(Pixmap, (u32, u32), String)> {
     let mut y = 0;
     for (size, gap, text) in [
         (64, 84, clean(&family).as_str()),
-        (34, 74, "abcdefghijklmnñopqrstuvwxyz"),
-        (34, 48, "ABCDEFGHIJKLMNÑOPQRSTUVWXYZ"),
+        (34, 74, t!("abcdefghijklmnñopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz")),
+        (34, 48, t!("ABCDEFGHIJKLMNÑOPQRSTUVWXYZ", "ABCDEFGHIJKLMNOPQRSTUVWXYZ")),
         (34, 48, "0123456789 áéíóúü ¿? ¡! () @ € $ % &amp;"),
-        (18, 66, "El pingüino Wenceslao hizo kilómetros bajo exhaustiva lluvia y frío."),
-        (26, 46, "El pingüino Wenceslao hizo kilómetros bajo lluvia y frío."),
-        (40, 62, "El pingüino Wenceslao hizo kilómetros"),
-        (60, 82, "bajo lluvia y frío."),
+        (18, 66, t!("El pingüino Wenceslao hizo kilómetros bajo exhaustiva lluvia y frío.", "The quick brown fox jumps over the lazy dog and runs back home.")),
+        (26, 46, t!("El pingüino Wenceslao hizo kilómetros bajo lluvia y frío.", "The quick brown fox jumps over the lazy dog.")),
+        (40, 62, t!("El pingüino Wenceslao hizo kilómetros", "The quick brown fox jumps")),
+        (60, 82, t!("bajo lluvia y frío.", "over the lazy dog.")),
     ] {
         y += gap;
         lines += &format!(r#"<text x="40" y="{y}" font-size="{size}">{text}</text>"#);

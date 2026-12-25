@@ -19,6 +19,7 @@ use windows_sys::{
 };
 
 use crate::{
+    lang::{self, Text},
     folder::wide,
     install::{self, SETTINGS, VERSION},
     style::{self, Theme, draw, fill, round},
@@ -28,12 +29,14 @@ use crate::{
 // El número que Windows usa para Escape.
 const CLOSE: usize = 2;
 const ACTION: usize = 3;
+const LANGUAGE: usize = 4;
 const FIRST: usize = 10;
 
-const WIDTH: i32 = 460;
-const HEIGHT: i32 = 556;
+const WIDTH: i32 = 510;
+const HEIGHT: i32 = FOOT + 72;
 const MARGIN: i32 = 24;
-const FOOT: i32 = 484;
+const FOOT: i32 = 560;
+const BUTTON_WIDTH: i32 = 174;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Choice {
@@ -49,20 +52,30 @@ enum Choice {
     AutoCheck,
 }
 
-/// Cada casilla con su altura en la ventana.
-const CHOICES: [(Choice, &str, i32); 10] = [
-    (Choice::Resume, "Seguir donde lo dejé, con las mismas pestañas", 42),
-    (Choice::Thumbs, "Ver los archivos en miniaturas", 72),
-    (Choice::Panel, "Mostrar siempre el panel de vista previa", 102),
-    (Choice::AutoPanel, "Abrirlo solo al elegir algo que se pueda ver", 132),
-    (Choice::FastCopy, "Copiar con Rastro: más rápido, con cola y pausa", 196),
-    (Choice::Verify, "Comprobar cada archivo después de copiarlo (tarda más)", 226),
-    (Choice::Folders, "Abrir las carpetas con Rastro", 290),
-    (Choice::Menu, "«Abrir en Rastro» en el clic derecho de las carpetas", 320),
-    (Choice::Desktop, "Acceso directo en el escritorio", 350),
-    (Choice::AutoCheck, "Buscar versiones nuevas y avisarme", 414),
+const TITLES: [(Text, &str, i32); 5] = [
+    (Text("General", "General"), "\u{E713}", 14),
+    (Text("Vista previa", "Preview"), "\u{E7B3}", 148),
+    (Text("Transferencia de archivos", "File transfers"), "\u{E8C8}", 252),
+    (Text("Integración con Windows", "Windows integration"), "\u{E770}", 356),
+    (Text("Actualizaciones", "Updates"), "\u{E72C}", 490),
 ];
-const TITLES: [(&str, i32); 4] = [("Al abrir Rastro", 16), ("Copiar y mover", 170), ("Windows", 264), ("Actualizaciones", 388)];
+
+/// Posiciones en unidades a 96 ppp, en orden de tabulación.
+const CHOICES: [(Choice, Text, i32); 10] = [
+    (Choice::Resume, Text("Restaurar las pestañas de la sesión anterior", "Restore tabs from the previous session"), 42),
+    (Choice::Thumbs, Text("Mostrar archivos como miniaturas", "Show files as thumbnails"), 72),
+    (Choice::Panel, Text("Mostrar siempre el panel de vista previa", "Always show the preview pane"), 176),
+    (Choice::AutoPanel, Text("Abrir el panel al seleccionar un archivo compatible", "Open the pane when a supported file is selected"), 206),
+    (Choice::FastCopy, Text("Usar Rastro para copiar y mover archivos", "Use Rastro to copy and move files"), 280),
+    (Choice::Verify, Text("Verificar la integridad de cada archivo después de copiarlo", "Verify the integrity of each file after copying"), 310),
+    (Choice::Folders, Text("Usar Rastro como explorador de carpetas predeterminado", "Use Rastro as the default file manager"), 384),
+    (Choice::Menu, Text("Añadir «Abrir en Rastro» al menú contextual de las carpetas", "Add “Open in Rastro” to the folder context menu"), 414),
+    (Choice::Desktop, Text("Crear un acceso directo en el escritorio", "Create a desktop shortcut"), 444),
+    (Choice::AutoCheck, Text("Buscar actualizaciones automáticamente", "Automatically check for updates"), 518),
+];
+
+/// La fila del idioma, con su lista desplegable.
+const LANGUAGE_TOP: i32 = 102;
 
 /// Qué hace el botón de abajo.
 #[derive(Clone, Copy, PartialEq)]
@@ -152,11 +165,13 @@ struct Fonts {
     title: HFONT,
     text: HFONT,
     glyph: HFONT,
+    icon: HFONT,
 }
 
 struct Settings {
     window: HWND,
     checks: [HWND; 10],
+    language: HWND,
     button: HWND,
     status: RefCell<String>,
     action: Cell<Action>,
@@ -191,7 +206,7 @@ pub fn open(owner: HWND, text: &str, action: Action) {
         // Las siguientes veces ya existe, y no pasa nada.
         RegisterClassExW(&class);
         let style = WS_CAPTION | WS_SYSMENU | WS_POPUP | WS_CLIPCHILDREN;
-        let window = CreateWindowExW(0, class.lpszClassName, w!("Ajustes"), style, 0, 0, 100, 100, owner, null_mut(), instance, null());
+        let window = CreateWindowExW(0, class.lpszClassName, tw!("Ajustes de Rastro", "Rastro settings"), style, 0, 0, 100, 100, owner, null_mut(), instance, null());
         if window.is_null() {
             return;
         }
@@ -215,13 +230,24 @@ pub fn open(owner: HWND, text: &str, action: Action) {
                 Choice::Desktop => (options.desktop && installed, installed),
                 Choice::AutoCheck => (auto_check() && installed, installed),
             };
-            checks[i] = button(text, BS_AUTOCHECKBOX, FIRST + i, usable);
+            checks[i] = button(text.get(), BS_AUTOCHECKBOX, FIRST + i, usable);
             SendMessageW(checks[i], BM_SETCHECK, on as usize, 0);
         }
+        // El rótulo lo dibuja la ventana.
+        let list = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | (CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32;
+        let language = CreateWindowExW(0, w!("COMBOBOX"), tw!("Idioma", "Language"), list, 0, 0, 0, 0, window, LANGUAGE as HMENU, instance, null());
+        let languages = lang::available();
+        for name in [t!("Automático (Windows)", "Automatic (Windows)")].into_iter().chain(languages.iter().map(|l| l.1)) {
+            SendMessageW(language, CB_ADDSTRING, 0, wide(name).as_ptr() as LPARAM);
+        }
+        SendMessageW(language, CB_SETCURSEL, lang::chosen_at(), 0);
+        // El orden de tabulación sigue al de la pantalla: va detrás de las miniaturas.
+        SetWindowPos(language, checks[1], 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         let dpi = GetDpiForWindow(owner);
         let settings = Rc::new(Settings {
             window,
             checks,
+            language,
             button: button("", BS_PUSHBUTTON, ACTION, installed),
             status: RefCell::default(),
             action: Cell::new(action),
@@ -232,7 +258,7 @@ pub fn open(owner: HWND, text: &str, action: Action) {
         OPEN.with(|o| *o.borrow_mut() = Some(settings.clone()));
         settings.dress();
         settings.scale();
-        settings.say(if installed { text } else { "Copia sin instalar: no se actualiza sola" }, action);
+        settings.say(if installed { text } else { t!("Instale Rastro para activar las actualizaciones", "Install Rastro to enable updates") }, action);
 
         let mut area = RECT { left: 0, top: 0, right: settings.px(WIDTH), bottom: settings.px(HEIGHT) };
         AdjustWindowRectExForDpi(&mut area, style, 0, 0, dpi);
@@ -272,7 +298,7 @@ impl Settings {
     fn say(&self, text: &str, action: Action) {
         *self.status.borrow_mut() = text.to_owned();
         self.action.set(action);
-        let name = if action == Action::Update { w!("Actualizar ahora") } else { w!("Buscar actualizaciones") };
+        let name = if action == Action::Update { tw!("Actualizar ahora", "Update now") } else { tw!("Buscar actualizaciones", "Check for updates") };
         unsafe {
             SetWindowTextW(self.button, name);
             EnableWindow(self.button, (action != Action::Wait && install::is_installed_copy()) as i32);
@@ -288,6 +314,12 @@ impl Settings {
             for (what, value) in [(DWMWA_USE_IMMERSIVE_DARK_MODE, theme.dark as u32), (DWMWA_CAPTION_COLOR, theme.bar)] {
                 DwmSetWindowAttribute(self.window, what as u32, &value as *const _ as *const c_void, 4);
             }
+            style::dress(self.language, theme.dark, (w!("DarkMode_CFD"), w!("CFD")));
+            // La lista desplegada es una ventana aparte, con su propia barra.
+            let mut parts = COMBOBOXINFO { cbSize: size_of::<COMBOBOXINFO>() as u32, ..zeroed() };
+            if GetComboBoxInfo(self.language, &mut parts) != 0 {
+                style::dress(parts.hwndList, theme.dark, (w!("DarkMode_Explorer"), w!("Explorer")));
+            }
             RedrawWindow(self.window, null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
         }
     }
@@ -296,8 +328,9 @@ impl Settings {
         unsafe {
             let font = |size, faces: &[&str]| style::font(self.window, self.px(size), faces);
             let old = self.fonts.replace(Fonts {
-                title: font(12, &["Segoe UI Semibold"]),
-                text: font(12, &["Segoe UI Variable Text", "Segoe UI"]),
+                icon: font(15, &["Segoe Fluent Icons", "Segoe MDL2 Assets"]),
+                title: font(15, &["Segoe UI Semibold"]),
+                text: font(13, &["Segoe UI Variable Text", "Segoe UI"]),
                 glyph: font(11, &["Segoe Fluent Icons", "Segoe MDL2 Assets"]),
             });
             old.free();
@@ -307,7 +340,10 @@ impl Settings {
             for (check, (_, _, top)) in self.checks.iter().zip(CHOICES) {
                 place(*check, MARGIN - 4, top, WIDTH - MARGIN * 2 + 8, 28);
             }
-            place(self.button, WIDTH - MARGIN - 160, FOOT + 20, 160, 32);
+            SendMessageW(self.language, WM_SETFONT, self.fonts.get().text as WPARAM, 0);
+            // El alto es el de la lista desplegada.
+            place(self.language, MARGIN + 100, LANGUAGE_TOP, 220, 200);
+            place(self.button, WIDTH - MARGIN - BUTTON_WIDTH, FOOT + 20, BUTTON_WIDTH, 32);
         }
     }
 
@@ -337,7 +373,16 @@ impl Settings {
         if done.is_err() {
             // Que la casilla no diga lo que no es.
             unsafe { SendMessageW(self.checks[at], BM_SETCHECK, !on as usize, 0) };
-            self.say("No se pudo guardar el cambio", self.action.get());
+            self.say(t!("No se pudo guardar el cambio", "Couldn't save the change"), self.action.get());
+        }
+    }
+
+    /// El idioma recién elegido en la lista.
+    fn choose_language(&self) {
+        let at = unsafe { SendMessageW(self.language, CB_GETCURSEL, 0, 0) };
+        if at >= 0 && lang::choose_at(at as usize).is_err() {
+            unsafe { SendMessageW(self.language, CB_SETCURSEL, lang::chosen_at(), 0) };
+            self.say(t!("No se pudo guardar el cambio", "Couldn't save the change"), self.action.get());
         }
     }
 
@@ -348,14 +393,25 @@ impl Settings {
             let (t, fonts) = (self.theme.get(), self.fonts.get());
             let mut all: RECT = zeroed();
             GetClientRect(self.window, &mut all);
-            fill(dc, &all, t.bar);
+            fill(dc, &all, t.content);
             let foot = self.px(FOOT);
+            fill(dc, &RECT { top: foot, ..all }, t.bar);
             fill(dc, &RECT { top: foot, bottom: foot + 1, ..all }, t.line);
             let line = |y: i32, right: i32| RECT { left: self.px(MARGIN), top: self.px(y), right: self.px(WIDTH - right), bottom: self.px(y + 22) };
-            for (title, top) in TITLES {
-                draw(dc, fonts.title, t.quiet, title, line(top, MARGIN), DT_END_ELLIPSIS);
+            for (title, icon, top) in TITLES {
+                let row = line(top, MARGIN);
+                if top != TITLES[0].2 {
+                    let y = self.px(top - 8);
+                    fill(dc, &RECT { top: y, bottom: y + 1, ..row }, t.line);
+                }
+                draw(dc, fonts.icon, t.accent, icon, RECT { right: row.left + self.px(16), ..row }, DT_CENTER);
+                draw(dc, fonts.title, t.text, &title, RECT { left: row.left + self.px(26), ..row }, DT_END_ELLIPSIS);
             }
-            let beside = MARGIN + 160 + 12;
+            let label = RECT { top: self.px(LANGUAGE_TOP), bottom: self.px(LANGUAGE_TOP + 28), ..line(0, MARGIN) };
+            draw(dc, fonts.text, t.text, t!("Idioma", "Language"), label, DT_END_ELLIPSIS);
+            let hint = RECT { left: self.px(MARGIN + 332), ..label };
+            draw(dc, fonts.text, t.quiet, t!("Al reiniciar Rastro", "After restarting"), hint, DT_END_ELLIPSIS);
+            let beside = MARGIN + BUTTON_WIDTH + 12;
             draw(dc, fonts.text, t.text, &format!("Rastro {VERSION}"), line(FOOT + 14, beside), DT_END_ELLIPSIS);
             draw(dc, fonts.text, t.quiet, &self.status.borrow(), line(FOOT + 36, beside), DT_END_ELLIPSIS);
             EndPaint(self.window, &paint);
@@ -369,22 +425,24 @@ impl Settings {
         // El borde del foco solo aparece si se usa el teclado, como en el resto de Windows.
         let focus = is(CDIS_FOCUS) && unsafe { SendMessageW(button, WM_QUERYUISTATE, 0, 0) } as u32 & UISF_HIDEFOCUS == 0;
         let color = if is(CDIS_DISABLED) { t.disabled } else { t.text };
-        fill(dc, &area, t.bar);
         let text = window::text_in(button);
         if button == self.button {
+            fill(dc, &area, t.bar);
             let back = if is(CDIS_SELECTED) { t.pressed } else if is(CDIS_HOT) { t.hot } else { t.field };
             round(dc, &area, self.px(4), back, if focus { t.text } else { t.line });
             return draw(dc, fonts.text, color, &text, area, DT_CENTER);
         }
-        if focus {
-            round(dc, &area, self.px(4), t.bar, t.text);
+        fill(dc, &area, t.content);
+        if focus || (is(CDIS_HOT) && !is(CDIS_DISABLED)) {
+            let background = if is(CDIS_HOT) { t.row_hot } else { t.content };
+            round(dc, &area, self.px(4), background, if focus { t.text } else { background });
         }
         let on = unsafe { SendMessageW(button, BM_GETCHECK, 0, 0) } == BST_CHECKED as isize;
         let (side, left) = (self.px(16), area.left + self.px(4));
         let top = (area.top + area.bottom - side) / 2;
         let square = RECT { left, top, right: left + side, bottom: top + side };
         let (back, border) = match (on, is(CDIS_HOT)) {
-            _ if is(CDIS_DISABLED) => (t.bar, t.disabled),
+            _ if is(CDIS_DISABLED) => (t.content, t.disabled),
             (true, false) => (t.accent, t.accent),
             (true, true) => (t.accent_hot, t.accent_hot),
             (false, true) => (t.hot, t.quiet),
@@ -392,7 +450,7 @@ impl Settings {
         };
         round(dc, &square, self.px(3), back, border);
         if on {
-            draw(dc, fonts.glyph, t.on_accent, "\u{E73E}", square, DT_CENTER);
+            draw(dc, fonts.glyph, if is(CDIS_DISABLED) { t.disabled } else { t.on_accent }, "\u{E73E}", square, DT_CENTER);
         }
         draw(dc, fonts.text, color, &text, RECT { left: square.right + self.px(10), ..area }, DT_END_ELLIPSIS);
     }
@@ -400,7 +458,7 @@ impl Settings {
 
 impl Fonts {
     unsafe fn free(self) {
-        for font in [self.title, self.text, self.glyph] {
+        for font in [self.title, self.text, self.glyph, self.icon] {
             unsafe { DeleteObject(font) };
         }
     }
@@ -414,6 +472,11 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             WM_ERASEBKGND => return 1,
             WM_COMMAND => match wparam & 0xFFFF {
                 CLOSE => drop(DestroyWindow(window)),
+                LANGUAGE => {
+                    if (wparam >> 16) as u32 == CBN_SELCHANGE {
+                        settings.choose_language();
+                    }
+                }
                 ACTION => window::update_now(settings.action.get() == Action::Update),
                 id if (FIRST..FIRST + CHOICES.len()).contains(&id) => settings.choose(id - FIRST),
                 _ => {}
@@ -421,6 +484,14 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             WM_NOTIFY if (*(lparam as *const NMHDR)).code == NM_CUSTOMDRAW => {
                 settings.paint_button(&*(lparam as *const NMCUSTOMDRAW));
                 return CDRF_SKIPDEFAULT as LRESULT;
+            }
+            // La lista desplegada, con los colores del tema.
+            WM_CTLCOLORLISTBOX => {
+                let (t, dc) = (settings.theme.get(), wparam as HDC);
+                SetTextColor(dc, t.text);
+                SetBkColor(dc, t.field);
+                SetDCBrushColor(dc, t.field);
+                return GetStockObject(DC_BRUSH) as LRESULT;
             }
             WM_SETTINGCHANGE => settings.dress(),
             WM_DPICHANGED => {

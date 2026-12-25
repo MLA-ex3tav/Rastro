@@ -9,32 +9,89 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::index::fold;
+use crate::{index::fold, lang::Text};
 
 const DAY: u64 = 24 * 3600 * 10_000_000;
 
-/// Título, palabra clave y opciones: el texto y lo que se escribe.
-type Part = (&'static str, &'static str, &'static [(&'static str, &'static str)]);
+/// Título, filtro y opciones: el texto y lo que se escribe.
+type Part = (Text, &'static str, &'static [(Text, Text)]);
+
+const fn same(text: &'static str) -> Text {
+    Text(text, text)
+}
 
 /// Lo que se ofrece en el menú.
 pub const MENU: [Part; 3] = [
     (
-        "Tipo",
+        Text("Tipo", "Type"),
         "tipo",
-        &[("Carpetas", "carpetas"), ("Fotos", "fotos"), ("Vídeos", "vídeos"), ("Música", "música"), ("Documentos", "documentos"), ("Comprimidos", "comprimidos"), ("Programas", "programas")],
+        &[
+            (Text("Carpetas", "Folders"), Text("carpetas", "folders")),
+            (Text("Fotos", "Photos"), Text("fotos", "photos")),
+            (Text("Vídeos", "Videos"), Text("vídeos", "videos")),
+            (Text("Música", "Music"), Text("música", "music")),
+            (Text("Documentos", "Documents"), Text("documentos", "documents")),
+            (Text("Comprimidos", "Archives"), Text("comprimidos", "archives")),
+            (Text("Programas", "Programs"), Text("programas", "programs")),
+        ],
     ),
-    ("Tamaño", "tamaño", &[("Menos de 1 MB", "<1mb"), ("Más de 10 MB", ">10mb"), ("Más de 100 MB", ">100mb"), ("Más de 1 GB", ">1gb"), ("Más de 10 GB", ">10gb")]),
-    ("Fecha", "fecha", &[("Hoy", "hoy"), ("Ayer", "ayer"), ("Últimos 7 días", "semana"), ("Últimos 30 días", "mes"), ("Últimos 12 meses", "año")]),
+    (
+        Text("Tamaño", "Size"),
+        "tamaño",
+        &[
+            (Text("Menos de 1 MB", "Under 1 MB"), same("<1mb")),
+            (Text("Más de 10 MB", "Over 10 MB"), same(">10mb")),
+            (Text("Más de 100 MB", "Over 100 MB"), same(">100mb")),
+            (Text("Más de 1 GB", "Over 1 GB"), same(">1gb")),
+            (Text("Más de 10 GB", "Over 10 GB"), same(">10gb")),
+        ],
+    ),
+    (
+        Text("Fecha", "Date"),
+        "fecha",
+        &[
+            (Text("Hoy", "Today"), Text("hoy", "today")),
+            (Text("Ayer", "Yesterday"), Text("ayer", "yesterday")),
+            (Text("Últimos 7 días", "Last 7 days"), Text("semana", "week")),
+            (Text("Últimos 30 días", "Last 30 days"), Text("mes", "month")),
+            (Text("Últimos 12 meses", "Last 12 months"), Text("año", "year")),
+        ],
+    ),
 ];
+
+/// Lo escrito en el idioma puesto, como se entiende por dentro. Español e inglés valen siempre.
+fn canonical(value: &str) -> &str {
+    let folded = |text: &str| {
+        let mut out = Vec::new();
+        fold(text, &mut out);
+        out
+    };
+    MENU.iter().flat_map(|part| part.2).find(|choice| folded(choice.1.get()) == value.as_bytes()).map_or(value, |choice| match choice.1.0 {
+        "vídeos" => "videos",
+        "música" => "musica",
+        "año" => "ano",
+        other => other,
+    })
+}
+
+/// Cómo se escribe cada filtro.
+fn written(key: &str) -> &str {
+    match key {
+        "tipo" => t!("tipo", "type"),
+        "tamaño" => t!("tamaño", "size"),
+        "fecha" => t!("fecha", "date"),
+        _ => key,
+    }
+}
 
 /// Cada tipo, con sus nombres y sus extensiones.
 const KINDS: [(&[&str], &[&str]); 6] = [
-    (&["fotos", "foto", "imagenes", "imagen"], &["jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "avif", "bmp", "tif", "tiff", "svg", "psd", "raw", "dng", "cr2", "cr3", "nef", "arw", "orf", "rw2", "raf"]),
+    (&["fotos", "foto", "imagenes", "imagen", "photos", "photo", "pictures", "picture", "images", "image"], &["jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "avif", "bmp", "tif", "tiff", "svg", "psd", "raw", "dng", "cr2", "cr3", "nef", "arw", "orf", "rw2", "raf"]),
     (&["videos", "video"], &["mp4", "m4v", "mkv", "mov", "avi", "webm", "wmv", "flv", "mpg", "mpeg", "m2ts", "mts", "3gp", "vob", "ogv"]),
-    (&["musica", "audio", "canciones"], &["mp3", "m4a", "aac", "flac", "wav", "ogg", "opus", "wma", "aiff", "mid", "ape"]),
-    (&["documentos", "documento"], &["pdf", "doc", "docx", "xls", "xlsx", "xlsm", "csv", "ppt", "pptx", "odt", "ods", "odp", "rtf", "txt", "md", "epub", "fb2"]),
-    (&["comprimidos", "comprimido"], &["zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "zst", "cab", "iso", "img", "vhd", "vhdx", "wim", "dmg", "apk", "jar", "cbz", "cbr"]),
-    (&["programas", "programa"], &["exe", "msi", "bat", "cmd", "ps1", "appx", "msix"]),
+    (&["musica", "audio", "canciones", "music", "songs"], &["mp3", "m4a", "aac", "flac", "wav", "ogg", "opus", "wma", "aiff", "mid", "ape"]),
+    (&["documentos", "documento", "documents", "document"], &["pdf", "doc", "docx", "xls", "xlsx", "xlsm", "csv", "ppt", "pptx", "odt", "ods", "odp", "rtf", "txt", "md", "epub", "fb2"]),
+    (&["comprimidos", "comprimido", "archives", "archive", "compressed"], &["zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "zst", "cab", "iso", "img", "vhd", "vhdx", "wim", "dmg", "apk", "jar", "cbz", "cbr"]),
+    (&["programas", "programa", "programs", "program", "apps"], &["exe", "msi", "bat", "cmd", "ps1", "appx", "msix"]),
 ];
 
 #[derive(Clone, PartialEq, Debug)]
@@ -61,10 +118,14 @@ fn token(word: &str) -> Option<(&'static str, &str)> {
     let mut key = Vec::new();
     fold(&word[..at], &mut key);
     let key = match key.as_slice() {
-        b"tipo" => "tipo",
-        b"tamano" => "tamaño",
-        b"fecha" => "fecha",
-        _ => return None,
+        b"tipo" | b"type" => "tipo",
+        b"tamano" | b"size" => "tamaño",
+        b"fecha" | b"date" => "fecha",
+        other => MENU.iter().map(|part| part.1).find(|name| {
+            let mut own = Vec::new();
+            fold(written(name), &mut own);
+            own == other
+        })?,
     };
     let value = &word[at..];
     Some((key, value.strip_prefix(':').unwrap_or(value)))
@@ -74,7 +135,7 @@ fn token(word: &str) -> Option<(&'static str, &str)> {
 pub fn with(text: &str, key: &str, value: &str) -> String {
     let mut words: Vec<String> = text.split_whitespace().filter(|w| token(w).is_none_or(|t| t.0 != key)).map(str::to_owned).collect();
     if !value.is_empty() {
-        words.push(format!("{key}:{value}"));
+        words.push(format!("{}:{value}", written(key)));
     }
     words.join(" ")
 }
@@ -95,21 +156,22 @@ impl Filter {
             let mut plain = Vec::new();
             fold(value, &mut plain);
             let value = String::from_utf8(plain).unwrap_or_default();
+            let value = canonical(&value);
             // A medio escribir todavía no filtra.
             if value.trim_matches(['<', '>']).is_empty() {
                 continue;
             }
             let known = match key {
                 "tipo" => {
-                    out.kind = Some(kind(&value));
+                    out.kind = Some(kind(value));
                     true
                 }
                 "tamaño" => {
-                    out.size = size(&value);
+                    out.size = size(value);
                     out.size.is_some()
                 }
                 _ => {
-                    out.date = date(&value);
+                    out.date = date(value);
                     out.date.is_some()
                 }
             };
@@ -148,7 +210,7 @@ impl Filter {
 }
 
 fn kind(value: &str) -> Kind {
-    if value == "carpetas" || value == "carpeta" {
+    if matches!(value, "carpetas" | "carpeta" | "folders" | "folder") {
         return Kind::Folders;
     }
     // Lo demás es una extensión: `tipo:mkv`.
@@ -184,11 +246,11 @@ fn size(value: &str) -> Option<(u64, u64)> {
 fn date(value: &str) -> Option<(u64, u64)> {
     let since = |days| Some((midnight(days)?, u64::MAX));
     match value {
-        "hoy" => since(0),
-        "ayer" => Some((midnight(1)?, midnight(0)? - 1)),
-        "semana" => since(6),
-        "mes" => since(29),
-        "ano" => since(364),
+        "hoy" | "today" => since(0),
+        "ayer" | "yesterday" => Some((midnight(1)?, midnight(0)? - 1)),
+        "semana" | "week" => since(6),
+        "mes" | "month" => since(29),
+        "ano" | "year" => since(364),
         _ => {
             let year: u16 = value.parse().ok().filter(|y| (1980..=2200).contains(y))?;
             Some((january(year)?, january(year + 1)? - 1))
@@ -238,6 +300,7 @@ mod tests {
         assert!(Filter::parse("tipo:carpetas").accepts(b"x.txt", true));
         assert!(Filter::parse("tamaño:> tipo: hola").is_plain());
         assert_eq!(Filter::parse("tamaño:mucho").odd.as_deref(), Some("tamaño:mucho"));
+        assert_eq!(Filter::parse("roma type:Videos size:>1gb date:week"), Filter::parse("roma tipo:vídeos tamaño:>1gb fecha:semana"));
         assert_eq!(Filter::parse("otra:cosa").words, "otra:cosa");
     }
 
@@ -255,7 +318,7 @@ mod tests {
     #[test]
     fn the_menu_writes_what_it_reads() {
         for (_, key, choices) in MENU {
-            for (_, value) in choices {
+            for value in choices.iter().flat_map(|c| [c.1.0, c.1.1]) {
                 let filter = Filter::parse(&with("hola tipo:raro", key, value));
                 assert!(!filter.is_plain() && filter.odd.is_none(), "{key}:{value}");
             }
