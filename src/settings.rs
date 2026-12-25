@@ -31,15 +31,16 @@ const ACTION: usize = 3;
 const FIRST: usize = 10;
 
 const WIDTH: i32 = 460;
-const HEIGHT: i32 = 526;
+const HEIGHT: i32 = 556;
 const MARGIN: i32 = 24;
-const FOOT: i32 = 454;
+const FOOT: i32 = 484;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Choice {
     Resume,
     Thumbs,
     Panel,
+    AutoPanel,
     FastCopy,
     Verify,
     Folders,
@@ -49,18 +50,19 @@ enum Choice {
 }
 
 /// Cada casilla con su altura en la ventana.
-const CHOICES: [(Choice, &str, i32); 9] = [
+const CHOICES: [(Choice, &str, i32); 10] = [
     (Choice::Resume, "Seguir donde lo dejé, con las mismas pestañas", 42),
     (Choice::Thumbs, "Ver los archivos en miniaturas", 72),
-    (Choice::Panel, "Mostrar el panel de vista previa", 102),
-    (Choice::FastCopy, "Copiar con Rastro: más rápido, con cola y pausa", 166),
-    (Choice::Verify, "Comprobar cada archivo después de copiarlo (tarda más)", 196),
-    (Choice::Folders, "Abrir las carpetas con Rastro", 260),
-    (Choice::Menu, "«Abrir en Rastro» en el clic derecho de las carpetas", 290),
-    (Choice::Desktop, "Acceso directo en el escritorio", 320),
-    (Choice::AutoCheck, "Buscar versiones nuevas y avisarme", 384),
+    (Choice::Panel, "Mostrar siempre el panel de vista previa", 102),
+    (Choice::AutoPanel, "Abrirlo solo al elegir algo que se pueda ver", 132),
+    (Choice::FastCopy, "Copiar con Rastro: más rápido, con cola y pausa", 196),
+    (Choice::Verify, "Comprobar cada archivo después de copiarlo (tarda más)", 226),
+    (Choice::Folders, "Abrir las carpetas con Rastro", 290),
+    (Choice::Menu, "«Abrir en Rastro» en el clic derecho de las carpetas", 320),
+    (Choice::Desktop, "Acceso directo en el escritorio", 350),
+    (Choice::AutoCheck, "Buscar versiones nuevas y avisarme", 414),
 ];
-const TITLES: [(&str, i32); 4] = [("Al abrir Rastro", 16), ("Copiar y mover", 140), ("Windows", 234), ("Actualizaciones", 358)];
+const TITLES: [(&str, i32); 4] = [("Al abrir Rastro", 16), ("Copiar y mover", 170), ("Windows", 264), ("Actualizaciones", 388)];
 
 /// Qué hace el botón de abajo.
 #[derive(Clone, Copy, PartialEq)]
@@ -109,6 +111,11 @@ pub fn panel() -> bool {
     install::read_number(SETTINGS, "Panel") == Some(1)
 }
 
+/// Si el panel sale solo. Sí, salvo que se quite.
+pub fn auto_panel() -> bool {
+    install::read_number(SETTINGS, "AutoPanel") != Some(0)
+}
+
 /// Ancho del panel, si la persona lo ha cambiado.
 pub fn panel_width() -> Option<i32> {
     install::read_number(SETTINGS, "PanelWidth").map(|units| units.min(10_000) as i32)
@@ -116,6 +123,15 @@ pub fn panel_width() -> Option<i32> {
 
 pub fn keep_panel_width(units: i32) {
     let _ = install::write_number(SETTINGS, "PanelWidth", units.max(0) as u32);
+}
+
+/// Volumen del reproductor, de 0 a 1.
+pub fn volume() -> f64 {
+    install::read_number(SETTINGS, "Volume").map_or(1.0, |v| v.min(100) as f64 / 100.0)
+}
+
+pub fn keep_volume(volume: f64) {
+    let _ = install::write_number(SETTINGS, "Volume", (volume * 100.0).round() as u32);
 }
 
 /// Pegar con el motor propio y no con el de Windows.
@@ -140,7 +156,7 @@ struct Fonts {
 
 struct Settings {
     window: HWND,
-    checks: [HWND; 9],
+    checks: [HWND; 10],
     button: HWND,
     status: RefCell<String>,
     action: Cell<Action>,
@@ -185,12 +201,13 @@ pub fn open(owner: HWND, text: &str, action: Action) {
             CreateWindowExW(0, w!("BUTTON"), wide(text).as_ptr(), style, 0, 0, 0, 0, window, id as HMENU, instance, null())
         };
         let options = install::options();
-        let mut checks = [null_mut(); 9];
+        let mut checks = [null_mut(); 10];
         for (i, (choice, text, _)) in CHOICES.into_iter().enumerate() {
             let (on, usable) = match choice {
                 Choice::Resume => (resumes(), true),
                 Choice::Thumbs => (thumbs(), true),
                 Choice::Panel => (panel(), true),
+                Choice::AutoPanel => (auto_panel(), true),
                 Choice::FastCopy => (fast_copy(), true),
                 Choice::Verify => (verify(), fast_copy()),
                 Choice::Folders => (installed && install::opens_folders(), installed),
@@ -306,6 +323,7 @@ impl Settings {
             }),
             Choice::Thumbs => keep("Thumbs").inspect(|_| window::use_thumbs(on)),
             Choice::Panel => keep("Panel").inspect(|_| window::use_panel(on)),
+            Choice::AutoPanel => keep("AutoPanel"),
             Choice::FastCopy => keep("FastCopy").inspect(|_| unsafe {
                 // Comprobar solo sabe hacerlo el motor propio.
                 EnableWindow(self.checks[at + 1], on as i32);

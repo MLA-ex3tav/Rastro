@@ -86,6 +86,8 @@ pub enum Event {
     Did(Option<Undo>),
     /// Se ha deshecho, y si hay que poder volver a intentarlo.
     Undone { text: String, again: Option<Undo> },
+    /// Se montó una imagen de disco y apareció esa unidad (o `None` si solo hay que refrescar).
+    Mounted { drive: Option<String>, note: String },
 }
 
 /// Ruta y fecha: si el archivo cambia, su miniatura es otra.

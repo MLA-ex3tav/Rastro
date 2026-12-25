@@ -1,0 +1,532 @@
+//! Los mandos de un vídeo o una canción: la línea del tiempo arriba y los botones debajo.
+
+use super::*;
+use crate::settings;
+
+/// Alto de los mandos.
+pub const DECK: i32 = 78;
+const TIMER: usize = 1;
+const RATES: [f32; 5] = [1.0, 1.25, 1.5, 2.0, 0.5];
+const BACK: f64 = 10.0;
+const FORWARD: f64 = 30.0;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Part {
+    Picture,
+    Line,
+    Back,
+    Play,
+    Forward,
+    Speaker,
+    Level,
+    Speed,
+    Repeat,
+    Large,
+}
+use Part::*;
+
+/// Lo que se elige con los mandos.
+pub struct Deck {
+    playing: Cell<bool>,
+    volume: Cell<f64>,
+    muted: Cell<bool>,
+    repeat: Cell<bool>,
+    rate: Cell<usize>,
+    hot: Cell<Option<Part>>,
+    /// Lo que se está arrastrando: la línea o el volumen.
+    held: Cell<Option<Part>>,
+    /// El botón que está pulsado, para que se note.
+    down: Cell<Option<Part>>,
+    /// A dónde se ha pedido ir. Hasta llegar, manda sobre lo que diga el reproductor.
+    target: Cell<Option<f64>>,
+    /// Ir a un sitio tarda: no se pide otro hasta que contesta.
+    going: Cell<bool>,
+    /// El último sitio al que se le mandó otra vez: si no llega justo, no se insiste.
+    last: Cell<Option<f64>>,
+    glyphs: Cell<HFONT>,
+    /// Para el de reproducir, que va sin fondo y más grande.
+    large: Cell<HFONT>,
+}
+
+impl Deck {
+    pub fn new() -> Deck {
+        Deck {
+            playing: Cell::default(),
+            volume: Cell::new(settings::volume()),
+            muted: Cell::default(),
+            repeat: Cell::default(),
+            rate: Cell::default(),
+            hot: Cell::default(),
+            held: Cell::default(),
+            down: Cell::default(),
+            target: Cell::default(),
+            going: Cell::default(),
+            last: Cell::default(),
+            glyphs: Cell::new(null_mut()),
+            large: Cell::new(null_mut()),
+        }
+    }
+}
+
+/// Dónde va cada mando. Con poco ancho faltan los menos necesarios.
+fn places(area: &RECT, px: impl Fn(i32) -> i32) -> Vec<(Part, RECT)> {
+    let top = area.bottom - px(DECK);
+    let times = px(58);
+    let line = RECT { left: times, top: top + px(6), right: (area.right - times).max(times + px(20)), bottom: top + px(30) };
+    let row = top + px(34);
+    let square = |left: i32, side: i32| RECT { left, top: row + px(18) - side / 2, right: left + side, bottom: row + px(18) - side / 2 + side };
+    let (middle, small, big) = (area.right / 2, px(32), px(36));
+    let play = square(middle - big / 2, big);
+    let speaker = square(px(10), small);
+    let mut out = vec![(Line, line), (Play, play), (Speaker, speaker)];
+    let (back, forward) = (square(play.left - px(8) - small, small), square(play.right + px(8), small));
+    let (mut left, mut right) = (play.left, play.right);
+    if back.left > speaker.right + px(4) {
+        out.extend([(Back, back), (Forward, forward)]);
+        (left, right) = (back.left, forward.right);
+    }
+    let level = RECT { left: speaker.right + px(6), right: (speaker.right + px(6) + px(90)).min(left - px(14)), ..speaker };
+    if level.right - level.left >= px(36) {
+        out.push((Level, level));
+    }
+    let mut edge = area.right - px(10);
+    for (part, width) in [(Large, small), (Repeat, small), (Speed, px(44))] {
+        if edge - width < right + px(6) {
+            break;
+        }
+        out.push((part, RECT { right: edge, ..square(edge - width, small) }));
+        edge -= width + px(2);
+    }
+    out
+}
+
+fn inside(area: &RECT, x: i32, y: i32, spare: i32) -> bool {
+    x >= area.left - spare && x < area.right + spare && y >= area.top && y < area.bottom
+}
+
+/// Qué parte de una línea queda a la izquierda de `x`.
+fn share(line: &RECT, x: i32) -> f64 {
+    ((x - line.left) as f64 / (line.right - line.left).max(1) as f64).clamp(0.0, 1.0)
+}
+
+/// 1×, 1,25×…
+fn speed(rate: f32) -> String {
+    format!("{rate}×").replace('.', ",")
+}
+
+impl View {
+    pub fn is_media(&self) -> bool {
+        matches!(&*self.content.borrow(), Content::Media(..))
+    }
+
+    fn with_player<R>(&self, act: impl FnOnce(&Player) -> R) -> Option<R> {
+        if let Content::Media(_, Some(player)) = &*self.content.borrow() { Some(act(player)) } else { None }
+    }
+
+    /// Otro archivo: a velocidad normal y sin nada a medias. El volumen y repetir se quedan.
+    pub fn deck_reset(&self) {
+        self.deck.playing.set(false);
+        self.deck.rate.set(0);
+        self.deck.target.set(None);
+        self.deck.held.set(None);
+        self.deck.down.set(None);
+    }
+
+    fn places(&self) -> Vec<(Part, RECT)> {
+        places(&self.area(), |units| self.px(units))
+    }
+
+    pub fn deck_look(&self) {
+        for (font, height) in [(&self.deck.glyphs, 16), (&self.deck.large, 26)] {
+            let new = style::font(self.window, self.px(height), &["Segoe Fluent Icons", "Segoe MDL2 Assets"]);
+            unsafe { DeleteObject(font.replace(new)) };
+        }
+    }
+
+    fn part_at(&self, x: i32, y: i32) -> Part {
+        let spare = self.px(8);
+        let is = |(part, area): &(Part, RECT)| inside(area, x, y, if matches!(part, Line | Level) { spare } else { 0 });
+        self.places().into_iter().find(is).map_or(Picture, |p| p.0)
+    }
+
+    /// Repinta solo los mandos: la imagen de encima no cambia.
+    fn repaint_deck(&self) {
+        self.repaint_from(self.area().bottom - self.px(DECK));
+    }
+
+    /// Por dónde va y cuánto dura, contando a dónde se ha pedido ir.
+    fn times(&self) -> (f64, f64) {
+        let (at, whole) = self.with_player(Player::times).unwrap_or_default();
+        (self.deck.target.get().unwrap_or(at), whole)
+    }
+
+    pub fn play(&self) {
+        if let Some(was_playing) = self.with_player(|p| {
+            let now = p.playing();
+            p.toggle();
+            now
+        }) {
+            // El reproductor tarda un poco en pausar o seguir: se cambia el icono al instante.
+            self.deck.playing.set(!was_playing);
+            return self.repaint_deck();
+        }
+        if !self.is_media() {
+            return;
+        }
+        self.start(false);
+    }
+
+    /// `again`: con el reproductor antiguo, porque el moderno no ha podido con este archivo.
+    pub fn start(&self, again: bool) {
+        // Lo que suelta el vídeo al pulsar por primera vez no debe tener nada prestado.
+        let path = self.path.borrow().clone();
+        match Player::start(&path, self.window as isize, self.host as isize, self.theme.get().content, again) {
+            Ok(player) => {
+                if let Content::Media(_, place) = &mut *self.content.borrow_mut() {
+                    *place = Some(player);
+                }
+                self.deck.playing.set(true);
+                self.deck.target.set(None);
+                self.deck.going.set(false);
+                self.tune();
+                self.holds.store(true, Ordering::SeqCst);
+                unsafe { SetTimer(self.window, TIMER, 100, None) };
+                self.layout();
+            }
+            Err(_) => self.cannot_play(),
+        }
+    }
+
+    /// Le pone al reproductor el volumen y la velocidad elegidos.
+    fn tune(&self) {
+        let deck = &self.deck;
+        self.with_player(|p| p.tune(deck.volume.get(), deck.muted.get(), RATES[deck.rate.get()]));
+    }
+
+    /// Cambia solo volumen y silencio sin interrumpir la reproducción ni tocar la velocidad.
+    fn tune_volume(&self) {
+        let deck = &self.deck;
+        self.with_player(|p| p.set_volume(deck.volume.get(), deck.muted.get()));
+    }
+
+    fn go(&self, to: f64) {
+        let (_, whole) = self.times();
+        if whole <= 0.0 {
+            return;
+        }
+        self.deck.target.set(Some(to.clamp(0.0, whole)));
+        if !self.deck.going.get() {
+            self.send_there();
+        }
+        self.repaint_deck();
+    }
+
+    fn send_there(&self) {
+        if let Some(to) = self.deck.target.get() {
+            self.deck.going.set(self.with_player(|p| p.go(to)) == Some(true));
+        }
+    }
+
+    fn set_volume(&self, to: f64) {
+        self.deck.volume.set(to.clamp(0.0, 1.0));
+        self.deck.muted.set(false);
+        self.tune_volume();
+        self.repaint_deck();
+    }
+
+    /// Un paso con la rueda o las flechas. De cinco en cinco.
+    pub fn louder(&self, steps: f64) {
+        let from = if self.deck.muted.get() { 0.0 } else { self.deck.volume.get() };
+        self.set_volume(((from * 20.0 + steps).round() / 20.0).clamp(0.0, 1.0));
+        settings::keep_volume(self.deck.volume.get());
+    }
+
+    fn act(&self, part: Part) {
+        let deck = &self.deck;
+        match part {
+            Picture | Play => return self.play(),
+            Back => return self.go(self.times().0 - BACK),
+            Forward => return self.go(self.times().0 + FORWARD),
+            Speaker if deck.volume.get() == 0.0 => return self.set_volume(0.5),
+            Speaker => {
+                deck.muted.set(!deck.muted.get());
+                self.tune_volume();
+                return self.repaint_deck();
+            }
+            Speed => {
+                for step in 1..=RATES.len() {
+                    let next = (deck.rate.get() + step) % RATES.len();
+                    let ok = self.with_player(|p| p.set_rate(RATES[next])).unwrap_or(true);
+                    if ok || next == 0 {
+                        deck.rate.set(next);
+                        break;
+                    }
+                }
+                return self.repaint_deck();
+            }
+            Repeat => {
+                deck.repeat.set(!deck.repeat.get());
+                return self.repaint_deck();
+            }
+            Large => {
+                unsafe { PostMessageW(self.parent, WM_VIEW, 1, 0) };
+                return;
+            }
+            Line | Level => return,
+        }
+    }
+
+    pub fn deck_press(&self, x: i32, y: i32) {
+        // Desde aquí las teclas son del reproductor; Escape las devuelve a la lista.
+        unsafe { SetFocus(self.window) };
+        let part = self.part_at(x, y);
+        if matches!(part, Line | Level) {
+            self.deck.held.set(Some(part));
+            unsafe { SetCapture(self.window) };
+            return self.deck_drag(x);
+        }
+        if part != Picture {
+            self.deck.down.set(Some(part));
+            self.repaint_deck();
+        }
+        self.act(part);
+    }
+
+    /// Dos clics sobre la imagen la agrandan; sobre un mando son dos pulsaciones.
+    pub fn deck_twice(&self, x: i32, y: i32) {
+        let part = self.part_at(x, y);
+        if part == Picture {
+            // El primero la ha puesto en marcha o la ha parado: se queda como estaba.
+            self.play();
+            self.act(Large);
+        } else {
+            self.deck_press(x, y);
+        }
+    }
+
+    fn deck_drag(&self, x: i32) {
+        let Some(part) = self.deck.held.get() else { return };
+        let Some((_, line)) = self.places().into_iter().find(|p| p.0 == part) else { return };
+        match part {
+            Line => self.go(share(&line, x) * self.times().1),
+            _ => self.set_volume(share(&line, x)),
+        }
+    }
+
+    pub fn deck_move(&self, x: i32, y: i32) {
+        if self.deck.held.get().is_some() {
+            return self.deck_drag(x);
+        }
+        let part = Some(self.part_at(x, y)).filter(|p| *p != Picture);
+        if self.deck.hot.replace(part) != part {
+            self.repaint_deck();
+            let mut track = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.window, dwHoverTime: 0 };
+            unsafe { TrackMouseEvent(&mut track) };
+        }
+    }
+
+    pub fn deck_up(&self) {
+        if self.deck.down.take().is_some() {
+            self.repaint_deck();
+        }
+    }
+
+    pub fn deck_leave(&self) {
+        self.deck_up();
+        if self.deck.hot.take().is_some() {
+            self.repaint_deck();
+        }
+    }
+
+    /// Se suelta lo que se arrastraba.
+    pub fn deck_release(&self) {
+        match self.deck.held.take() {
+            Some(Level) => settings::keep_volume(self.deck.volume.get()),
+            Some(Line) if !self.deck.going.get() => self.deck.target.set(None),
+            _ => return,
+        }
+        self.repaint_deck();
+    }
+
+    pub fn deck_key(&self, key: u16) -> bool {
+        const M: u16 = b'M' as u16;
+        const F: u16 = b'F' as u16;
+        if !self.is_media() {
+            return false;
+        }
+        match key {
+            VK_SPACE => self.play(),
+            VK_LEFT => self.go(self.times().0 - 5.0),
+            VK_RIGHT => self.go(self.times().0 + 5.0),
+            VK_HOME => self.go(0.0),
+            VK_UP => self.louder(1.0),
+            VK_DOWN => self.louder(-1.0),
+            M => self.act(Speaker),
+            F | VK_RETURN => self.act(Large),
+            _ => return false,
+        }
+        true
+    }
+
+    /// El reproductor cuenta que algo ha pasado.
+    pub fn deck_news(&self, news: News) {
+        match news {
+            News::Failed => return self.played_badly(),
+            News::Refused => {
+                self.deck.rate.set(0);
+                self.with_player(|p| p.set_rate(1.0));
+            }
+            // El sonido no existe hasta que el archivo está abierto.
+            News::Ready => self.tune(),
+            News::Arrived => {
+                let asked = self.deck.target.get();
+                let here = self.with_player(Player::times).unwrap_or_default().0;
+                self.deck.going.set(false);
+                // Mientras viajaba se pudo pedir otro sitio.
+                if asked.is_some_and(|to| (to - here).abs() > 1.0) && self.deck.last.replace(asked) != asked {
+                    self.send_there();
+                } else if self.deck.held.get() != Some(Line) {
+                    self.deck.target.set(None);
+                }
+            }
+            News::Ended if self.deck.repeat.get() => {
+                self.deck.playing.set(true);
+                self.with_player(Player::again);
+            }
+            News::Ended => self.deck.playing.set(false),
+            News::Other => {
+                if let Some(now) = self.with_player(Player::playing) {
+                    self.deck.playing.set(now);
+                }
+            }
+        }
+        self.repaint_deck();
+    }
+
+    pub fn deck_tick(&self) {
+        if self.with_player(Player::playing) == Some(true) {
+            self.deck.playing.set(true);
+            self.repaint_deck();
+        }
+    }
+
+    /// Lo que hace el mando bajo el ratón: sale en el pie, donde los datos del archivo.
+    pub fn deck_hint(&self) -> Option<String> {
+        let deck = &self.deck;
+        Some(match deck.held.get().or(deck.hot.get()).filter(|_| self.is_media())? {
+            Picture | Line => return None,
+            Play if deck.playing.get() => "Pausar (Espacio)".into(),
+            Play => "Reproducir (Espacio)".into(),
+            Back => "10 segundos atrás".into(),
+            Forward => "30 segundos adelante".into(),
+            Speaker if deck.muted.get() || deck.volume.get() == 0.0 => "Quitar el silencio (M)".into(),
+            Speaker => "Silenciar (M)".into(),
+            Level => format!("Volumen: {} %", (deck.volume.get() * 100.0).round()),
+            Speed => "Velocidad".into(),
+            Repeat if deck.repeat.get() => "No repetir".into(),
+            Repeat => "Repetir".into(),
+            Large => "Ver en grande o en el panel (F)".into(),
+        })
+    }
+
+    pub fn paint_deck(&self, dc: HDC) {
+        let (t, deck) = (self.theme.get(), &self.deck);
+        let (at, whole) = self.times();
+        let playing = deck.playing.get();
+        let silent = deck.muted.get() || deck.volume.get() == 0.0;
+        // Una línea con su parte llena y su punto.
+        let slide = |line: &RECT, part: f64, on: bool, thick: bool| {
+            let (middle, half) = ((line.top + line.bottom) / 2, self.px(2) + thick as i32);
+            let track = RECT { top: middle - half, bottom: middle + half, ..*line };
+            round(dc, &track, half, t.line, t.line);
+            if on {
+                let to = line.left + ((line.right - line.left) as f64 * part.clamp(0.0, 1.0)) as i32;
+                if to > line.left + half {
+                    round(dc, &RECT { right: to, ..track }, half, t.accent, t.accent);
+                }
+                let dot = if thick { self.px(7) } else { self.px(5) };
+                round(dc, &RECT { left: to - dot, right: to + dot, top: middle - dot, bottom: middle + dot }, dot, t.accent, t.accent);
+            }
+        };
+        for (part, area) in self.places() {
+            let hot = deck.held.get().or(deck.hot.get()) == Some(part);
+            let down = deck.down.get() == Some(part);
+            let glyph = match part {
+                Line => {
+                    slide(&area, if whole > 0.0 { at / whole } else { 0.0 }, whole > 0.0, hot);
+                    if whole > 0.0 {
+                        draw(dc, self.font.get(), t.quiet, &clock(at), RECT { left: self.px(6), right: area.left - self.px(10), ..area }, DT_RIGHT);
+                        draw(dc, self.font.get(), t.quiet, &clock(whole), RECT { left: area.right + self.px(10), right: area.right + self.px(56), ..area }, DT_LEFT);
+                    }
+                    continue;
+                }
+                Level => {
+                    slide(&area, if silent { 0.0 } else { deck.volume.get() }, true, hot);
+                    continue;
+                }
+                Play => {
+                    let color = if down { t.quiet } else if hot { t.accent } else { t.text };
+                    draw(dc, deck.large.get(), color, if playing { "\u{F8AE}" } else { "\u{F5B0}" }, area, DT_CENTER);
+                    continue;
+                }
+                Back => "\u{ED3C}",
+                Forward => "\u{ED3D}",
+                Speaker if silent => "\u{E74F}",
+                Speaker if deck.volume.get() < 0.34 => "\u{E993}",
+                Speaker if deck.volume.get() < 0.67 => "\u{E994}",
+                Speaker => "\u{E995}",
+                Repeat => "\u{E8EE}",
+                Large => "\u{E740}",
+                Speed | Picture => "",
+            };
+            if hot {
+                round(dc, &area, self.px(4), t.hot, t.hot);
+            }
+            let color = match part {
+                Back | Forward if whole <= 0.0 => t.disabled,
+                Repeat if deck.repeat.get() => t.accent,
+                Speed if deck.rate.get() != 0 => t.accent,
+                _ if down => t.quiet,
+                _ => t.text,
+            };
+            if part == Speed {
+                draw(dc, self.font.get(), color, &speed(RATES[deck.rate.get()]), area, DT_CENTER);
+            } else {
+                draw(dc, deck.glyphs.get(), color, glyph, area, DT_CENTER);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn controls_fit_at_any_width() {
+        for scale in [1, 2] {
+            for width in 60..1400 {
+                let area = RECT { left: 0, top: 0, right: width * scale, bottom: 500 * scale };
+                let all = places(&area, |units| units * scale);
+                assert!(all.iter().any(|p| p.0 == Play));
+                for (i, (part, a)) in all.iter().enumerate() {
+                    assert!(a.right > a.left && a.bottom <= area.bottom, "{part:?} {width}");
+                    if width >= 130 {
+                        assert!(a.left >= 0 && a.right <= area.right, "{part:?} {width}");
+                        let over = all[i + 1..].iter().find(|(_, b)| a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom);
+                        assert!(over.is_none(), "{part:?} {over:?} {width}", over = over.map(|o| o.0));
+                    }
+                }
+            }
+        }
+        let wide = places(&RECT { left: 0, top: 0, right: 420, bottom: 500 }, |units| units);
+        assert_eq!(wide.len(), 9);
+    }
+
+    #[test]
+    fn reads_a_line() {
+        let line = RECT { left: 100, top: 0, right: 300, bottom: 10 };
+        assert_eq!((share(&line, 0), share(&line, 200), share(&line, 999)), (0.0, 0.5, 1.0));
+        assert_eq!((speed(1.0), speed(1.25)), ("1×".into(), "1,25×".into()));
+    }
+}

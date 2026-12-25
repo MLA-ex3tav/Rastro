@@ -160,7 +160,7 @@ pub fn read(folder: &str, show_hidden: bool) -> io::Result<Vec<Row>> {
             let system = attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) == FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
             if !system && (show_hidden || attributes & FILE_ATTRIBUTE_HIDDEN == 0) {
                 let dir = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
-                let size = (!dir).then(|| ((data.nFileSizeHigh as u64) << 32) | data.nFileSizeLow as u64);
+                let size = (!dir).then_some(((data.nFileSizeHigh as u64) << 32) | data.nFileSizeLow as u64);
                 let modified = Some(((data.ftLastWriteTime.dwHighDateTime as u64) << 32) | data.ftLastWriteTime.dwLowDateTime as u64);
                 let hidden = attributes & FILE_ATTRIBUTE_HIDDEN != 0;
                 let name = String::from_utf16_lossy(&raw[..len]);

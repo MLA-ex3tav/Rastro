@@ -169,6 +169,24 @@ pub fn round(dc: HDC, area: &RECT, radius: i32, color: COLORREF, border: COLORRE
     }
 }
 
+/// Un color por encima de lo que haya, dejándolo ver, y con su borde entero.
+pub fn veil(dc: HDC, area: &RECT, color: COLORREF) {
+    let how = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 80, AlphaFormat: 0 };
+    unsafe {
+        let source = CreateCompatibleDC(dc);
+        let dot = CreateCompatibleBitmap(dc, 1, 1);
+        let old = SelectObject(source, dot);
+        SetPixel(source, 0, 0, color);
+        AlphaBlend(dc, area.left, area.top, area.right - area.left, area.bottom - area.top, source, 0, 0, 1, 1, how);
+        SelectObject(source, old);
+        DeleteObject(dot);
+        DeleteDC(source);
+        let brush = CreateSolidBrush(color);
+        FrameRect(dc, area, brush);
+        DeleteObject(brush);
+    }
+}
+
 pub fn draw(dc: HDC, font: HFONT, color: COLORREF, text: &str, mut area: RECT, style: u32) {
     // Con el NUL final: DrawTextW lee el primer carácter aunque la longitud sea 0.
     let text = wide(text);

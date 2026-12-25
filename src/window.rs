@@ -39,7 +39,7 @@ use crate::{
     app::{App, Event, Listing, Phase, Query, ThumbKey, Watch},
     copier, copy, drop,
     folder::{self, History, Key, Move, Place, Row, crumbs, wide},
-    install, rename,
+    install, mount, rename,
     shell::{self, Chosen},
     preview::{Preview, WM_VIEW},
     settings::{self, Action},
@@ -47,6 +47,9 @@ use crate::{
     undo::{self, Deed, Undo},
     update::{self, News},
 };
+
+mod peek;
+mod sweep;
 
 pub const CLASS: &str = "RastroVentana";
 const WM_EVENT: u32 = WM_APP;
@@ -103,6 +106,8 @@ const COPY_PATH: usize = 33;
 const OPEN: usize = 34;
 const CHECK_UPDATE: usize = 35;
 const OPEN_TAB: usize = 36;
+/// El «Abrir en Rastro» del clic derecho: estando ya dentro, no abre otra ventana.
+const OWN_VERB: &str = "rastro";
 const CLOSE_TAB: usize = 37;
 const COPY_ACROSS: usize = 38;
 const MOVE_ACROSS: usize = 39;
@@ -114,6 +119,11 @@ const UNPACK: usize = 44;
 const PACK: usize = 45;
 const PIN: usize = 46;
 const UNDO: usize = 47;
+const UNPACK_TO: usize = 48;
+const MOUNT: usize = 49;
+const UNMOUNT: usize = 50;
+const EJECT: usize = 51;
+const MAKE_ISO: usize = 52;
 
 struct Button {
     id: usize,
@@ -427,6 +437,9 @@ struct Ui {
     /// Mientras se arrastra un borde: cuál y a qué distancia de la línea se agarró.
     dragging: Cell<Option<(Edge, i32)>>,
     large: Cell<bool>,
+    /// Dónde se abrió solo el panel, y dónde se cerró a mano.
+    auto: RefCell<Option<Place>>,
+    dismissed: RefCell<Option<Place>>,
     /// Lo que se está viendo.
     viewed: RefCell<Option<Viewed>>,
     viewed_row: Cell<usize>,
@@ -452,6 +465,9 @@ struct Ui {
     name_next: Cell<bool>,
     cut: RefCell<(u32, HashSet<String>)>,
     last_focus: Cell<HWND>,
+    /// El recuadro para elegir varios, y lo que había al pulsar.
+    press: RefCell<Option<sweep::Press>>,
+    sweep: RefCell<Option<sweep::Sweep>>,
     /// Versión nueva disponible, y si ya se está descargando.
     newer: RefCell<Option<String>>,
     updating: Cell<bool>,
@@ -600,6 +616,8 @@ unsafe fn create(start: Place, session: &str, keeps: bool) {
             panel_width: Cell::new(settings::panel_width()),
             dragging: Cell::new(None),
             large: Cell::new(false),
+            auto: RefCell::default(),
+            dismissed: RefCell::default(),
             viewed: RefCell::default(),
             viewed_row: Cell::new(0),
             thumbs: RefCell::default(),
@@ -614,6 +632,8 @@ unsafe fn create(start: Place, session: &str, keeps: bool) {
             tasks: RefCell::default(),
             undo: RefCell::default(),
             phase: Cell::new(Phase::Idle),
+            press: RefCell::default(),
+            sweep: RefCell::default(),
             name_next: Cell::new(false),
             cut: RefCell::default(),
             last_focus: Cell::new(list),
@@ -1085,7 +1105,7 @@ impl Ui {
         let search = RECT { left: all.right - gap - search_width, top, right: all.right - gap, bottom };
         let address = RECT { left: self.px(164), top, right: search.left - gap, bottom };
         let side = if all.right < self.px(680) { 0 } else { self.px(220) };
-        let panel = if self.panel.get() && all.right > self.px(760) {
+        let panel = if self.panel_open() && all.right > self.px(760) {
             // Ni el panel ni la lista se quedan sin sitio, aunque la ventana encoja.
             let wanted = self.panel_width.get().map_or((all.right * 2 / 5).min(self.px(420)), |units| self.px(units));
             wanted.min(all.right - side - self.px(300)).max(self.px(220))
@@ -1426,7 +1446,7 @@ impl Ui {
             _ if is(CDIS_SELECTED) => t.pressed,
             _ if is(CDIS_HOT) => t.hot,
             _ if info.id == THUMBS && self.as_thumbs.get() => t.pressed,
-            _ if info.id == PANEL && (self.panel.get() || self.large.get()) => t.pressed,
+            _ if info.id == PANEL && (self.panel_open() || self.large.get()) => t.pressed,
             _ if info.id == SPLIT && self.split.get() => t.pressed,
             _ if filtering => t.pressed,
             _ => floor,
@@ -1660,6 +1680,16 @@ impl Ui {
                 self.say(&text);
                 self.each(|| self.search_again());
             }
+            Event::Mounted { drive, note } => {
+                if !note.is_empty() {
+                    self.say(&note);
+                }
+                if let Some(drive) = drive {
+                    self.navigate(Place::Folder(drive), Move::New, None);
+                } else {
+                    self.each(|| self.refresh(None));
+                }
+            }
             _ => {}
         }
     }
@@ -1736,6 +1766,8 @@ impl Ui {
 
     fn listed(&self, turn: u64, listing: Listing) {
         let Listing { place, step, choose, rows, total } = listing;
+        // Las filas cambian de número.
+        self.sweep_end();
         if self.editing() {
             if step == Move::Stay {
                 return self.dirty.set(true);
@@ -2071,10 +2103,10 @@ impl Ui {
             }
             CUT | DELETE | DELETE_FOREVER | RENAME => files && unsafe { SendMessageW(self.list, LVM_GETSELECTEDCOUNT, 0, 0) } > 0,
             UPDATE | NOW => !self.updating.get(),
-            SIZES | TWINS => files,
+            SIZES | TWINS => files || matches!(self.selected().as_slice(), [one] if self.rows.borrow().get(*one).is_some_and(|r| r.dir)),
             UNDO => !self.undo.borrow().is_empty(),
-            PACK => files && unsafe { SendMessageW(self.list, LVM_GETSELECTEDCOUNT, 0, 0) } > 0,
-            UNPACK => {
+            PACK | MAKE_ISO => files && unsafe { SendMessageW(self.list, LVM_GETSELECTEDCOUNT, 0, 0) } > 0,
+            UNPACK | UNPACK_TO => {
                 let rows = self.selected();
                 files && !rows.is_empty() && rows.len() <= 50 && self.chosen().iter().all(|r| !r.dir && archive::can_unpack(&r.extension()))
             }
@@ -2161,12 +2193,7 @@ impl Ui {
             }
             THUMBS => self.show_thumbs(!self.as_thumbs.get()),
             PANEL if self.large.get() => self.show_large(false),
-            PANEL => {
-                self.panel.set(!self.panel.get());
-                self.layout();
-                self.view_chosen();
-                self.drop_view();
-            }
+            PANEL => self.toggle_panel(),
             PROPERTIES => {
                 let mut paths = self.chosen_paths();
                 if paths.is_empty() && !self.now().folder().is_empty() {
@@ -2202,12 +2229,17 @@ impl Ui {
             PICK_COPIES => self.pick_copies(),
             UNDO => self.undo_last(),
             FILTER => self.filter_menu(),
-            PACK | UNPACK => {
+            PACK | UNPACK | UNPACK_TO => {
                 let (app, paths) = (self.app, self.chosen_paths());
-                let folder = match self.now() {
-                    Place::Folder(folder) => folder,
-                    // Lo elegido puede venir de varias carpetas: va con lo primero.
-                    _ => Path::new(&paths[0]).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+                let folder = if command == UNPACK_TO {
+                    let Some(picked) = mount::pick_folder(self.window, "Elige dónde extraer") else { return };
+                    picked
+                } else {
+                    match self.now() {
+                        Place::Folder(folder) => folder,
+                        // Lo elegido puede venir de varias carpetas: va con lo primero.
+                        _ => Path::new(&paths[0]).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+                    }
                 };
                 thread::spawn(move || {
                     let tell = |done: Result<String, &'static str>, what| {
@@ -2218,9 +2250,56 @@ impl Ui {
                     };
                     if command == PACK {
                         tell(copier::pack(&paths, &folder), "comprimir");
+                    } else if command == UNPACK_TO {
+                        paths.iter().for_each(|path| tell(copier::unpack_to(path, &folder), "extraer"));
                     } else {
                         paths.iter().for_each(|path| tell(copier::unpack(path), "extraer"));
                     }
+                });
+            }
+            MOUNT => {
+                if let [path] = self.chosen_paths().as_slice() {
+                    let (app, path) = (self.app, path.clone());
+                    self.say("Montando imagen…");
+                    thread::spawn(move || match mount::mount(&path) {
+                        Ok(Some(drive)) => app.send(Event::Mounted { drive: Some(drive.clone()), note: format!("Imagen montada en {drive}") }),
+                        Ok(None) => app.send(Event::Mounted { drive: None, note: "Imagen montada".into() }),
+                        Err(problem) => app.send(Event::Opened { problem: Some(problem) }),
+                    });
+                }
+            }
+            UNMOUNT => {
+                if let [path] = self.chosen_paths().as_slice() {
+                    let (app, path) = (self.app, path.clone());
+                    self.say("Desmontando imagen…");
+                    thread::spawn(move || match mount::unmount(&path) {
+                        Ok(()) => app.send(Event::Mounted { drive: None, note: "Imagen desmontada".into() }),
+                        Err(problem) => app.send(Event::Opened { problem: Some(problem) }),
+                    });
+                }
+            }
+            EJECT => {
+                if let [path] = self.chosen_paths().as_slice() {
+                    let (app, path) = (self.app, path.clone());
+                    thread::spawn(move || match mount::eject(&path) {
+                        Ok(()) => app.send(Event::Mounted { drive: None, note: format!("Unidad {path} expulsada") }),
+                        Err(problem) => app.send(Event::Opened { problem: Some(problem) }),
+                    });
+                }
+            }
+            MAKE_ISO => {
+                let (app, paths) = (self.app, self.chosen_paths());
+                let folder = match self.now() {
+                    Place::Folder(folder) => folder,
+                    _ => Path::new(&paths[0]).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+                };
+                self.say("Creando imagen ISO…");
+                thread::spawn(move || match mount::create_iso(&paths, &folder) {
+                    Ok(iso) => {
+                        let name = Path::new(&iso).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(iso);
+                        app.send(Event::Mounted { drive: None, note: format!("Imagen creada: {name}") });
+                    }
+                    Err(problem) => app.send(Event::Opened { problem: Some(problem) }),
                 });
             }
             PIN => {
@@ -2230,7 +2309,7 @@ impl Ui {
                     self.turn_pin(&one.path());
                 }
             }
-            OPEN => self.open(self.chosen().iter().map(|r| (r.path(), r.dir)).collect()),
+            OPEN => self.open_chosen(),
             TERMINAL => {
                 let folder = self.now().folder().to_owned();
                 let app = self.app;
@@ -2448,7 +2527,11 @@ impl Ui {
 
     /// Lleva a la vista previa lo elegido, si está abierta y ha cambiado.
     fn view_chosen(&self) {
-        if !(self.panel.get() || self.large.get()) || self.editing() || self.deleting.borrow().is_some() {
+        if self.editing() || self.deleting.borrow().is_some() || self.sweeping() {
+            return;
+        }
+        self.peek();
+        if !(self.panel_open() || self.large.get()) {
             return;
         }
         let row = match self.selected().as_slice() {
@@ -2491,7 +2574,7 @@ impl Ui {
 
     /// Cerrada del todo: que no se quede ningún archivo abierto detrás, ni una foto ocupando memoria.
     fn drop_view(&self) {
-        if !self.large.get() && !self.panel.get() {
+        if !self.large.get() && !self.panel_open() {
             self.preview.clear("");
             *self.viewed.borrow_mut() = None;
         }
@@ -2532,6 +2615,15 @@ impl Ui {
         if self.now().is_report() && !self.rows.borrow().is_empty() {
             self.app.still_there(self.turn.get(), self.rows.borrow().clone());
         }
+    }
+
+    /// Doble clic, Intro y «Abrir»: una foto se ve en grande aquí. Con «Abrir con» sigue saliendo a otro programa.
+    fn open_chosen(&self) {
+        let rows = self.chosen();
+        if matches!(rows.as_slice(), [one] if !one.dir && crate::preview::is_picture(&one.extension())) {
+            return self.show_large(true);
+        }
+        self.open(rows.iter().map(|r| (r.path(), r.dir)).collect());
     }
 
     fn open(&self, targets: Vec<(String, bool)>) {
@@ -2609,7 +2701,7 @@ impl Ui {
                 let Some(path) = path.filter(|p| !p.is_empty()) else { return };
                 let mut extras = vec![(OPEN_TAB, "Abrir en otra pestaña"), (SIZES, "Ver qué ocupa espacio"), (TWINS, "Buscar duplicados")];
                 extras.extend(self.pin_text(&path).map(|text| (PIN, text)));
-                match shell::popup(self.window as isize, std::slice::from_ref(&path), point.x, point.y, shift, &["open"], &extras) {
+                match shell::popup(self.window as isize, std::slice::from_ref(&path), point.x, point.y, shift, &["open", OWN_VERB], &extras) {
                     Chosen::Verb(_) => self.navigate(Place::of(&path), Move::New, None),
                     Chosen::Extra(OPEN_TAB) => self.new_tab(Place::of(&path)),
                     Chosen::Extra(SIZES) => self.navigate(Place::Sizes(path), Move::New, None),
@@ -2650,12 +2742,20 @@ impl Ui {
             }
             self.release_viewed();
             let paths: Vec<String> = rows.iter().map(Row::path).collect();
-            let mine: &[&str] = if self.now() == Place::Computer { &["open"] } else if shift { &["rename", "open"] } else { &["rename", "open", "delete"] };
+            let mine: &[&str] = if self.now() == Place::Computer { &["open", OWN_VERB] } else if shift { &["rename", "open", OWN_VERB] } else { &["rename", "open", "delete", OWN_VERB] };
             let one_folder = matches!(rows.as_slice(), [one] if one.dir);
+            let one_image = matches!(rows.as_slice(), [one] if !one.dir && mount::is_mountable(&one.extension()));
+            let image_mounted = one_image && mount::is_mounted(&paths[0]);
+            let one_eject = self.now() == Place::Computer && matches!(rows.as_slice(), [one] if one.dir && mount::can_eject(&one.path()));
             let pin = if one_folder { self.pin_text(&paths[0]) } else { None };
             let extras: Vec<(usize, &str)> = [
+                (one_image && !image_mounted, MOUNT, "Montar"),
+                (image_mounted, UNMOUNT, "Desmontar"),
+                (one_eject, EJECT, "Expulsar"),
                 (self.allowed(UNPACK), UNPACK, "Extraer aquí"),
+                (self.allowed(UNPACK_TO), UNPACK_TO, "Extraer en…"),
                 (self.allowed(PACK), PACK, "Comprimir en ZIP"),
+                (self.allowed(MAKE_ISO), MAKE_ISO, "Crear imagen ISO"),
                 (one_folder, OPEN_TAB, "Abrir en otra pestaña"),
                 (pin.is_some(), PIN, pin.unwrap_or_default()),
                 (one_folder, SIZES, "Ver qué ocupa espacio"),
@@ -2674,7 +2774,7 @@ impl Ui {
                 Chosen::Verb(verb) if verb == "rename" && rows.len() > 1 => self.rename_many(),
                 Chosen::Verb(verb) if verb == "rename" => self.start_rename(),
                 Chosen::Verb(verb) if verb == "delete" => self.command(DELETE),
-                Chosen::Verb(_) => self.open(rows.iter().map(|r| (r.path(), r.dir)).collect()),
+                Chosen::Verb(_) => self.open_chosen(),
                 Chosen::Handled | Chosen::Missing => self.search_again(),
             }
         }
@@ -2719,6 +2819,9 @@ impl Ui {
             return false;
         }
         let (key, control, shift, alt) = (message.wParam as u16, pressed(VK_CONTROL), pressed(VK_SHIFT), pressed(VK_MENU));
+        if key == VK_ESCAPE && self.sweep_cancel() {
+            return true;
+        }
         let focus = unsafe { GetFocus() };
         let (in_list, in_text) = (focus == self.list, focus == self.address || focus == self.search);
         // Mientras se escribe un nombre, todo es para ese cuadro.
@@ -3170,6 +3273,7 @@ impl Ui {
                     }
                     PostMessageW(self.window, WM_TASK, 0, 0);
                 }
+                LVN_BEGINDRAG if self.sweep_takes_drag() => {}
                 LVN_BEGINDRAG => {
                     let paths = self.chosen_paths();
                     if self.now() != Place::Computer && !paths.is_empty() {
@@ -3314,6 +3418,7 @@ impl Ui {
                 if !self.as_thumbs.get() {
                     self.hide_column_lines(info.nmcd.hdc);
                 }
+                self.draw_sweep(info.nmcd.hdc);
                 if !self.rows.borrow().is_empty() || self.loading.get() {
                     return CDRF_DODEFAULT as LRESULT;
                 }
@@ -3370,10 +3475,32 @@ impl Ui {
 unsafe extern "system" fn list_procedure(list: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, _: usize, pane: usize) -> LRESULT {
     unsafe {
         if let Some(ui) = ui() {
+            let at = POINT { x: lparam as i16 as i32, y: (lparam >> 16) as i16 as i32 };
             match message {
+                WM_LBUTTONDOWN => {
+                    if ui.within(pane, || ui.sweep_press(at)) {
+                        return 0;
+                    }
+                    let result = DefSubclassProc(list, message, wparam, lparam);
+                    ui.within(pane, || ui.sweep_pressed());
+                    return result;
+                }
+                WM_MOUSEMOVE | WM_LBUTTONUP | WM_CAPTURECHANGED | WM_RBUTTONDOWN | WM_RBUTTONUP if ui.sweeping() => {
+                    match message {
+                        // Se soltó fuera, donde no se pudo ver.
+                        WM_MOUSEMOVE if wparam & 1 != 0 => ui.within(pane, || ui.sweep_to(at)),
+                        WM_RBUTTONDOWN | WM_RBUTTONUP => {}
+                        _ => ui.sweep_end(),
+                    }
+                    return 0;
+                }
+                WM_TIMER if wparam == sweep::TIMER_ROLL => {
+                    ui.within(pane, || ui.sweep_roll());
+                    return 0;
+                }
                 // Con la rueda se abre en otra pestaña.
                 WM_MBUTTONUP => {
-                    let mut hit = LVHITTESTINFO { pt: POINT { x: lparam as i16 as i32, y: (lparam >> 16) as i16 as i32 }, ..zeroed() };
+                    let mut hit = LVHITTESTINFO { pt: at, ..zeroed() };
                     let row = SendMessageW(list, LVM_HITTEST, 0, &mut hit as *mut _ as isize);
                     let folder = usize::try_from(row).ok().and_then(|row| ui.panes[pane].rows.borrow().get(row).filter(|r| r.dir).map(Row::path));
                     if let Some(folder) = folder {
@@ -3460,6 +3587,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                     TIMER_COUNT => ui.each(|| ui.count()),
                     TIMER_SLOW => ui.each(|| ui.still_opening()),
                     TIMER_DELETE => ui.delete_now(),
+                    peek::TIMER_PEEK => ui.peek_now(),
                     TIMER_SETTLE => ui.settle(),
                     TIMER_LEAVE if undo::busy() => {
                         SetTimer(window, TIMER_LEAVE, 200, None);

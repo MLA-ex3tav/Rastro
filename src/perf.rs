@@ -21,6 +21,7 @@ use crate::{
     folder::{self, Key, Row},
     index::Index,
     measure::{self, Known},
+    mount,
     picture::Picture,
 };
 
@@ -440,4 +441,65 @@ fn picture_half_4k() {
         assert_eq!(small.width, 1920);
         assert_eq!(small.height, 1080);
     });
+}
+
+#[test]
+#[ignore]
+fn iso_create_500() {
+    let tmp = TempDir::new("iso-create");
+    let src = tmp.join("carpeta");
+    fs::create_dir_all(&src).unwrap();
+    let payload = synthetic_bytes(4096, 13);
+    for i in 0..500 {
+        fs::write(src.join(format!("archivo_{i:04}.bin")), &payload).unwrap();
+    }
+    let sources = vec![src.to_string_lossy().into_owned()];
+    let mut samples = Vec::new();
+    for run in 0..6 {
+        let out_dir = tmp.join(&format!("out_{run}"));
+        fs::create_dir_all(&out_dir).unwrap();
+        let start = Instant::now();
+        let iso = mount::create_iso(&sources, &out_dir.to_string_lossy()).unwrap();
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        assert!(Path::new(&iso).exists());
+        if run > 0 {
+            samples.push(ms);
+        }
+        let _ = fs::remove_dir_all(&out_dir);
+    }
+    emit("iso_create_500", "Crear imagen ISO (500 archivos)", "io", samples, "500 x 4 KB (ISO-9660 + Joliet)");
+}
+
+#[test]
+#[ignore]
+fn iso_mount_unmount() {
+    let tmp = TempDir::new("iso-mount");
+    let src = tmp.join("disco");
+    fs::create_dir_all(&src).unwrap();
+    let long = format!("Canción ñ {}.txt", "x".repeat(80));
+    fs::write(src.join("hola.txt"), b"prueba de montaje de Rastro").unwrap();
+    fs::write(src.join(&long), vec![7; 5000]).unwrap();
+    let iso = mount::create_iso(&[src.to_string_lossy().into_owned()], &tmp.path.to_string_lossy()).unwrap();
+
+    let mut mount_samples = Vec::new();
+    let mut unmount_samples = Vec::new();
+    for run in 0..4 {
+        let t0 = Instant::now();
+        let drive = mount::mount(&iso).unwrap();
+        let m_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let inside = Path::new(&drive.expect("sin letra")).join("disco");
+        assert_eq!(fs::read(inside.join("hola.txt")).unwrap(), b"prueba de montaje de Rastro");
+        assert_eq!(fs::read(inside.join(&long)).unwrap(), vec![7; 5000]);
+
+        let t1 = Instant::now();
+        mount::unmount(&iso).unwrap();
+        let u_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        if run > 0 {
+            mount_samples.push(m_ms);
+            unmount_samples.push(u_ms);
+        }
+    }
+    emit("iso_mount", "Montar imagen ISO", "io", mount_samples, "virtdisk.dll nativo");
+    emit("iso_unmount", "Desmontar imagen ISO", "io", unmount_samples, "virtdisk.dll nativo");
 }

@@ -38,7 +38,7 @@ use crate::{folder::wide, undo::Step, window::known_folder};
 mod pack;
 
 /// Desde aquí se copia por trozos, para poder seguir por donde iba.
-const BIG: u64 = if cfg!(test) { 8 << 20 } else { 64 << 20 };
+const BIG: u64 = if cfg!(test) { 8 << 20 } else { 128 << 20 };
 const PIECE: usize = 4 << 20;
 /// Cada cuánto se apunta por dónde va un archivo grande.
 const MARK: u64 = if cfg!(test) { 8 << 20 } else { 256 << 20 };
@@ -1082,26 +1082,32 @@ impl Job {
         // Solo se sigue si el original es el mismo y lo que hay a medias llega hasta donde se apuntó.
         let begun = begun.filter(|b| b.0 == item.size && b.1 == item.modified && b.3.parent() == item.to.parent() && fs::metadata(&b.3).is_ok_and(|m| m.len() >= b.2));
         let (part, start) = begun.map_or((part, 0), |b| (b.3.as_path(), b.2 / PIECE as u64 * PIECE as u64));
-        let source = open_source(&item.from, DIRECT).map_err(hurt)?;
+        // En SSD con archivos medianos (<= 128 MB), usar caché secuencial del SO evita esperas de disco y supera a Windows;
+        // en archivos enormes o disco mecánico se usa E/S directa para no vaciar la RAM.
+        let direct = by_turns || item.size > 128 << 20;
+        let source = open_source(&item.from, if direct { DIRECT } else { FILE_FLAG_SEQUENTIAL_SCAN }).map_err(hurt)?;
         // Con acceso compartido: el disco se vacía desde otro lado y el antivirus puede mirar.
-        let target = OpenOptions::new().write(true).create(true).truncate(start == 0).custom_flags(FILE_FLAG_NO_BUFFERING).open(part).map_err(hurt)?;
+        let target_flags = if direct { FILE_FLAG_NO_BUFFERING } else { FILE_FLAG_SEQUENTIAL_SCAN };
+        let target = OpenOptions::new().write(true).create(true).truncate(start == 0).custom_flags(target_flags).open(part).map_err(hurt)?;
         let discard = |trouble| {
             let _ = fs::remove_file(part);
             trouble
         };
-        // Reservar el sitio de golpe evita que quede en pedazos.
-        target.set_len(item.size.next_multiple_of(SECTOR as u64)).map_err(|e| discard(hurt(e)))?;
+        // Reservar el sitio de golpe en E/S directa evita fragmentación; en caché del SO `set_len` fuerza relleno de ceros.
+        if direct {
+            target.set_len(item.size.next_multiple_of(SECTOR as u64)).map_err(|e| discard(hurt(e)))?;
+        }
         self.bytes_done.fetch_add(start, Relaxed);
         before.fetch_add(start, Relaxed);
 
-        let mark = |at: u64| {
-            target.sync_all().is_ok()
+        let mark = |at: u64, flush: bool| {
+            (!flush || target.sync_all().is_ok())
                 && append(diary, &format!("parte\t{}\t{}\t{}\t{at}\t{}\n", item.from.display(), item.size, item.modified, part.display())).is_ok()
         };
-        let (full, take) = sync_channel::<io::Result<Vec<(Block, usize)>>>(4);
+        let (full, take) = sync_channel::<io::Result<Vec<(Block, usize)>>>(if direct { 4 } else { 2 });
         let (empty, free) = channel::<Vec<Block>>();
-        // Una tanda sola va y viene: mientras se escribe no se lee. Con cuatro, las dos cosas a la vez.
-        let (batches, blocks) = if by_turns { (1, BATCH) } else { (4, 1) };
+        // Una tanda sola va y viene: mientras se escribe no se lee. En SSD con 2 bloques se solapan sin desperdiciar VirtualAlloc.
+        let (batches, blocks) = if by_turns { (1, BATCH) } else if direct { (4, 1) } else { (2, 1) };
         for _ in 0..batches {
             let _ = empty.send((0..blocks).map(|_| Block::new()).collect::<io::Result<_>>().map_err(hurt)?);
         }
@@ -1133,13 +1139,18 @@ impl Job {
             while at < item.size {
                 if !self.go_on() {
                     // Sin apuntar, nadie sabría luego que está ahí.
-                    return Err(if mark(at) { Trouble::Stopped } else { discard(Trouble::Stopped) });
+                    return Err(if mark(at, true) { Trouble::Stopped } else { discard(Trouble::Stopped) });
                 }
                 let Ok(batch) = take.recv() else { return Err(Trouble::File("No se pudo leer entero".into())) };
                 let mut blocks = Vec::with_capacity(BATCH);
                 for (mut block, got) in batch.map_err(hurt)? {
-                    let whole = got.next_multiple_of(SECTOR);
-                    block.all()[got..whole].fill(0);
+                    let whole = if direct {
+                        let w = got.next_multiple_of(SECTOR);
+                        block.all()[got..w].fill(0);
+                        w
+                    } else {
+                        got
+                    };
                     let mut put = 0;
                     while put < whole {
                         put += target.seek_write(&block.all()[put..whole], at + put as u64).map_err(hurt)?;
@@ -1151,12 +1162,21 @@ impl Job {
                 }
                 let _ = empty.send(blocks);
                 if at - marked >= MARK && at < item.size {
-                    mark(at);
+                    mark(at, direct);
                     marked = at;
                 }
             }
             Ok(())
         });
+        let dress_inline = |file: &File| -> io::Result<()> {
+            let meta = source.metadata()?;
+            let time = |t: u64| FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 };
+            unsafe { SetFileTime(file.as_raw_handle(), null(), null(), &time(meta.last_write_time())) };
+            Ok(())
+        };
+        if !direct && result.is_ok() {
+            let _ = dress_inline(&target);
+        }
         drop(target);
         match result {
             // Lo que se paró por el disco o por la persona se guarda para seguir.
@@ -1165,13 +1185,12 @@ impl Job {
             Ok(()) => {}
         }
         let dress = || -> io::Result<()> {
-            let file = OpenOptions::new().write(true).open(part)?;
-            file.set_len(item.size)?;
+            if direct {
+                let file = OpenOptions::new().write(true).open(part)?;
+                file.set_len(item.size)?;
+                dress_inline(&file)?;
+            }
             copy_streams(&item.from, part)?;
-            let meta = source.metadata()?;
-            let time = |t: u64| FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 };
-            unsafe { SetFileTime(file.as_raw_handle(), null(), null(), &time(meta.last_write_time())) };
-            drop(file);
             let kept = item.attributes & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) | FILE_ATTRIBUTE_ARCHIVE;
             unsafe { SetFileAttributesW(wide_path(part).as_ptr(), kept) };
             Ok(())

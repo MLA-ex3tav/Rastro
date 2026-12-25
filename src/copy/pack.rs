@@ -31,6 +31,13 @@ impl Order {
         Ok(Order { task: Task::Unpack, to: folder.to_string_lossy().into_owned(), from, ..Order::empty() })
     }
 
+    /// Extrae un archivo comprimido dentro de `folder`.
+    pub fn unpack_to(path: &str, folder: &str) -> Result<Order, &'static str> {
+        let mut order = Order::unpack(path)?;
+        order.to = folder.to_owned();
+        Ok(order)
+    }
+
     /// Todo lo elegido, en un ZIP dentro de `folder`.
     pub fn pack(sources: &[String], folder: &str) -> Result<Order, &'static str> {
         let (mut from, mut used) = (Vec::new(), HashSet::new());

@@ -13,13 +13,23 @@ use std::{
 
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HWND, LPARAM},
+    Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
     System::{
         Registry::*,
-        Threading::{CREATE_NO_WINDOW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
+        Threading::{
+            CREATE_NO_WINDOW, GetCurrentProcess, GetExitCodeProcess, INFINITE, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+            QueryFullProcessImageNameW, WaitForSingleObject,
+        },
     },
     UI::{
-        Shell::{FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_Programs, SHCNE_ASSOCCHANGED, SHCNE_UPDATEITEM, SHCNF_FLUSH, SHCNF_IDLIST, SHCNF_PATHW, SHChangeNotify, SHDeleteEmptyKeyW},
-        WindowsAndMessaging::{EnumWindows, GetClassNameW, GetWindowThreadProcessId, PostMessageW, SMTO_NORMAL, SendMessageTimeoutW, WM_CLOSE},
+        Shell::{
+            FOLDERID_CommonPrograms, FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_ProgramFiles, FOLDERID_Programs, FOLDERID_PublicDesktop,
+            SEE_MASK_NOCLOSEPROCESS, SHCNE_ASSOCCHANGED, SHCNE_UPDATEITEM, SHCNF_FLUSH, SHCNF_IDLIST, SHCNF_PATHW, SHChangeNotify, SHDeleteEmptyKeyW,
+            SHELLEXECUTEINFOW, ShellExecuteExW,
+        },
+        WindowsAndMessaging::{
+            EnumWindows, GetClassNameW, GetWindowThreadProcessId, PostMessageW, SMTO_NORMAL, SW_HIDE, SendMessageTimeoutW, WM_CLOSE,
+        },
     },
 };
 
@@ -56,17 +66,44 @@ pub fn home() -> PathBuf {
     PathBuf::from(known_folder(&FOLDERID_LocalAppData).unwrap_or_default()).join(r"Programs\Rastro")
 }
 
+/// La copia para todos los usuarios: la que instala la Microsoft Store.
+pub fn machine_home() -> PathBuf {
+    PathBuf::from(known_folder(&FOLDERID_ProgramFiles).unwrap_or_default()).join("Rastro")
+}
+
 fn target() -> PathBuf {
     home().join("rastro.exe")
 }
 
+fn machine_target() -> PathBuf {
+    machine_home().join("rastro.exe")
+}
+
+/// La copia en marcha: la de todos si esta ventana es esa, si no la de este usuario.
+fn installed_target() -> PathBuf {
+    if is_machine_copy() { machine_target() } else { target() }
+}
+
+/// Si esta ventana es la copia de todos los usuarios.
+pub fn is_machine_copy() -> bool {
+    std::env::current_exe().is_ok_and(|exe| exe.to_string_lossy().eq_ignore_ascii_case(&machine_target().to_string_lossy()))
+}
+
 /// Si esta ventana es la de la copia instalada y no una suelta o en desarrollo.
 pub fn is_installed_copy() -> bool {
-    std::env::current_exe().is_ok_and(|exe| exe.to_string_lossy().eq_ignore_ascii_case(&target().to_string_lossy()))
+    std::env::current_exe().is_ok_and(|exe| {
+        let here = exe.to_string_lossy();
+        here.eq_ignore_ascii_case(&target().to_string_lossy()) || here.eq_ignore_ascii_case(&machine_target().to_string_lossy())
+    })
 }
 
 /// Versión instalada, si la hay.
 pub fn installed_version() -> Option<String> {
+    if machine_target().exists()
+        && let Some(version) = read_text_in(HKEY_LOCAL_MACHINE, ENTRY, "DisplayVersion")
+    {
+        return Some(version);
+    }
     target().exists().then(|| read_text(ENTRY, "DisplayVersion")).flatten()
 }
 
@@ -75,7 +112,8 @@ pub fn options() -> Options {
     if installed_version().is_none() {
         return Options { desktop: true, menu: true };
     }
-    Options { desktop: shortcut(&FOLDERID_Desktop).is_some_and(|p| p.exists()), menu: read_text(MENUS[0].0, "").is_some() }
+    let desktop = [&FOLDERID_Desktop, &FOLDERID_PublicDesktop].into_iter().any(|folder| shortcut(folder).is_some_and(|p| p.exists()));
+    Options { desktop, menu: read_text(MENUS[0].0, "").is_some() }
 }
 
 pub fn install(options: Options) -> io::Result<()> {
@@ -86,16 +124,41 @@ pub fn install(options: Options) -> io::Result<()> {
     if let Some(link) = shortcut(&FOLDERID_Programs) {
         shell::link(&link, &exe).map_err(io::Error::other)?;
     }
-    set_desktop(options.desktop)?;
-    set_menu(options.menu)?;
+    set_desktop_at(&FOLDERID_Desktop, &exe, options.desktop)?;
+    set_menu_for(&exe, options.menu)?;
+    refresh_icons();
+    Ok(())
+}
+
+/// Como `install`, pero para todos los usuarios: Archivos de programa y registro del equipo.
+/// La Microsoft Store solo reconoce esta copia; la descarga directa sigue siendo la de arriba.
+pub fn install_machine(options: Options) -> io::Result<()> {
+    replace_at(&machine_home(), &fs::read(std::env::current_exe()?)?)?;
+    register_machine()?;
+    let exe = machine_target();
+    if let Some(link) = shortcut(&FOLDERID_CommonPrograms) {
+        shell::link(&link, &exe).map_err(io::Error::other)?;
+    }
+    set_desktop_at(&FOLDERID_PublicDesktop, &exe, options.desktop)?;
+    set_menu_for(&exe, options.menu)?;
+    // Las dos copias a la vez dejarían dos entradas en «Aplicaciones instaladas».
+    delete_key(ENTRY);
     refresh_icons();
     Ok(())
 }
 
 /// Pone o quita el acceso directo del escritorio.
 pub fn set_desktop(on: bool) -> io::Result<()> {
-    match shortcut(&FOLDERID_Desktop) {
-        Some(link) if on => shell::link(&link, &target()).map_err(io::Error::other),
+    if is_machine_copy() {
+        set_desktop_at(&FOLDERID_PublicDesktop, &machine_target(), on)
+    } else {
+        set_desktop_at(&FOLDERID_Desktop, &target(), on)
+    }
+}
+
+fn set_desktop_at(folder: &windows_sys::core::GUID, exe: &Path, on: bool) -> io::Result<()> {
+    match shortcut(folder) {
+        Some(link) if on => shell::link(&link, exe).map_err(io::Error::other),
         Some(link) if link.exists() => fs::remove_file(link),
         _ => Ok(()),
     }
@@ -103,7 +166,10 @@ pub fn set_desktop(on: bool) -> io::Result<()> {
 
 /// Pone o quita «Abrir en Rastro» del clic derecho.
 pub fn set_menu(on: bool) -> io::Result<()> {
-    let exe = target();
+    set_menu_for(&installed_target(), on)
+}
+
+fn set_menu_for(exe: &Path, on: bool) -> io::Result<()> {
     for (key, folder) in MENUS {
         if on {
             write_text(key, "", "Abrir en Rastro")?;
@@ -133,12 +199,12 @@ fn takeover(exe: &Path) -> [(&'static str, &'static str, String); 6] {
 }
 
 pub fn opens_folders() -> bool {
-    takeover(&target()).iter().all(|(key, name, ours)| read_text(&format!(r"{CLASSES}\{key}"), name).as_ref() == Some(ours))
+    takeover(&installed_target()).iter().all(|(key, name, ours)| read_text(&format!(r"{CLASSES}\{key}"), name).as_ref() == Some(ours))
 }
 
 /// Abre las carpetas con Rastro, o vuelve a lo que hubiera antes.
 pub fn set_opens_folders(on: bool) -> io::Result<()> {
-    let done = if on { take_folders(CLASSES, BEFORE, &target()) } else { give_folders_back(CLASSES, BEFORE, &target()) };
+    let done = if on { take_folders(CLASSES, BEFORE, &installed_target()) } else { give_folders_back(CLASSES, BEFORE, &installed_target()) };
     unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, null(), null()) };
     done
 }
@@ -230,6 +296,15 @@ fn clean(home: &Path) {
 /// Tras una actualización, la versión nueva pone al día su registro al abrirse. Dice si era el caso.
 pub fn settle() -> bool {
     clean(&home());
+    clean(&machine_home());
+    if is_machine_copy() {
+        let updated = read_text_in(HKEY_LOCAL_MACHINE, ENTRY, "DisplayVersion").as_deref() != Some(VERSION);
+        if updated {
+            let _ = register_machine();
+            refresh_icons();
+        }
+        return updated;
+    }
     let updated = read_text(ENTRY, "DisplayVersion").as_deref() != Some(VERSION);
     if updated {
         let _ = register();
@@ -240,8 +315,11 @@ pub fn settle() -> bool {
 
 /// Windows guarda copias de los iconos: sin avisarle, la barra de tareas y los accesos siguen con el de la versión anterior.
 fn refresh_icons() {
-    let links = [&FOLDERID_Programs, &FOLDERID_Desktop].into_iter().filter_map(shortcut).filter(|l| l.exists());
-    for path in std::iter::once(target()).chain(links) {
+    let links = [&FOLDERID_Programs, &FOLDERID_Desktop, &FOLDERID_CommonPrograms, &FOLDERID_PublicDesktop]
+        .into_iter()
+        .filter_map(shortcut)
+        .filter(|l| l.exists());
+    for path in [target(), machine_target()].into_iter().chain(links) {
         let path = wide(&path.to_string_lossy());
         unsafe { SHChangeNotify(SHCNE_UPDATEITEM as i32, SHCNF_PATHW | SHCNF_FLUSH, path.as_ptr().cast(), null()) };
     }
@@ -250,22 +328,95 @@ fn refresh_icons() {
 
 /// La ficha de «Aplicaciones instaladas» de Windows.
 fn register() -> io::Result<()> {
-    let exe = target();
+    register_in(HKEY_CURRENT_USER, &target(), false)
+}
+
+/// La misma ficha, pero del equipo: es la única que la Microsoft Store sabe encontrar.
+fn register_machine() -> io::Result<()> {
+    register_in(HKEY_LOCAL_MACHINE, &machine_target(), true)
+}
+
+fn register_in(hive: HKEY, exe: &Path, machine: bool) -> io::Result<()> {
     let path = exe.display();
+    let suffix = if machine { " --all-users" } else { "" };
     for (name, value) in [
         ("DisplayName", "Rastro".to_owned()),
         ("DisplayVersion", VERSION.to_owned()),
         ("Publisher", "MLA-ex3tav".to_owned()),
         ("DisplayIcon", path.to_string()),
-        ("InstallLocation", home().display().to_string()),
-        ("UninstallString", format!("\"{path}\" --uninstall")),
-        ("QuietUninstallString", format!("\"{path}\" --uninstall --silent")),
+        ("InstallLocation", exe.parent().map_or_else(String::new, |p| p.display().to_string())),
+        ("UninstallString", format!("\"{path}\" --uninstall{suffix}")),
+        ("QuietUninstallString", format!("\"{path}\" --uninstall --silent{suffix}")),
     ] {
-        write_text(ENTRY, name, &value)?;
+        write_text_in(hive, ENTRY, name, &value)?;
     }
-    write_number(ENTRY, "EstimatedSize", fs::metadata(&exe).map_or(0, |m| m.len() / 1024) as u32)?;
-    write_number(ENTRY, "NoModify", 1)?;
-    write_number(ENTRY, "NoRepair", 1)
+    write_number_in(hive, ENTRY, "EstimatedSize", fs::metadata(exe).map_or(0, |m| m.len() / 1024) as u32)?;
+    write_number_in(hive, ENTRY, "NoModify", 1)?;
+    write_number_in(hive, ENTRY, "NoRepair", 1)
+}
+
+/// Pone la versión descargada en la copia de todos los usuarios, elevando el instalador.
+pub fn replace_elevated(bytes: &[u8]) -> io::Result<()> {
+    let temp = std::env::temp_dir().join("Rastro-Instalador.exe");
+    fs::write(&temp, bytes)?;
+    let done = run_elevated(&temp, "--install --silent --all-users");
+    let _ = fs::remove_file(&temp);
+    match done {
+        Ok(0) => Ok(()),
+        Ok(code) => Err(io::Error::other(format!("El instalador salió con el código {code}"))),
+        Err(error) => Err(error),
+    }
+}
+
+/// Si este proceso no va como administrador, se repite elevado y se devuelve su código. Si ya va, `None`.
+pub fn ensure_elevated(parameters: &str) -> Option<i32> {
+    if elevated() {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    Some(run_elevated(&exe, parameters).unwrap_or(1))
+}
+
+fn elevated() -> bool {
+    unsafe {
+        let mut token = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut elevation: TOKEN_ELEVATION = std::mem::zeroed();
+        let size = std::mem::size_of_val(&elevation) as u32;
+        let ok = GetTokenInformation(token, TokenElevation, (&raw mut elevation).cast(), size, null_mut()) != 0;
+        CloseHandle(token);
+        ok && elevation.TokenIsElevated != 0
+    }
+}
+
+/// Lanza un programa elevado, espera a que termine y devuelve su código de salida.
+fn run_elevated(exe: &Path, parameters: &str) -> io::Result<i32> {
+    let (verb, file, args) = (wide("runas"), wide(&exe.to_string_lossy()), wide(parameters));
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_NOCLOSEPROCESS;
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = file.as_ptr();
+    info.lpParameters = args.as_ptr();
+    info.nShow = SW_HIDE;
+    if unsafe { ShellExecuteExW(&mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let process = info.hProcess;
+    if process.is_null() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    unsafe {
+        WaitForSingleObject(process, INFINITE);
+        let mut code = 1;
+        if GetExitCodeProcess(process, &mut code) == 0 {
+            code = 1;
+        }
+        CloseHandle(process);
+        Ok(code as i32)
+    }
 }
 
 /// Quita accesos y registro. Los archivos se borran en `erase`, cuando este programa termine.
@@ -280,7 +431,7 @@ pub fn uninstall() {
         let _ = folder.parent().map(fs::remove_dir);
     }
     let _ = fs::remove_file(std::env::temp_dir().join(copier::FAILED_LIST));
-    for folder in [&FOLDERID_Programs, &FOLDERID_Desktop] {
+    for folder in [&FOLDERID_Programs, &FOLDERID_Desktop, &FOLDERID_CommonPrograms, &FOLDERID_PublicDesktop] {
         if let Some(link) = shortcut(folder) {
             let _ = fs::remove_file(link);
         }
@@ -288,16 +439,22 @@ pub fn uninstall() {
     for key in MENUS.map(|m| m.0).into_iter().chain([ENTRY, SETTINGS]) {
         delete_key(key);
     }
+    delete_key_in(HKEY_LOCAL_MACHINE, ENTRY);
     unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, null(), null()) };
 }
 
 /// Un programa abierto no puede borrarse: lo hace la consola en cuanto se cierra.
 /// Solo borra nuestros ejecutables, y la carpeta si queda vacía.
 pub fn erase() {
-    let home = home();
-    let (Some(parent), Some(root)) = (home.parent(), std::env::var_os("SystemRoot")) else { return };
+    let Some(root) = std::env::var_os("SystemRoot") else { return };
     let script = r"/d /c for /l %i in (1,1,30) do @if exist Rastro\rastro*.exe (ping -n 2 127.0.0.1 >nul & del /q Rastro\rastro.exe Rastro\rastro-viejo-*.exe Rastro\rastro-nuevo-*.exe) & rd Rastro";
-    let _ = Command::new(Path::new(&root).join(r"System32\cmd.exe")).raw_arg(script).current_dir(parent).creation_flags(CREATE_NO_WINDOW).spawn();
+    for folder in [home(), machine_home()] {
+        if !folder.join("rastro.exe").exists() {
+            continue;
+        }
+        let Some(parent) = folder.parent() else { continue };
+        let _ = Command::new(Path::new(&root).join(r"System32\cmd.exe")).raw_arg(script).current_dir(parent).creation_flags(CREATE_NO_WINDOW).spawn();
+    }
 }
 
 /// Cierra solo las ventanas de la copia instalada.
@@ -314,7 +471,9 @@ unsafe extern "system" fn close_window(window: HWND, _: LPARAM) -> i32 {
             if !process.is_null() {
                 let known = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len) != 0;
                 CloseHandle(process);
-                if known && Path::new(&text_of(&path).to_lowercase()).starts_with(home().to_string_lossy().to_lowercase()) {
+                let running = text_of(&path).to_lowercase();
+                let ours = [home(), machine_home()].into_iter().any(|folder| Path::new(&running).starts_with(folder.to_string_lossy().to_lowercase()));
+                if known && ours {
                     if class == copier::CLASS {
                         // Espera a que suelte los archivos.
                         SendMessageTimeoutW(window, copier::WM_LEAVE, 0, 0, SMTO_NORMAL, 6000, null_mut());
@@ -332,25 +491,37 @@ fn shortcut(folder: &windows_sys::core::GUID) -> Option<PathBuf> {
     known_folder(folder).map(|f| Path::new(&f).join("Rastro.lnk"))
 }
 
-fn write(key: &str, name: &str, kind: u32, data: *const c_void, size: usize) -> io::Result<()> {
-    match unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, wide(key).as_ptr(), wide(name).as_ptr(), kind, data, size as u32) } {
+fn write_in(hive: HKEY, key: &str, name: &str, kind: u32, data: *const c_void, size: usize) -> io::Result<()> {
+    match unsafe { RegSetKeyValueW(hive, wide(key).as_ptr(), wide(name).as_ptr(), kind, data, size as u32) } {
         0 => Ok(()),
         code => Err(io::Error::from_raw_os_error(code as i32)),
     }
 }
 
 pub fn write_text(key: &str, name: &str, value: &str) -> io::Result<()> {
+    write_text_in(HKEY_CURRENT_USER, key, name, value)
+}
+
+pub fn write_text_in(hive: HKEY, key: &str, name: &str, value: &str) -> io::Result<()> {
     let value = wide(value);
-    write(key, name, REG_SZ, value.as_ptr().cast(), value.len() * 2)
+    write_in(hive, key, name, REG_SZ, value.as_ptr().cast(), value.len() * 2)
 }
 
 pub fn write_number(key: &str, name: &str, value: u32) -> io::Result<()> {
-    write(key, name, REG_DWORD, (&raw const value).cast(), 4)
+    write_number_in(HKEY_CURRENT_USER, key, name, value)
+}
+
+fn write_number_in(hive: HKEY, key: &str, name: &str, value: u32) -> io::Result<()> {
+    write_in(hive, key, name, REG_DWORD, (&raw const value).cast(), 4)
 }
 
 pub fn read_text(key: &str, name: &str) -> Option<String> {
+    read_text_in(HKEY_CURRENT_USER, key, name)
+}
+
+pub fn read_text_in(hive: HKEY, key: &str, name: &str) -> Option<String> {
     let (key, name) = (wide(key), wide(name));
-    let read = |out: *mut u16, size: &mut u32| unsafe { RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ, null_mut(), out.cast(), size) == 0 };
+    let read = |out: *mut u16, size: &mut u32| unsafe { RegGetValueW(hive, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ, null_mut(), out.cast(), size) == 0 };
     let mut size = 0;
     if !read(null_mut(), &mut size) {
         return None;
@@ -380,7 +551,11 @@ fn delete_value(key: &str, name: &str) -> io::Result<()> {
 }
 
 fn delete_key(key: &str) {
-    unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(key).as_ptr()) };
+    delete_key_in(HKEY_CURRENT_USER, key);
+}
+
+fn delete_key_in(hive: HKEY, key: &str) {
+    unsafe { RegDeleteTreeW(hive, wide(key).as_ptr()) };
 }
 
 #[cfg(test)]

@@ -33,7 +33,11 @@ const ROWS: usize = 10_000;
 const PIECE: usize = 256 << 10;
 
 pub fn is_archive(extension: &str) -> bool {
-    matches!(extension, "rar" | "7z" | "tar" | "tgz" | "gz" | "tbz" | "tbz2" | "bz2" | "txz" | "xz" | "tzst" | "zst" | "cab" | "iso" | "deb" | "cpio")
+    matches!(
+        extension,
+        "rar" | "7z" | "tar" | "tgz" | "gz" | "tbz" | "tbz2" | "bz2" | "txz" | "xz" | "tzst" | "zst" | "cab" | "iso" | "img" | "vhd" | "vhdx" | "wim" | "esd" | "dmg"
+            | "rpm" | "deb" | "cpio" | "lzh" | "lha" | "arj" | "apk" | "jar" | "xpi" | "cbz" | "cbr"
+    )
 }
 
 /// Los que Rastro ofrece extraer.

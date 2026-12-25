@@ -33,7 +33,7 @@ const KINDS: [(&[&str], &[&str]); 6] = [
     (&["videos", "video"], &["mp4", "m4v", "mkv", "mov", "avi", "webm", "wmv", "flv", "mpg", "mpeg", "m2ts", "mts", "3gp", "vob", "ogv"]),
     (&["musica", "audio", "canciones"], &["mp3", "m4a", "aac", "flac", "wav", "ogg", "opus", "wma", "aiff", "mid", "ape"]),
     (&["documentos", "documento"], &["pdf", "doc", "docx", "xls", "xlsx", "xlsm", "csv", "ppt", "pptx", "odt", "ods", "odp", "rtf", "txt", "md", "epub", "fb2"]),
-    (&["comprimidos", "comprimido"], &["zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "zst", "cab", "iso"]),
+    (&["comprimidos", "comprimido"], &["zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "zst", "cab", "iso", "img", "vhd", "vhdx", "wim", "dmg", "apk", "jar", "cbz", "cbr"]),
     (&["programas", "programa"], &["exe", "msi", "bat", "cmd", "ps1", "appx", "msix"]),
 ];
 

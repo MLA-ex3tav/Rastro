@@ -14,6 +14,8 @@ puede avisar, y se continúa con «Más información» y «Ejecutar de todas for
 ## Cómo funciona
 
 - `window.rs`: la ventana, las pestañas y los dos lados, con los controles del propio Windows. Nunca espera al disco para listar o buscar.
+- `window/sweep.rs`: el recuadro para elegir varios arrastrando.
+- `window/peek.rs`: abre solo el panel de vista previa al elegir algo que se puede ver.
 - `style.rs`: colores, fuentes e iconos según el tema del sistema.
 - `folder.rs`: lectura, orden e historial de carpetas. Cada disco se consulta aparte: uno dormido no retrasa a los demás.
 - `shell.rs`: el menú contextual y lo demás que hace Windows.
@@ -36,6 +38,8 @@ puede avisar, y se continúa con «Más información» y «Ejecutar de todas for
 - `raster.rs`: Photoshop, TGA, QOI, PPM y HDR. De Photoshop se ve la imagen final, sin capas.
 - `archive.rs`: lee ZIP, RAR, 7z, TAR, GZ, ISO y CAB con la biblioteca de Windows (`archiveint.dll`), en un proceso aparte y sin permisos.
 - `media.rs`: vídeo y música con el reproductor de Windows. Nada suena hasta pulsar.
+- `preview/deck.rs`: los mandos: línea del tiempo, volumen, saltos, velocidad y repetir.
+- `mount.rs`: monta y desmonta ISO, IMG y VHD, expulsa unidades y crea imágenes ISO.
 - `pdf.rs`: PDF con el motor de Windows, en un proceso aparte y con integridad baja.
 - `document.rs`: reparte el texto en líneas y dibuja las páginas a cualquier zoom.
 - `picture.rs`: fotos y miniaturas, con los códecs y extensiones de Windows.
@@ -66,6 +70,9 @@ GitHub compila, prueba y publica el instalador. Las copias instaladas lo ofrecen
 Los del Explorador: Alt+flechas, Retroceso, F2, F5, Supr, Mayús+Supr, Ctrl+C/X/V/A, Ctrl+Mayús+N, Ctrl+N, Ctrl+L, Ctrl+F.
 Espacio ve en grande lo elegido (flechas para pasar, rueda para ampliar, Esc para cerrar). En un documento la rueda y Av Pág
 bajan, y Ctrl+rueda amplía; y Alt+P abre el panel de vista previa, que se ensancha arrastrando su borde.
+Arrastrar desde un hueco, o desde una fila fuera de su nombre, elige varios con un recuadro; con Ctrl cambia lo ya elegido y con Mayús añade.
+Tras pulsar en un vídeo o una canción: Espacio para y sigue, ←/→ saltan 5 segundos, ↑/↓ o la rueda cambian el volumen, M silencia,
+F lo agranda y Esc vuelve a la lista.
 Ctrl+T abre una pestaña, Ctrl+W la cierra y Ctrl+Tab pasa a la siguiente; el botón central abre una carpeta en otra.
 Alt+S parte la ventana en dos y F6 cambia de lado. Con varios elegidos, F2 cambia todos los nombres.
 En el clic derecho están «Extraer aquí», «Comprimir en ZIP» y «Añadir a favoritos», que fija la carpeta en el panel de la izquierda.

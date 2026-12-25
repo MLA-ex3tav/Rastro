@@ -104,7 +104,7 @@ pub fn install(app: &'static App) {
     thread::spawn(move || {
         let news = match download() {
             Err(_) => News::Failed("No se pudo descargar la actualización"),
-            Ok(bytes) => match install::replace(&bytes) {
+            Ok(bytes) => match if install::is_machine_copy() { install::replace_elevated(&bytes) } else { install::replace(&bytes) } {
                 Err(_) => News::Failed("No se pudo guardar la actualización"),
                 Ok(()) => News::Installed,
             },

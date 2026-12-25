@@ -137,6 +137,11 @@ pub fn unpack(path: &str) -> Result<String, &'static str> {
     hire(Order::unpack(path)?, std::path::Path::new(path).parent())
 }
 
+/// Extrae un archivo comprimido en la carpeta elegida.
+pub fn unpack_to(path: &str, folder: &str) -> Result<String, &'static str> {
+    hire(Order::unpack_to(path, folder)?, Some(std::path::Path::new(folder)))
+}
+
 pub fn pack(sources: &[String], folder: &str) -> Result<String, &'static str> {
     hire(Order::pack(sources, folder)?, Some(std::path::Path::new(folder)))
 }

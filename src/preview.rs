@@ -44,7 +44,7 @@ use crate::{
     archive,
     document::{Document, Page, Painter},
     folder::{Row, wide},
-    media::{self, Player, WM_MEDIA, clock},
+    media::{self, News, Player, WM_MEDIA, clock},
     office,
     pdf::{self, Pdf, Problem, Requests},
     picture::{self, Picture},
@@ -53,16 +53,17 @@ use crate::{
     vector,
 };
 
+mod deck;
+
 /// Aviso a la ventana principal: 0 cerrar la vista grande, 1 cambiar entre panel y vista grande.
 pub const WM_VIEW: u32 = WM_APP + 3;
 const WM_COMMANDS: u32 = WM_APP;
+const WM_FIT: u32 = WM_APP + 1;
 const LIMIT: u32 = 4096;
 const TEXT_LIMIT: usize = 256 * 1024;
 const TABLE_LIMIT: usize = 4 * 1024 * 1024;
 const OFFICE_LIMIT: u64 = 300 * 1024 * 1024;
 const HANDLER_LIMIT: u64 = 100 * 1024 * 1024;
-/// Alto de los mandos de un vídeo o una canción.
-const BAR: i32 = 44;
 
 enum Command {
     /// El archivo, y el que quizá se pida después.
@@ -193,6 +194,7 @@ struct View {
     /// Lo que se ha bajado y movido a la derecha en un documento.
     scroll: Cell<(f64, f64)>,
     grab: Cell<Option<(i32, i32)>>,
+    deck: deck::Deck,
     theme: Cell<Theme>,
     dpi: Cell<u32>,
     font: Cell<HFONT>,
@@ -205,6 +207,7 @@ thread_local!(static VIEW: OnceCell<&'static View> = const { OnceCell::new() });
 fn run(parent: isize, theme: Theme, dpi: u32, send: Sender<Command>, commands: Receiver<Command>, holds: Arc<AtomicBool>, ready: Sender<isize>) {
     shell::start();
     unsafe {
+        BufferedPaintInit();
         let instance = GetModuleHandleW(null());
         let class = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -241,6 +244,7 @@ fn run(parent: isize, theme: Theme, dpi: u32, send: Sender<Command>, commands: R
             shift: Cell::default(),
             scroll: Cell::default(),
             grab: Cell::default(),
+            deck: deck::Deck::new(),
             theme: Cell::new(theme),
             dpi: Cell::new(dpi),
             font: Cell::new(null_mut()),
@@ -252,13 +256,15 @@ fn run(parent: isize, theme: Theme, dpi: u32, send: Sender<Command>, commands: R
         let _ = ready.send(window as isize);
         let mut message: MSG = std::mem::zeroed();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
-            if message.message == WM_KEYDOWN && (message.wParam as u16 == VK_ESCAPE || message.wParam as u16 == VK_SPACE) {
+            let key = if message.message == WM_KEYDOWN { message.wParam as u16 } else { 0 };
+            if key == VK_ESCAPE || key == VK_SPACE && !view.is_media() {
                 PostMessageW(view.parent, WM_VIEW, 0, 0);
                 continue;
             }
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+        BufferedPaintUnInit();
     }
 }
 
@@ -328,6 +334,30 @@ fn prepare(row: &Row, back: u32) -> Loaded {
 /// Descargado de Internet: los visores de Windows no deben abrirlo sin que la persona lo decida.
 fn from_internet(path: &str) -> bool {
     std::fs::read_to_string(format!("{path}:Zone.Identifier")).is_ok_and(|zone| zone.contains("ZoneId=3") || zone.contains("ZoneId=4"))
+}
+
+/// Las fotos y dibujos que se abren dentro. Los de Photoshop no: se abren para editarlos.
+pub fn is_picture(extension: &str) -> bool {
+    picture::is_photo(extension) || vector::is_drawing(extension) || raster::is_image(extension) && !matches!(extension, "psd" | "psb")
+}
+
+/// Lo que la vista previa enseña de verdad, mirando solo la extensión: el panel sale solo con esto.
+pub fn viewable(extension: &str) -> bool {
+    picture::is_photo(extension)
+        || raster::is_image(extension)
+        || vector::is_drawing(extension)
+        || vector::is_font(extension)
+        || archive::is_archive(extension)
+        // «ts» no necesita leer el archivo: sea vídeo o código, se ve.
+        || extension == "ts"
+        || media::is_media(extension, "")
+        || matches!(
+            extension,
+            "pdf" | "ai" | "docx" | "docm" | "dotx" | "dotm" | "xlsx" | "xlsm" | "xltx" | "xltm" | "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm"
+                | "epub" | "fb2" | "odt" | "ott" | "ods" | "ots" | "odp" | "otp" | "rtf" | "csv" | "tsv" | "zip" | "nupkg" | "vsix" | "whl"
+                | "txt" | "log" | "md" | "markdown" | "mkd" | "json" | "xml" | "yml" | "yaml" | "toml" | "ini" | "cfg" | "conf"
+                | "html" | "htm" | "css" | "js" | "jsx" | "tsx" | "rs" | "py" | "java" | "c" | "h" | "cpp" | "hpp" | "cs" | "go" | "php" | "rb" | "sql" | "sh" | "bat" | "cmd" | "ps1" | "srt"
+        )
 }
 
 fn load(row: &Row) -> Loaded {
@@ -488,6 +518,7 @@ impl View {
             SendMessageW(self.text, WM_SETFONT, fonts[1] as usize, 1);
             DeleteObject(self.fixed.replace(fonts[1]));
             DeleteObject(self.brush.replace(CreateSolidBrush(theme.content)));
+            self.deck_look();
             for control in [self.text, self.window] {
                 style::dress(control, theme.dark, (w!("DarkMode_Explorer"), w!("Explorer")));
             }
@@ -507,7 +538,9 @@ impl View {
         let (area, gap) = (self.area(), self.px(10));
         let (w, h) = ((area.right - gap).max(0), (area.bottom - gap).max(0));
         unsafe {
-            for control in [self.text, self.host] {
+            // Lo que se está viendo no pasa por otro tamaño.
+            let host = if self.is_media() { null_mut() } else { self.host };
+            for control in [self.text, host].into_iter().filter(|c| !c.is_null()) {
                 SetWindowPos(control, null_mut(), gap, gap, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
             }
             InvalidateRect(self.window, null(), 0);
@@ -518,50 +551,21 @@ impl View {
             let _ = unsafe { handler.SetRect(&Area { left: 0, top: 0, right: w, bottom: h }) };
         }
         if let Content::Media(_, Some(player)) = &*self.content.borrow() {
-            unsafe { SetWindowPos(self.host, null_mut(), gap, gap, (w - gap).max(0), (h - self.px(BAR)).max(0), SWP_NOZORDER | SWP_NOACTIVATE) };
+            // Con la forma justa del vídeo: al cambiar de tamaño, Windows estira lo que haya hasta llenar el hueco.
+            let (room, tall) = ((w - gap).max(1) as f64, (h - self.px(deck::DECK)).max(1) as f64);
+            let (wide, high) = player.shape().map_or((room, tall), |(x, y)| { let scale = (room / x).min(tall / y); (x * scale, y * scale) });
+            let (left, top) = (gap + ((room - wide) / 2.0) as i32, gap + ((tall - high) / 2.0) as i32);
+            unsafe { SetWindowPos(self.host, null_mut(), left, top, wide as i32, high as i32, SWP_NOZORDER | SWP_NOACTIVATE) };
             player.refresh();
         }
     }
 
-    /// El botón de reproducir y la línea del tiempo.
-    fn bar(&self) -> (RECT, RECT) {
-        let area = self.area();
-        let (top, side) = (area.bottom - self.px(BAR) + self.px(6), self.px(32));
-        let button = RECT { left: self.px(10), top, right: self.px(10) + side, bottom: top + side };
-        let line = RECT { left: button.right + self.px(12), right: (area.right - self.px(102)).max(button.right + self.px(20)), ..button };
-        (button, line)
-    }
-
-    /// Reproduce, para, o salta a donde se pulsó.
-    fn press(&self, x: i32, y: i32) {
-        let (_, line) = self.bar();
-        let old = {
-            let content = self.content.borrow();
-            let Content::Media(_, player) = &*content else { return };
-            if let Some(player) = player {
-                let (_, whole) = player.times();
-                if y >= line.top && x >= line.left - self.px(6) && x <= line.right + self.px(6) {
-                    player.go(((x - line.left) as f64 / (line.right - line.left) as f64).clamp(0.0, 1.0) * whole);
-                } else if y < line.top || x < line.left {
-                    player.toggle();
-                }
-                unsafe { InvalidateRect(self.window, null(), 0) };
-                return;
-            }
-            // Lo que suelta el vídeo al pulsar por primera vez no debe tener nada prestado.
-            self.path.borrow().clone()
-        };
-        match Player::start(&old, self.window as isize, self.host as isize, self.theme.get().content) {
-            Ok(player) => {
-                if let Content::Media(_, place) = &mut *self.content.borrow_mut() {
-                    *place = Some(player);
-                }
-                self.holds.store(true, Ordering::SeqCst);
-                unsafe { SetTimer(self.window, 1, 250, None) };
-                self.layout();
-            }
-            Err(_) => self.cannot_play(),
-        }
+    /// No puede con el archivo: se prueba con el otro reproductor antes de rendirse.
+    fn played_badly(&self) {
+        let player = if let Content::Media(_, player) = &mut *self.content.borrow_mut() { player.take() } else { return };
+        let modern = player.as_ref().is_some_and(|p| p.is_modern());
+        drop(player);
+        if modern { self.start(true) } else { self.cannot_play() }
     }
 
     fn cannot_play(&self) {
@@ -589,6 +593,7 @@ impl View {
         }
         self.holds.store(false, Ordering::SeqCst);
         unsafe { KillTimer(self.window, 1) };
+        self.deck_reset();
         self.zoom.set(1.0);
         self.shift.set((0.0, 0.0));
         self.move_to((0.0, 0.0));
@@ -618,8 +623,7 @@ impl View {
                 // La foto anterior se queda hasta que llega la nueva: sin parpadeo al pasar de una a otra.
                 let _ = self.loader.send((self.turn.get(), Some(*row), self.theme.get().content, next.map(|n| *n)));
                 // Solo cambia el nombre: repintar la foto que se va retrasaría la que llega.
-                let foot = RECT { top: self.area().bottom, bottom: i32::MAX, left: 0, right: i32::MAX };
-                unsafe { InvalidateRect(self.window, &foot, 0) };
+                self.repaint_from(self.area().bottom);
             }
             Command::Loaded(turn, loaded) if turn == self.turn.get() => {
                 *self.info.borrow_mut() = loaded.info;
@@ -876,6 +880,16 @@ impl View {
         unsafe { InvalidateRect(self.window, null(), 0) };
     }
 
+    /// Repinta desde esa altura hasta abajo al instante, sin esperar a que pare el ratón.
+    fn repaint_from(&self, top: i32) {
+        unsafe {
+            let mut all: RECT = std::mem::zeroed();
+            GetClientRect(self.window, &mut all);
+            InvalidateRect(self.window, &RECT { top, ..all }, 0);
+            UpdateWindow(self.window);
+        }
+    }
+
     unsafe fn paint(&self) {
         unsafe {
             let mut paint: PAINTSTRUCT = std::mem::zeroed();
@@ -883,7 +897,9 @@ impl View {
             let mut all: RECT = std::mem::zeroed();
             GetClientRect(self.window, &mut all);
             let mut dc: HDC = null_mut();
-            let buffer = BeginBufferedPaint(target, &all, BPBF_COMPATIBLEBITMAP, null(), &mut dc);
+            // Con algo sonando se repintan los mandos diez veces por segundo: solo ese trozo.
+            let part = if self.is_media() { paint.rcPaint } else { all };
+            let buffer = BeginBufferedPaint(target, &part, BPBF_COMPATIBLEBITMAP, null(), &mut dc);
             self.paint_on(if buffer == 0 { target } else { dc }, all);
             if buffer != 0 {
                 EndBufferedPaint(buffer, 1);
@@ -907,31 +923,15 @@ impl View {
                 let (scale, x, y) = self.placement(photo);
                 photo.stretch(dc, x, y, scale);
             }
-            Content::Media(picture, player) => {
-                let (button, line) = self.bar();
+            Content::Media(picture, _) => {
                 if let Some(picture) = picture {
-                    let (w, h) = ((area.right - self.px(20)).max(1) as f64, (button.top - self.px(16)).max(1) as f64);
+                    let (w, h) = ((area.right - self.px(20)).max(1) as f64, (area.bottom - self.px(deck::DECK + 10)).max(1) as f64);
                     let scale = (w / picture.width as f64).min(h / picture.height as f64).min(1.0);
                     let (left, top) = ((area.right as f64 - picture.width as f64 * scale) / 2.0, self.px(10) as f64 + (h - picture.height as f64 * scale) / 2.0);
                     picture.stretch(dc, left, top, scale);
                 }
-                let playing = player.as_ref().is_some_and(Player::playing);
-                let (at, whole) = player.as_ref().map_or((0.0, 0.0), Player::times);
-                round(dc, &button, self.px(16), t.accent, t.accent);
-                let glyph = style::font(self.window, self.px(14), &["Segoe Fluent Icons", "Segoe MDL2 Assets"]);
-                draw(dc, glyph, t.on_accent, if playing { "\u{E769}" } else { "\u{E768}" }, button, DT_CENTER);
-                unsafe { DeleteObject(glyph) };
-                let middle = (line.top + line.bottom) / 2;
-                let track = RECT { top: middle - self.px(2), bottom: middle + self.px(2), ..line };
-                round(dc, &track, self.px(2), t.line, t.line);
-                if whole > 0.0 {
-                    let to = line.left + ((line.right - line.left) as f64 * (at / whole).min(1.0)) as i32;
-                    round(dc, &RECT { right: to.max(line.left + self.px(4)), ..track }, self.px(2), t.accent, t.accent);
-                    let dot = self.px(6);
-                    round(dc, &RECT { left: to - dot, right: to + dot, top: middle - dot, bottom: middle + dot }, dot, t.accent, t.accent);
-                }
-                let time = if whole > 0.0 { format!("{} / {}", clock(at), clock(whole)) } else { "Reproducir".into() };
-                draw(dc, self.font.get(), t.quiet, &time, RECT { left: line.right + self.px(8), right: area.right - self.px(4), ..line }, DT_CENTER | DT_END_ELLIPSIS);
+                self.paint_deck(dc);
+                info = self.deck_hint().unwrap_or(info);
             }
             Content::Badge(picture, note) => {
                 let mut top = area.bottom / 2;
@@ -967,26 +967,28 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             }
             WM_ERASEBKGND => return 1,
             WM_PAINT => view.paint(),
-            WM_SIZE => view.layout(),
+            // El tamaño lo cambia el hilo de la ventana, y mientras espera el reproductor no admite nada: se hace justo después.
+            WM_SIZE if view.is_media() => {
+                InvalidateRect(window, null(), 0);
+                PostMessageW(window, WM_FIT, 0, 0);
+            }
+            WM_SIZE | WM_FIT => view.layout(),
             WM_SHOWWINDOW if wparam == 0 => {
                 view.hush();
                 return DefWindowProcW(window, message, wparam, lparam);
             }
-            WM_TIMER => {
-                let (_, line) = view.bar();
-                InvalidateRect(window, &RECT { left: 0, right: i32::MAX, ..line }, 0);
-            }
+            WM_TIMER => view.deck_tick(),
             // Lo último que dijera un reproductor ya cerrado no va con lo que se ve ahora.
-            WM_MEDIA if !matches!(&*view.content.borrow(), Content::Media(_, Some(_))) => {}
-            WM_MEDIA if wparam != 0 => view.cannot_play(),
+            WM_MEDIA if !matches!(&*view.content.borrow(), Content::Media(_, Some(player)) if player.id == lparam) => {}
+            WM_MEDIA if News::read(wparam) == News::Failed => view.played_badly(),
             WM_MEDIA => {
                 // Con imagen, el vídeo tapa el fotograma; una canción deja su carátula.
-                let picture = matches!(&*view.content.borrow(), Content::Media(_, Some(player)) if player.has_picture());
+                let picture = matches!(&*view.content.borrow(), Content::Media(_, Some(player)) if player.shape().is_some());
                 if picture && IsWindowVisible(view.host) == 0 {
                     ShowWindow(view.host, SW_SHOWNA);
                     view.layout();
                 }
-                InvalidateRect(window, null(), 0);
+                view.deck_news(News::read(wparam));
             }
             WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
                 SetTextColor(wparam as HDC, view.theme.get().text);
@@ -1001,6 +1003,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 let document = matches!(&*view.content.borrow(), Content::Pages(_));
                 let far = view.px(110) as f64 * -steps;
                 match () {
+                    _ if view.is_media() => view.louder(steps),
                     _ if document && keys & 4 != 0 => view.scroll_by(far, 0.0),
                     _ if document && keys & 8 == 0 => view.scroll_by(0.0, far),
                     _ => view.zoom_at(steps, point.x as f64, point.y as f64),
@@ -1009,8 +1012,12 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             WM_MOUSEHWHEEL => view.scroll_by(view.px(110) as f64 * ((wparam >> 16) as i16 as f64 / 120.0), 0.0),
             WM_VSCROLL => view.scroll_bar(SB_VERT, wparam as i32 & 0xFFFF),
             WM_HSCROLL => view.scroll_bar(SB_HORZ, wparam as i32 & 0xFFFF),
-            WM_KEYDOWN if view.key(wparam as u16) => {}
-            WM_LBUTTONDOWN if matches!(&*view.content.borrow(), Content::Media(..)) => view.press(at.0, at.1),
+            WM_KEYDOWN if view.key(wparam as u16) || view.deck_key(wparam as u16) => {}
+            WM_LBUTTONDOWN if view.is_media() => view.deck_press(at.0, at.1),
+            WM_LBUTTONDBLCLK if view.is_media() => view.deck_twice(at.0, at.1),
+            WM_MOUSEMOVE if view.is_media() => view.deck_move(at.0, at.1),
+            WM_MOUSELEAVE => view.deck_leave(),
+            WM_CAPTURECHANGED => view.deck_release(),
             WM_LBUTTONDOWN => {
                 if matches!(&*view.content.borrow(), Content::Pages(_)) {
                     SetFocus(window);
@@ -1033,6 +1040,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 }
             }
             WM_LBUTTONUP => {
+                view.deck_up();
                 view.grab.set(None);
                 ReleaseCapture();
             }

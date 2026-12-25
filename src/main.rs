@@ -12,6 +12,7 @@ mod folder;
 mod index;
 mod measure;
 mod media;
+mod mount;
 mod pdf;
 mod picture;
 mod office;
@@ -58,12 +59,35 @@ fn main() {
         // Al actualizarse, vuelve con las mismas pestañas.
         ["--resume"] => window::run(None, true),
         ["--install"] => setup::run(false),
-        ["--uninstall"] => setup::run(true),
+        ["--uninstall"] => {
+            // La copia de todos los usuarios solo se quita elevado, con su ventana.
+            if install::is_machine_copy()
+                && let Some(code) = install::ensure_elevated("--uninstall --all-users")
+            {
+                std::process::exit(code);
+            }
+            setup::run(true);
+        }
+        ["--uninstall", "--all-users"] => {
+            if let Some(code) = install::ensure_elevated("--uninstall --all-users") {
+                std::process::exit(code);
+            }
+            setup::run(true);
+        }
         ["--install", "--silent"] => {
             shell::start();
             std::process::exit(install::install(install::options()).is_err() as i32);
         }
+        ["--install", "--silent", "--all-users"] => install_machine_cli(),
+        ["--install", "--all-users"] => install_machine_cli(),
         ["--uninstall", "--silent"] => {
+            install::uninstall();
+            install::erase();
+        }
+        ["--uninstall", "--silent", "--all-users"] => {
+            if let Some(code) = install::ensure_elevated("--uninstall --silent --all-users") {
+                std::process::exit(code);
+            }
             install::uninstall();
             install::erase();
         }
@@ -71,6 +95,15 @@ fn main() {
         [] if is_installer() => setup::run(false),
         words => window::run(words.first().copied(), false),
     }
+}
+
+/// La instalación para todos los usuarios que pide la Microsoft Store, sin ventana.
+fn install_machine_cli() -> ! {
+    if let Some(code) = install::ensure_elevated("--install --silent --all-users") {
+        std::process::exit(code);
+    }
+    shell::start();
+    std::process::exit(install::install_machine(install::options()).is_err() as i32);
 }
 
 fn is_installer() -> bool {
