@@ -17,7 +17,15 @@ h1{font-size:clamp(44px,5.1vw,72px)}
 h2{font-size:clamp(32px,3.2vw,44px)}
 p,dd,small,footer,#release{color:var(--soft)}
 p{margin-top:16px;max-width:72ch;text-wrap:pretty}
-.hero h1{margin-bottom:32px;max-width:13ch}
+.hero h1{line-height:1.16;letter-spacing:-.028em;max-width:13ch}
+.hero .downloads{margin-top:clamp(32px,3vw,48px)}
+.downloads{display:flex;flex-wrap:wrap;gap:12px;max-width:100%}
+.downloads .store{display:inline-flex;align-items:center;gap:12px;min-height:52px;text-align:left;line-height:1.25;border-color:var(--line);color:var(--soft);cursor:not-allowed;transform:none;opacity:1}
+.store small{margin:0;font-size:13px}
+@media(max-width:480px),(min-width:821px) and (max-width:1200px){
+  .downloads{flex-direction:column}
+  .downloads>*{justify-content:center}
+}
 .download{display:inline-flex;gap:12px;padding:0 24px;min-height:52px;background:#0565c4;color:white;border-radius:8px;font-weight:500}
 .download:hover{background:#004fa2;color:white}
 button:active,.download:active{transform:scale(.98)}
