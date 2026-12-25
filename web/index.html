@@ -1,241 +1,66 @@
-<!DOCTYPE html>
-<html lang="es"><head><meta charset="utf-8">
-<title>Rastro para Windows</title>
-<meta name="claude:search" content="Página de descarga de Rastro, un explorador de archivos rápido para Windows. Compara con gráficos de barras los tiempos de Rastro y del Explorador de Windows, muestra una captura del programa y enlaza al instalador. Diseño minimalista en blanco, azul marino y azul.">
-<meta name="description" content="Rastro es un explorador de archivos para Windows más rápido que el de siempre. Gratis.">
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Rastro · Explorador de archivos para Windows</title>
+<meta name="description" content="Explora dos carpetas a la vez, busca por nombre y revisa archivos con Espacio. Compara los tiempos de apertura con el Explorador de Windows.">
 <link rel="icon" href="logo.png">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Onest:wght@400;500;600&display=swap">
-<style>
-:root{color-scheme:light dark;--bg:light-dark(#fff,#10131b);--ink:light-dark(#181c28,#f2f4f8);--soft:light-dark(#596073,#a4abbb);--line:light-dark(#e3e6ec,#2a3040);--blue:light-dark(#0078e8,#2b95ff);--grey:light-dark(#8a909e,#737a8a);--btn:#006fd6}
-:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
-*{box-sizing:border-box;min-width:0}
-body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.55 Onest,"Segoe UI Variable","Segoe UI",sans-serif;overflow-x:clip}
-h1,h2,p,dl,dd,figure{margin:0}
-h1,h2{font-weight:600;letter-spacing:-.025em;line-height:1.08;text-wrap:balance}
-h1{font-size:clamp(36px,4.4vw,52px)}h2{font-size:clamp(28px,3.2vw,38px)}
-p{max-width:60ch;text-wrap:pretty}
-a{color:inherit;text-underline-offset:4px}
-:focus-visible{outline:3px solid #ffcd02;outline-offset:3px;border-radius:6px}
-.in{max-width:1160px;margin:auto;padding-inline:max(20px,4vw)}
-.band{padding-block:clamp(64px,9vw,120px)}
-.soft{color:var(--soft)}
-header .in{display:flex;align-items:center;justify-content:space-between;min-height:76px}
-header a{display:inline-flex;align-items:center;gap:12px;min-height:44px}
-header a:first-child{font-weight:600;font-size:20px;text-decoration:none}
-.hero{overflow-x:clip;padding-block:clamp(28px,5vw,72px) clamp(64px,8vw,104px)}
-.hero .in{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:clamp(32px,5vw,72px);align-items:center}
-.hero .logo{width:112px;height:112px;display:block;margin-bottom:28px}
-.hero p{margin-block:20px 30px}
-.hero .shot{width:max(100%,740px);max-width:none;height:auto;display:block;border-radius:10px;box-shadow:0 24px 60px #181c2840}
-.btn{display:inline-flex;align-items:center;min-height:52px;padding:0 26px;border-radius:10px;background:var(--btn);color:#fff;font-weight:600;text-decoration:none}
-.btn:hover{background:#005cb3}
-.hero small{display:block;margin-top:14px;font-size:15px;color:var(--soft)}
-.night{color-scheme:dark;background:#181c28;color:#f2f4f8}
-.top{display:flex;flex-wrap:wrap;gap:20px 40px;align-items:end;justify-content:space-between;margin-bottom:clamp(36px,5vw,60px)}
-.top p{margin-top:14px}
-button{font:inherit;font-weight:500;min-height:44px;padding:0 20px;border-radius:10px;border:1px solid #6c7488;background:none;color:inherit;cursor:pointer}
-button:hover{background:#ffffff14}
-.bar{display:grid;grid-template-columns:104px minmax(0,1fr);gap:16px;align-items:center}
-.bar+.bar{margin-top:8px}
-.track{display:flex;align-items:center;gap:12px}
-.track i{display:block;flex:0 0 auto;width:calc((100% - var(--r,88px))*var(--v));height:20px;border-radius:0 4px 4px 0;background:var(--grey);transform-origin:left}
-.us .track i{background:var(--blue)}.us{font-weight:600}
-.track b{font-weight:inherit;white-space:nowrap;font-variant-numeric:tabular-nums}
-.race{--r:104px}.race .bar{grid-template-columns:clamp(96px,14vw,150px) minmax(0,1fr);font-size:clamp(17px,2vw,22px)}
-.race .track i{height:clamp(44px,6vw,72px)}
-.race .bar+.bar{margin-top:14px}
-.two{display:grid;grid-template-columns:minmax(0,4fr) minmax(0,7fr);gap:clamp(28px,6vw,88px)}
-.two h2+p{margin-top:16px}
-.group+.group{margin-top:34px}
-.group h3{font-size:17px;font-weight:600;margin:0 0 12px}.group h3 span{font-weight:400;color:var(--soft)}
-.rule{border-top:1px solid var(--line)}
-dl{display:grid;gap:26px}
-dt{font-weight:600;font-size:20px}dd{color:var(--soft);max-width:60ch}
-.note{font-size:15px;color:var(--soft);max-width:80ch}
-.end .in{display:flex;flex-wrap:wrap;gap:28px;align-items:center;justify-content:space-between}
-.end p{margin-top:12px;color:#b9bfcd}
-footer .in{display:flex;flex-wrap:wrap;gap:8px 28px;justify-content:space-between;padding-block:28px;font-size:15px}
-footer a{display:inline-flex;align-items:center;min-height:44px}
-@media(max-width:820px){.hero .in,.two{grid-template-columns:minmax(0,1fr)}.hero .logo{width:88px;height:88px;margin-bottom:22px}.hero .shot{width:100%}}
-@media(max-width:480px){.bar{grid-template-columns:84px minmax(0,1fr);gap:10px;font-size:16px}.race .bar{grid-template-columns:88px minmax(0,1fr)}}
-/* Microanimaciones */
-.logo{position:relative;cursor:pointer;-webkit-tap-highlight-color:transparent}
-.logo img,.logo svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
-.logo svg polygon{transform-box:fill-box;transform-origin:center}
-.logo .dash{fill:#0084ff;opacity:0}
-.shot{transition:transform .35s cubic-bezier(.2,.8,.2,1)}
-.btn,button{gap:10px;transition:background .2s,transform .2s cubic-bezier(.2,.8,.2,1),box-shadow .2s}
-button{display:inline-flex;align-items:center}
-.btn svg,button svg{width:18px;height:18px;flex:none;overflow:visible}
-.btn:active,button:active{transform:scale(.96)}
-.line{text-decoration:none;background:linear-gradient(currentColor,currentColor) 0 calc(50% + .75em)/100% 1px no-repeat}
-.rule{transform-origin:left}
-.track i{transition:filter .2s}.track b{transition:translate .25s cubic-bezier(.2,.8,.2,1)}
-kbd{display:inline-block;font:inherit;font-size:15px;font-weight:500;line-height:1.5;color:var(--ink);padding:0 12px;border:1px solid var(--grey);border-bottom-width:3px;border-radius:6px;transition:translate .1s,border-width .1s,margin .1s}
-kbd.on{translate:0 2px;border-bottom-width:1px;margin-bottom:2px}
-dt{transition:translate .25s cubic-bezier(.2,.8,.2,1)}
-@media(hover:hover){
-.btn:hover{transform:translateY(-2px);box-shadow:0 8px 20px #006fd640}.btn:active{transform:scale(.96)}
-.btn:hover .arrow{animation:drop .5s cubic-bezier(.3,.8,.3,1)}
-button:hover svg{animation:nudge .4s}
-.line:hover{animation:draw .45s cubic-bezier(.2,.8,.2,1)}
-header a:first-child:hover img{animation:tip .45s}
-.bar:hover i{filter:brightness(1.15)}.bar:hover b{translate:5px}
-dl>div:hover dt{translate:6px}
-}
-@keyframes drop{45%{transform:translateY(7px);opacity:0}46%{transform:translateY(-8px);opacity:0}}
-@keyframes nudge{50%{transform:translateX(4px)}}
-@keyframes draw{from{background-size:0 1px}}
-@keyframes tip{40%{transform:rotate(-9deg) scale(1.08)}}
-@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
-/* La portada comparte las estelas del instalador. */
-.in{max-width:1320px}
-header{border-bottom:1px solid var(--line)}
-header a:first-child{letter-spacing:-.04em;font-size:23px}
-header .line{font-size:15px}
-.hero{background:radial-gradient(ellipse at 83% 52%,light-dark(#cde6ff,#143761),transparent 54%);padding-block:clamp(50px,7vw,108px)}
-.hero .in{grid-template-columns:4fr 6fr;gap:4vw}
-.hero .logo{width:92px;height:92px;margin:0 0 23px 24px;isolation:isolate}
-.logo:before,.logo:after{content:"";position:absolute;z-index:-1;right:83%;top:51%;height:4px;width:86px;background:linear-gradient(90deg,transparent,#0084ff);transform:skewX(-35deg) rotate(-4deg)}
-.logo:after{top:65%;width:122px;height:2px}
-h1{font-size:clamp(42px,4.75vw,69px);letter-spacing:-.058em;line-height:1.02}
-h1 span{color:light-dark(#0067cb,#61b4ff)}
-.hero p{max-width:37ch;font-size:clamp(17px,1.4vw,20px);margin-block:22px 28px}
-.hero small{font-size:14px}
-.btn{min-height:56px;border-radius:14px;box-shadow:inset 0 1px 0 #ffffff45,0 6px 16px #006fd629}
-.stage{position:relative;isolation:isolate}
-.stage:before{content:"";position:absolute;inset:-16% -20% -16% -8%;background:repeating-linear-gradient(-8deg,transparent 0 26px,#258fff35 27px,transparent 29px 52px);mask-image:radial-gradient(ellipse,#000 40%,transparent 73%);z-index:-1}
-.hero .shot{width:100%;border-radius:12px;box-shadow:0 26px 60px -18px #082f6266,0 3px 9px #09234521;outline:1px solid #71869b40}
-.night{background:radial-gradient(ellipse at 98% 0,#132e50,transparent 65%),#101a2a;--soft:#bdc9da}
-.night .us i{background:linear-gradient(100deg,#0076ee,#50baff)}
-.night.band{padding-block:clamp(56px,6vw,86px)}
-.track i{border-radius:5px}
-.race .track i{height:clamp(34px,4vw,54px);border-radius:8px}
-h2{letter-spacing:-.04em}
-dl>div{border-left:2px solid var(--line);padding-left:20px;transition:border-color .2s}
-dl>div:hover{border-color:var(--blue)}
-@media(max-width:900px){
-.hero .in{grid-template-columns:1fr;gap:44px}
-.hero{background-position:center bottom;padding-block:44px 64px}
-.hero .logo{width:76px;height:76px}
-.hero p{max-width:50ch}
-h1{font-size:clamp(40px,8vw,62px)}
-}
-</style></head><body>
-<header><div class="in"><a href="#inicio"><img src="logo.png" width="36" height="36" alt="">Rastro</a><a class="line" href="https://github.com/MLA-ex3tav/Rastro">Ver en GitHub</a></div></header>
+<link rel="stylesheet" href="site.css">
+<script defer src="site.js"></script>
+</head>
+<body>
+<header><nav class="wrap">
+<a class="brand" href="#inicio"><img src="logo.png" alt="" width="44" height="44">Rastro</a>
+<a href="#pruebas">Rendimiento</a>
+<a href="https://github.com/MLA-ex3tav/Rastro">GitHub ↗</a>
+</nav></header>
 <main id="inicio">
-<section class="hero"><div class="in">
-<div><div class="logo" id="logo"><img src="logo.png" alt="Logo de Rastro: una carpeta azul con un rayo amarillo"><svg viewBox="140 140 745 745" aria-hidden="true"><polygon class="dash" points="146,525 240,525 232,548 134,548"/><polygon class="dash" points="165,577 252,577 244,599 153,599"/></svg></div>
-<h1>Tus archivos,<br><span>más rápido.</span></h1>
-<p class="soft">Un explorador para Windows que abre carpetas más rápido y te deja ver fotos y documentos con una tecla.</p>
-<a class="btn" href="https://github.com/MLA-ex3tav/Rastro/releases/latest/download/Rastro-Instalador.exe"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path class="arrow" d="M9 2v9M5 7.5 9 11.5l4-4"/><path d="M2.5 16h13"/></svg>Descargar Rastro</a>
-<small>Gratis · Sin permisos de administrador</small></div>
-<div class="stage"><img class="shot" id="shot" src="captura.png" width="1164" height="631" alt="Rastro con una carpeta de fotos en miniaturas y la foto elegida ampliada en el panel derecho"></div>
+<section class="wrap hero">
+<div>
+<h1>Tus archivos<br>a una tecla.</h1>
+<p>Con Rastro, explora tus carpetas en Windows y pulsa Espacio para ver fotos o documentos. Usa dos paneles para mover archivos entre carpetas.</p>
+<a class="download" href="https://github.com/MLA-ex3tav/Rastro/releases/latest/download/Rastro-Instalador.exe"><svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 2v9M5 7l4 4 4-4M2 12v4h14v-4"/></svg>Descargar gratis</a>
+<a id="release" href="https://github.com/MLA-ex3tav/Rastro/releases/latest">Ver la última versión en GitHub ↗</a>
+</div>
+<a class="preview" href="captura.png" aria-label="Ampliar captura de Rastro"><img src="captura.png" width="1164" height="631" alt="Carpeta de fotos con miniaturas y vista previa de un paisaje en Rastro"></a>
+</section>
+<section class="surface" id="pruebas"><div class="wrap block">
+<h2>¿Cuánto tarda en abrir una carpeta?</h2>
+<p>Elige una ruta para comparar una ventana nueva de Rastro <span id="tested"></span> con el Explorador de Windows.</p>
+<div id="paths" role="group" aria-label="Carpeta de prueba"></div>
+<div class="comparison">
+<div id="chart">
+<div class="row"><span>Explorador</span><div class="track"><i></i></div><b></b></div>
+<div class="row"><span>Rastro</span><div class="track"><i></i></div><b></b></div>
+</div>
+<div class="result"><strong id="saving" aria-live="polite"></strong><button id="play">Reproducir en tiempo real</button></div>
+</div>
+<details><summary>Cómo se midió y tiempos de cada intento</summary>
+<p>Mediana de cinco aperturas por programa en el mismo equipo con Windows 11 y disco NVMe, el 24 de diciembre de 2026. Alternamos el orden y medimos desde el lanzamiento hasta el último cambio visible en la zona central de la lista, tras comprobar que se mantuvo estable durante 1,2 segundos. Esa pausa se excluye del tiempo. La caché y el equipo influyen en los resultados.</p>
+<div id="samples"></div></details>
+<noscript>Activa JavaScript para comparar las carpetas y reproducir los tiempos.</noscript>
 </div></section>
-
-<section class="night band"><div class="in">
-<div class="top"><div><h2>Una ventana en 205 ms</h2><p class="soft">En nuestra prueba con 5.015 elementos, Rastro fue 3,5 veces más rápido.</p></div><button id="play" type="button"><svg viewBox="0 0 18 18" fill="currentColor" aria-hidden="true"><path d="M5 3v12l10-6z"/></svg>Ver a velocidad real</button></div>
-<div class="race" id="race">
-<div class="bar"><span>Explorador</span><div class="track" style="--v:1"><i data-ms="718"></i><b>718 ms</b></div></div>
-<div class="bar us"><span>Rastro</span><div class="track" style="--v:.2855"><i data-ms="205"></i><b>205 ms</b></div></div>
-</div></div></section>
-
-<section class="band"><div class="in two">
-<div><h2>Entra antes en cada carpeta</h2><p class="soft">En la más llena, de 22.907 elementos, la espera baja de 367 a 131 milésimas.</p></div>
-<div id="folders"></div>
-</div></section>
-
-<div class="in"><div class="rule"></div></div>
-<section class="band"><div class="in two">
-<div><h2>Busca una vez y el resto es inmediato</h2><p class="soft">La primera búsqueda lee los nombres de tu carpeta personal. Las siguientes ya los tienen en memoria.</p></div>
-<div class="group">
-<div class="bar us"><span>Primera</span><div class="track" style="--v:1"><i></i><b>5 s</b></div></div>
-<div class="bar us"><span>Siguientes</span><div class="track" style="--v:.01"><i></i><b>0,05 s</b></div></div>
-</div></div></section>
-
-<div class="in"><div class="rule"></div></div>
-<section class="band"><div class="in two">
-<div><h2>Mira los archivos sin abrir otro programa</h2><p class="soft">Elige uno y pulsa <kbd id="space">Espacio</kbd> para verlo en grande.</p></div>
+<section class="wrap block split">
+<div><h2>Buscar por nombre</h2><p>La primera búsqueda prepara un índice de tu carpeta personal. Las siguientes lo consultan en memoria.</p></div>
+<div><div class="times"><div>Primera búsqueda<strong>≈ 5 s</strong></div><div>Con índice<strong>≈ 50 ms</strong></div></div>
+<small>Prueba anterior con Rastro 0.3.1 en el mismo PC. La primera búsqueda se midió una vez. Sin medición equivalente del Explorador.</small></div>
+</section>
+<section class="wrap block split">
+<h2>Revisa archivos sin salir de la carpeta</h2>
 <dl>
-<div><dt>Fotos</dt><dd>JPG, PNG, WebP, TIFF y más, con miniaturas. HEIC, si Windows tiene su extensión instalada.</dd></div>
-<div><dt>Documentos</dt><dd>PDF, CSV y los formatos actuales de Word, Excel y PowerPoint, aunque no tengas Office.</dd></div>
-<div><dt>Código y ZIP</dt><dd>El texto del archivo, o la lista de lo que hay dentro del ZIP.</dd></div>
-</dl></div></section>
-
-<div class="in"><div class="rule"></div></div>
-<section class="band"><div class="in two">
-<div><h2>Antes de instalarlo</h2></div>
+<div><dt><kbd>Espacio</kbd></dt><dd>Amplía fotos, lee código o consulta el contenido de un ZIP. Usa las flechas para pasar al siguiente archivo.</dd></div>
+<div><dt><kbd>Alt</kbd> + <kbd>P</kbd></dt><dd>Abre la vista previa de imágenes, PDF, documentos de Office y archivos CSV.</dd></div>
+<div><dt><kbd>Alt</kbd> + <kbd>S</kbd></dt><dd>Divide la ventana para trabajar con dos carpetas. Cambia de lado con F6 o abre otra pestaña con Ctrl + T.</dd></div>
+</dl></section>
+<section class="wrap block split"><h2>Antes de instalar</h2>
 <dl>
-<div><dt>Windows puede avisarte</dt><dd>El programa no está firmado. Para seguir, pulsa «Más información» y «Ejecutar de todas formas».</dd></div>
-<div><dt>Tus datos se quedan en tu PC</dt><dd>Rastro no recoge datos. Solo se conecta a GitHub para las actualizaciones.</dd></div>
-<div><dt>El Explorador sigue ahí</dt><dd>Tú decides si las carpetas se abren con Rastro, y puedes cambiarlo en los ajustes.</dd></div>
-</dl></div></section>
-
-<section class="night band end"><div class="in"><div><h2>Pruébalo con tus carpetas</h2><p>Si no te convence, se quita desde «Aplicaciones instaladas».</p></div><a class="btn" href="https://github.com/MLA-ex3tav/Rastro/releases/latest/download/Rastro-Instalador.exe"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path class="arrow" d="M9 2v9M5 7.5 9 11.5l4-4"/><path d="M2.5 16h13"/></svg>Descargar Rastro</a></div></section>
+<div><dt>Instalación</dt><dd>Se instala para tu usuario sin permisos de administrador. Windows puede mostrar un aviso porque el instalador no está firmado.</dd></div>
+<div><dt>Privacidad</dt><dd>El índice se crea en tu equipo. Rastro consulta GitHub para detectar actualizaciones. Puedes desactivar esa consulta en Ajustes.</dd></div>
+<div><dt>Explorador</dt><dd>Tú eliges qué programa abre las carpetas. Puedes cambiarlo en Ajustes o quitar Rastro desde Aplicaciones instaladas.</dd></div>
+</dl></section>
+<section class="surface"><div class="wrap block end"><h2>Prueba Rastro en Windows</h2><a class="download" href="https://github.com/MLA-ex3tav/Rastro/releases/latest/download/Rastro-Instalador.exe">Descargar gratis</a></div></section>
 </main>
-<footer><div class="in"><p class="note">Cómo se midió: Rastro 0.3.1 y el Explorador en el mismo PC con Windows 11 y disco NVMe, en diciembre de 2026. Cada tiempo es la mediana de 5 a 9 repeticiones, salvo la primera búsqueda, medida una vez. En otro PC los tiempos cambian.</p><a class="line" href="privacidad.html">Privacidad</a><a class="line" href="https://github.com/MLA-ex3tav/Rastro/releases">Todas las versiones</a></div></footer>
-<script>
-{
-const data=[['Users','carpeta pequeña',118,34],['System32','5.015 elementos',118,48],['WinSxS','22.907 elementos',367,131]];
-const row=(n,ms,c)=>`<div class="bar ${c}"><span>${n}</span><div class="track" style="--v:${ms/367}"><i></i><b>${ms} ms</b></div></div>`;
-document.getElementById('folders').innerHTML=data.map(([n,d,e,r])=>`<div class="group"><h3>${n} <span>(${d})</span></h3>${row('Explorador',e,'')}${row('Rastro',r,'us')}</div>`).join('');
-const $=id=>document.getElementById(id), all=(q,e=document)=>[...e.querySelectorAll(q)];
-const calm=matchMedia('(prefers-reduced-motion:reduce)').matches, out='cubic-bezier(.2,.8,.2,1)';
-
-// Crece la barra y cuenta su cifra durante el mismo tiempo.
-const runs=new WeakMap();
-function grow(bar,ms,delay){
-  const i=bar.querySelector('i'), b=bar.querySelector('b');
-  if(!b.dataset.end) b.dataset.end=b.textContent;
-  const [num,unit]=b.dataset.end.split(' '), dec=(num.split(',')[1]||'').length, to=parseFloat(num.replace(',','.')), id={};
-  runs.set(bar,id); i.getAnimations().forEach(a=>a.cancel());
-  const a=i.animate([{transform:'scaleX(0)'},{transform:'scaleX(1)'}],{duration:ms,delay,fill:'backwards'});
-  const step=()=>{
-    if(runs.get(bar)!==id) return;
-    const p=Math.min(1,Math.max(0,((a.currentTime??1e9)-delay)/ms));
-    b.textContent=p<1?(to*p).toFixed(dec).replace('.',',')+' '+unit:b.dataset.end;
-    if(p<1) requestAnimationFrame(step);
-  };
-  step();
-  return a.finished.catch(()=>{});
-}
-// La carrera dura lo que se midió: 718 y 205 milésimas.
-const race=delay=>all('#race .bar').forEach(bar=>{const ms=+bar.querySelector('i').dataset.ms; grow(bar,ms,delay)});
-$('play').addEventListener('click',()=>race(350));
-
-if(!calm){
-  // Logo: la carpeta acelera y deja estelas.
-  const strike=()=>{
-    document.querySelector('.logo img').animate([{transform:'translateX(-24px) skewX(-6deg)'},{transform:'translateX(5px)',offset:.68},{transform:'none'}],{duration:480,easing:out});
-    all('.dash').forEach((d,n)=>d.animate([{transform:'none',opacity:1},{transform:'translateX(-130px)',opacity:0}],{duration:520,delay:200+n*90,easing:out}));
-    $('logo').animate([{transform:'none'},{transform:'scale(.95)',offset:.5},{transform:'none'}],{duration:420,delay:140});
-  };
-  strike();
-  $('logo').addEventListener('pointerenter',strike);
-  const rise=(e,delay=0,y=16)=>e.animate([{opacity:0,translate:`0 ${y}px`},{opacity:1,translate:'0 0'}],{duration:560,delay,easing:out,fill:'backwards'});
-  all('.hero h1,.hero p,.hero .btn,.hero small').forEach((e,n)=>rise(e,90+n*70));
-  const shot=$('shot');
-  shot.animate([{opacity:0,translate:'60px 0'},{opacity:1,translate:'0 0'}],{duration:800,delay:120,easing:out,fill:'backwards'});
-
-  // La captura se inclina hacia el puntero.
-  if(matchMedia('(hover:hover)').matches){
-    shot.addEventListener('pointermove',e=>{const w=innerWidth,x=e.clientX/w-.7,y=e.offsetY/shot.offsetHeight-.5; shot.style.transform=`perspective(1400px) rotateY(${x*7}deg) rotateX(${-y*5}deg)`});
-    shot.addEventListener('pointerleave',()=>shot.style.transform='');
-  }
-
-  // Cada bloque se anima una vez, al entrar en pantalla.
-  const press=()=>{$('space').classList.add('on'); setTimeout(()=>$('space').classList.remove('on'),170)};
-  addEventListener('keydown',e=>{if(e.code==='Space')press()});
-  const seen=new IntersectionObserver(list=>list.forEach(({target:t,isIntersecting:on})=>{
-    if(!on) return; seen.unobserve(t);
-    if(t.id==='race') race(300);
-    else if(t.matches('.group')) all('.bar',t).forEach((b,n)=>grow(b,650,150+n*90));
-    else if(t.matches('.rule')) t.animate([{transform:'scaleX(0)'},{transform:'none'}],{duration:900,easing:out});
-    else rise(t,t.matches('dl>div')?[...t.parentNode.children].indexOf(t)*80:0);
-    if(t.contains($('space'))) [700,1050].forEach(ms=>setTimeout(press,ms));
-  }));
-  all('#race,.group,.rule,dl>div,.top>div,.two>div:first-child,.end .in>*').forEach(e=>seen.observe(e));
-}
-}
-</script></body></html>
+<footer class="wrap"><a href="privacidad.html">Privacidad</a><a href="https://github.com/MLA-ex3tav/Rastro/releases">Todas las versiones ↗</a></footer>
+</body></html>
