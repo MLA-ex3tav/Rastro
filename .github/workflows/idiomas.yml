@@ -1,16 +1,27 @@
-# Comprueba las traducciones que llegan en un pull request.
+# Revisa los pull request de traducciones y contesta en ellos. No acepta ninguno.
 name: Idiomas
 on:
-  workflow_dispatch:
-  pull_request:
+  # Con permiso para comentar también en los que vienen de copias ajenas. Por eso solo se ejecuta lo que ya está
+  # en la rama principal: lo que manda el pull request se lee como texto.
+  pull_request_target:
     paths: ["lang/**"]
 permissions:
   contents: read
+  pull-requests: write
+  issues: write
+concurrency:
+  group: idiomas-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 jobs:
   comprobar:
-    runs-on: windows-latest
-    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - run: |
-          cargo test --release --locked lang::
+        with:
+          persist-credentials: false
+      - run: python3 scripts/revisar_idioma.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
