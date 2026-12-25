@@ -39,12 +39,13 @@ use crate::{
     lang::Text,
     archive, filter,
     app::{App, Event, Listing, Phase, Query, ThumbKey, Watch},
-    copier, copy, drop,
+    copier, copy, disk, drop,
     folder::{self, History, Key, Move, Place, Row, crumbs, wide},
     install, mount, rename,
     shell::{self, Chosen},
     preview::{Preview, WM_VIEW},
     settings::{self, Action},
+    trash,
     style::{self, Bitmap, Theme, draw, fill, round, text_of, text_width, thousands},
     undo::{self, Deed, Undo},
     update::{self, News},
@@ -126,6 +127,7 @@ const MOUNT: usize = 49;
 const UNMOUNT: usize = 50;
 const EJECT: usize = 51;
 const MAKE_ISO: usize = 52;
+const EMPTY_BIN: usize = 53;
 
 struct Button {
     id: usize,
@@ -459,7 +461,9 @@ struct Ui {
     viewed: RefCell<Option<Viewed>>,
     viewed_row: Cell<usize>,
     /// `None` mientras se leen.
-    thumbs: RefCell<HashMap<ThumbKey, Option<Bitmap>>>,
+    /// Con el turno en que se dibujó por última vez.
+    thumbs: RefCell<HashMap<ThumbKey, (Option<Bitmap>, u32)>>,
+    thumb_turn: Cell<u32>,
     blank: Cell<HIMAGELIST>,
     /// Borrado que espera a que un visor suelte el archivo.
     deleting: RefCell<Option<(Vec<String>, bool)>>,
@@ -544,7 +548,7 @@ pub fn run(start: Option<&str>, resume: bool) {
         create(start.map_or(Place::Computer, |p| Place::of(&folder::typed_path(p))), &session, start.is_none());
         let mut message: MSG = zeroed();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
-            if !settings::takes(&message) && !rename::takes(&message) && !ui().is_some_and(|ui| ui.key(&message)) {
+            if !settings::takes(&message) && !rename::takes(&message) && !disk::takes(&message) && !ui().is_some_and(|ui| ui.key(&message)) {
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
@@ -646,6 +650,7 @@ unsafe fn create(start: Place, session: &str, keeps: bool) {
             viewed: RefCell::default(),
             viewed_row: Cell::new(0),
             thumbs: RefCell::default(),
+            thumb_turn: Cell::default(),
             blank: Cell::new(0),
             deleting: RefCell::default(),
             typed_at: Cell::new(0),
@@ -1620,6 +1625,10 @@ impl Ui {
         if step != Move::Stay {
             self.note.borrow_mut().clear();
             self.slow.set(false);
+            // Las miniaturas de donde se estaba ya no hacen falta, y no deben retrasar lo siguiente.
+            if self.thumbs.borrow().values().any(|t| t.0.is_none()) {
+                let _ = self.thumb_reader.send(Default::default());
+            }
             *self.heading.borrow_mut() = Some(place.clone());
             *self.opening.borrow_mut() = self.title(&place);
             if !matches!(place, Place::Search { .. }) {
@@ -1643,7 +1652,7 @@ impl Ui {
                 // Al repetirlo, el anterior se deja.
                 *(if step == Move::Stay { &self.watch } else { &self.next_watch }).borrow_mut() = work;
             }
-            place => self.app.list(turn, place, step, choose),
+            place => self.app.list(turn, self.sorts.get()[layout_of(&place)], place, step, choose),
         }
     }
 
@@ -1654,8 +1663,13 @@ impl Ui {
         }
     }
 
+    /// Pedir «ver qué ocupa espacio» ahora es dejar de verlo.
+    fn leaves_sizes(&self) -> bool {
+        matches!(self.now(), Place::Sizes(_)) && !matches!(self.chosen().as_slice(), [one] if one.dir)
+    }
+
     fn go(&self, step: Move) {
-        let place = self.history.borrow().peek(step).cloned();
+        let place = self.history.borrow().target(step);
         if let Some(place) = place {
             self.navigate(place, step, None);
         }
@@ -1703,7 +1717,7 @@ impl Ui {
             Event::Thumb { key, picture } => {
                 let bitmap = picture.map(|p| Bitmap::new(&p));
                 match bitmap {
-                    Some(bitmap) => drop(self.thumbs.borrow_mut().insert(key, bitmap)),
+                    Some(bitmap) => drop(self.thumbs.borrow_mut().insert(key, (bitmap, self.thumb_turn.get()))),
                     None => drop(self.thumbs.borrow_mut().remove(&key)),
                 }
                 if self.panes.iter().any(|p| p.as_thumbs.get()) {
@@ -1907,29 +1921,29 @@ impl Ui {
     }
 
     fn details(&self, fresh: Vec<Row>, gone: Vec<u32>) {
-        let mut rows = self.rows.borrow().clone();
-        let at: HashMap<u32, usize> = rows.iter().enumerate().map(|(i, r)| (r.seq, i)).collect();
-        for row in fresh {
-            if let Some(i) = at.get(&row.seq) {
-                rows[*i] = row;
-            }
-        }
         let (key, down) = self.sorts.get()[layout_of(&self.now())];
-        let moves = !gone.is_empty() || matches!(key, Key::Modified | Key::Size);
-        if moves && !self.editing() {
-            rows.retain(|r| !gone.contains(&r.seq));
-            self.total.set(self.total.get().saturating_sub(gone.len()));
-            self.replace_rows(rows, key, down);
-            self.count();
-        } else {
-            *self.rows.borrow_mut() = rows;
-            unsafe { InvalidateRect(self.list, null(), 0) };
+        // Mientras se escribe un nombre, las filas no se mueven.
+        let editing = self.editing();
+        // Lo elegido va por número de fila: se apunta antes de que cambien.
+        let kept = if editing || gone.is_empty() && !matches!(key, Key::Modified | Key::Size) { None } else { Some(self.selection()) };
+        let moves = folder::merge(&mut self.rows.borrow_mut(), fresh, if editing { &[] } else { &gone }, key);
+        match kept {
+            Some(kept) if moves => {
+                self.total.set(self.total.get().saturating_sub(gone.len()));
+                let rows = self.rows.take();
+                self.put_rows(rows, key, down, kept);
+                self.count();
+            }
+            _ => unsafe { _ = InvalidateRect(self.list, null(), 0) },
         }
     }
 
     /// Cambia las filas o su orden sin perder lo elegido.
-    fn replace_rows(&self, mut rows: Vec<Row>, key: Key, down: bool) {
-        let kept = self.selection();
+    fn replace_rows(&self, rows: Vec<Row>, key: Key, down: bool) {
+        self.put_rows(rows, key, down, self.selection());
+    }
+
+    fn put_rows(&self, mut rows: Vec<Row>, key: Key, down: bool, kept: (HashSet<String>, Option<String>, usize)) {
         folder::sort(&mut rows, key, down);
         let count = rows.len();
         *self.rows.borrow_mut() = rows;
@@ -2242,6 +2256,7 @@ impl Ui {
                     self.delete_now();
                 }
             }
+            EMPTY_BIN => self.empty_bin(None),
             THUMBS => self.show_thumbs(!self.as_thumbs.get()),
             PANEL if self.large.get() => self.show_large(false),
             PANEL => self.toggle_panel(),
@@ -2250,8 +2265,11 @@ impl Ui {
                 if paths.is_empty() && !self.now().folder().is_empty() {
                     paths.push(self.now().folder().to_owned());
                 }
-                if !paths.is_empty() {
-                    shell::verb(window, &paths, "properties", false);
+                match paths.as_slice() {
+                    [] => {}
+                    // Las de un disco son nuestras: Windows tarda mucho en decir qué lo llena.
+                    [one] if disk::handles(one) => disk::open(self.window, self.app, one),
+                    _ => drop(shell::verb(window, &paths, "properties", false)),
                 }
             }
             RENAME if self.selected().len() > 1 => self.rename_many(),
@@ -2269,6 +2287,8 @@ impl Ui {
                 let there = self.panes[1 - self.at.get()].history.borrow().now.folder().to_owned();
                 self.send_files(there, self.chosen_paths(), command == MOVE_ACROSS);
             }
+            // Otra vez, sin elegir nada: se deja el modo.
+            SIZES if self.leaves_sizes() => self.navigate(Place::of(self.now().folder()), Move::New, None),
             SIZES | TWINS => {
                 // De una carpeta elegida, o de la que se está viendo.
                 let folder = match self.chosen().as_slice() {
@@ -2568,14 +2588,45 @@ impl Ui {
         rename::open(self.window, rows.iter().map(|r| (r.folder.clone(), r.name.clone(), r.dir)).collect());
     }
 
-    fn delete_now(&self) {
-        let Some((paths, forever)) = self.deleting.take() else { return };
-        // Sin papelera es para siempre: que lo pregunte Windows como siempre.
-        if forever || !paths.iter().all(|p| undo::recycles(p)) {
-            shell::verb(self.window as isize, &paths, "delete", forever);
-            return self.search_again();
+    /// Antes de lo que no tiene vuelta atrás. Entrar sin mirar es que no.
+    fn sure(&self, question: &str) -> bool {
+        let how = MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING;
+        unsafe { MessageBoxW(self.window, wide(question).as_ptr(), tw!("Eliminar", "Delete"), how) == IDYES }
+    }
+
+    fn empty_bin(&self, root: Option<String>) {
+        let Some(question) = trash::question(root.as_deref()) else { return self.say(t!("La papelera está vacía", "The Recycle Bin is empty")) };
+        if !self.sure(&question) {
+            return;
         }
         let (app, window) = (self.app, self.window as isize);
+        undo::apart(move || {
+            let text = match trash::empty(window, root.as_deref()) {
+                Some(0) => t!("Papelera vaciada", "Recycle Bin emptied").to_owned(),
+                Some(n) => tf!("Papelera vaciada, menos {n} en uso o sin permiso", "Recycle Bin emptied, except {n} in use or without permission", n = thousands(n)),
+                None => t!("La papelera se quedó a medio vaciar", "The Recycle Bin was only partly emptied").to_owned(),
+            };
+            app.send(Event::Undone { text, again: None });
+        });
+    }
+
+    fn delete_now(&self) {
+        let Some((paths, forever)) = self.deleting.take() else { return };
+        let (app, window) = (self.app, self.window as isize);
+        // Sin papelera es para siempre.
+        if forever || !paths.iter().all(|p| undo::recycles(p)) {
+            let question = match paths.as_slice() {
+                [one] => tf!("¿Eliminar «{name}» para siempre? No se puede deshacer.", "Delete “{name}” forever? This can't be undone.", name = one.trim_end_matches('\\').rsplit('\\').next().unwrap_or(one)),
+                all => tf!("¿Eliminar {n} elementos para siempre? No se puede deshacer.", "Delete {n} items forever? This can't be undone.", n = thousands(all.len())),
+            };
+            if self.sure(&question) {
+                undo::apart(move || {
+                    undo::erase(window, &paths);
+                    app.send(Event::Did(None));
+                });
+            }
+            return;
+        }
         undo::apart(move || app.send(Event::Did(Undo::of(t!("eliminar", "delete"), undo::recycle(window, &paths).1))));
     }
 
@@ -2802,7 +2853,9 @@ impl Ui {
                 let Some(path) = path.filter(|p| !p.is_empty()) else { return };
                 let mut extras = vec![(OPEN_TAB, t!("Abrir en otra pestaña", "Open in another tab")), (SIZES, t!("Ver qué ocupa espacio", "See what takes up space")), (TWINS, t!("Buscar duplicados", "Find duplicates"))];
                 extras.extend(self.pin_text(&path).map(|text| (PIN, text)));
-                match shell::popup(self.window as isize, std::slice::from_ref(&path), point.x, point.y, shift, &["open", OWN_VERB], &extras) {
+                let own: &[&str] = if disk::handles(&path) { &["open", "properties", OWN_VERB] } else { &["open", OWN_VERB] };
+                match shell::popup(self.window as isize, std::slice::from_ref(&path), point.x, point.y, shift, own, &extras) {
+                    Chosen::Verb(verb) if verb == "properties" => disk::open(self.window, self.app, &path),
                     Chosen::Verb(_) => self.navigate(Place::of(&path), Move::New, None),
                     Chosen::Extra(OPEN_TAB) => self.new_tab(Place::of(&path)),
                     Chosen::Extra(SIZES) => self.navigate(Place::Sizes(path), Move::New, None),
@@ -2847,7 +2900,8 @@ impl Ui {
             if shift || !same || !self.preview.plays() {
                 self.release_for(&paths);
             }
-            let mine: &[&str] = if self.now() == Place::Computer { &["open", OWN_VERB] } else if shift { &["rename", "open", OWN_VERB] } else { &["rename", "open", "delete", OWN_VERB] };
+            let one_disk = matches!(paths.as_slice(), [one] if disk::handles(one));
+            let mine: &[&str] = if one_disk { &["open", "properties", OWN_VERB] } else if self.now() == Place::Computer { &["open", OWN_VERB] } else if shift { &["rename", "open", OWN_VERB] } else { &["rename", "open", "delete", OWN_VERB] };
             let one_folder = matches!(rows.as_slice(), [one] if one.dir);
             let one_image = matches!(rows.as_slice(), [one] if !one.dir && mount::is_mountable(&one.extension()));
             let image_mounted = one_image && mount::is_mounted(&paths[0]);
@@ -2879,6 +2933,7 @@ impl Ui {
                 Chosen::Verb(verb) if verb == "rename" && rows.len() > 1 => self.rename_many(),
                 Chosen::Verb(verb) if verb == "rename" => self.start_rename(),
                 Chosen::Verb(verb) if verb == "delete" => self.command(DELETE),
+                Chosen::Verb(verb) if verb == "properties" => self.command(PROPERTIES),
                 Chosen::Verb(_) => self.open_chosen(),
                 Chosen::Handled | Chosen::Missing => self.search_again(),
             }
@@ -2897,8 +2952,10 @@ impl Ui {
                 (REFRESH, t!("Actualizar\tF5", "Refresh\tF5")),
                 (TERMINAL, t!("Abrir terminal aquí", "Open terminal here")),
                 (0, ""),
-                (SIZES, t!("Ver qué ocupa espacio", "See what takes up space")),
+                (SIZES, if self.leaves_sizes() { t!("Dejar de ver qué ocupa espacio", "Stop seeing what takes up space") } else { t!("Ver qué ocupa espacio", "See what takes up space") }),
                 (TWINS, t!("Buscar duplicados", "Find duplicates")),
+                (0, ""),
+                (EMPTY_BIN, t!("Vaciar la papelera…", "Empty Recycle Bin…")),
                 (0, ""),
                 (PROPERTIES, t!("Propiedades\tAlt+Entrar", "Properties\tAlt+Enter")),
                 (0, ""),
@@ -3437,19 +3494,25 @@ impl Ui {
 
         let faded = row.hidden || self.cut.borrow().1.contains(&row.path());
         let key = (row.path(), row.modified.unwrap_or(0));
-        let known = self.thumbs.borrow().contains_key(&key);
-        if !known {
-            let mut thumbs = self.thumbs.borrow_mut();
-            // Con miles de fotos no se guardan todas: las que falten se vuelven a pedir.
-            if thumbs.len() > 800 {
-                thumbs.retain(|_, bitmap| bitmap.is_none());
+        let turn = self.thumb_turn.get().wrapping_add(1);
+        self.thumb_turn.set(turn);
+        let mut thumbs = self.thumbs.borrow_mut();
+        if !thumbs.contains_key(&key) {
+            // Con miles de fotos no se guardan todas: se sueltan las que hace más que no se ven, y si vuelven se piden otra vez.
+            if thumbs.len() > 1200 {
+                let mut ages: Vec<u32> = thumbs.values().map(|t| turn.wrapping_sub(t.1)).collect();
+                let half = ages.len() / 2;
+                let old = *ages.select_nth_unstable(half).1;
+                thumbs.retain(|_, t| t.0.is_none() || turn.wrapping_sub(t.1) < old);
             }
-            thumbs.insert(key.clone(), None);
             let _ = self.thumb_reader.send((key.clone(), side));
         }
-        if let Some(Some(thumb)) = self.thumbs.borrow().get(&key) {
+        let thumb = thumbs.entry(key).or_insert((None, turn));
+        thumb.1 = turn;
+        if let Some(thumb) = &thumb.0 {
             thumb.blend(info.hdc, middle - thumb.width / 2, icon.top + self.px(4) + (side - thumb.height) / 2, faded);
         }
+        drop(thumbs);
         let label = RECT { left: cell.left + self.px(4), top: icon.top + self.px(THUMB + 6), right: cell.right - self.px(4), bottom: cell.bottom - self.px(2) };
         style::draw_lines(info.hdc, self.fonts().text, theme.text, row.shown(), label);
     }
@@ -3807,7 +3870,8 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 let target = ui.crumb_at(lparam).map(|i| ui.crumbs.borrow()[i].1.clone());
                 if let Some(target) = target {
                     SetFocus(ui.list);
-                    ui.navigate(Place::of(&target), Move::New, None);
+                    let sizes = matches!(ui.now(), Place::Sizes(_)) && !target.is_empty();
+                    ui.navigate(if sizes { Place::Sizes(target) } else { Place::of(&target) }, Move::New, None);
                 } else if inside(&a.address) {
                     ui.edit_address();
                 } else if inside(&a.search) {
@@ -3933,6 +3997,25 @@ pub fn use_panel(on: bool) {
         ui.panel.set(on);
         ui.layout();
         ui.view_chosen();
+    }
+}
+
+// Lo que piden las propiedades de un disco.
+pub fn show_sizes(folder: String) {
+    if let Some(ui) = ui() {
+        ui.navigate(Place::Sizes(folder), Move::New, None);
+    }
+}
+
+pub fn empty_bin(root: String) {
+    if let Some(ui) = ui() {
+        ui.empty_bin(Some(root));
+    }
+}
+
+pub fn drives_changed() {
+    if let Some(ui) = ui().filter(|ui| ui.now() == Place::Computer) {
+        ui.command(REFRESH);
     }
 }
 

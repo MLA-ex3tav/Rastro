@@ -1,21 +1,35 @@
 //! Extraer y comprimir. Se trabaja aparte, en algo oculto junto al destino, y solo al acabar se le pone el nombre:
 //! nunca se sustituye nada ni queda a medias con el nombre bueno.
 
-use std::io::{BufWriter, Cursor, Read, Seek, SeekFrom};
+use std::{
+    io::{BufWriter, Read, Seek, SeekFrom},
+    os::windows::fs::FileExt,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{Arc, mpsc::SyncSender},
+};
 
 use rayon::prelude::*;
-use zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter, result::ZipError, write::SimpleFileOptions};
+use windows_sys::Win32::System::{
+    Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL},
+    Time::{SystemTimeToFileTime, TzSpecificLocalTimeToSystemTime},
+};
+use zip::{CompressionMethod, DateTime, ExtraField, ZipArchive, result::ZipError};
 
 use super::*;
 use crate::{
     archive::{self, Event, Kind, Reading, State},
     style,
 };
+use zipped::{Head, Zipped, crc, deflate};
+
+mod zipped;
 
 /// Hasta aquí se prepara en memoria, y varios a la vez.
 const SMALL: u64 = 8 << 20;
 /// Lo que se comprime de una tanda.
-const LOAD: u64 = 64 << 20;
+const LOAD: u64 = 32 << 20;
+/// Los trozos en que se parte uno grande.
+const CHUNK: usize = 1 << 20;
 const COUNT: usize = 512;
 /// Lo que ya viene comprimido solo se guarda: apretarlo más gasta tiempo y no baja nada.
 const TIGHT: &[&str] = &[
@@ -159,6 +173,200 @@ struct Small {
     modified: Option<i64>,
 }
 
+/// Un trozo del ZIP a mano. Cada hilo tiene el suyo sobre el mismo archivo abierto.
+struct Window {
+    file: Arc<File>,
+    len: u64,
+    at: u64,
+    held: Vec<u8>,
+    from: u64,
+}
+
+impl Clone for Window {
+    fn clone(&self) -> Window {
+        Window { file: self.file.clone(), len: self.len, at: self.at, held: Vec::new(), from: 0 }
+    }
+}
+
+impl Read for Window {
+    fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+        if self.at < self.from || self.at >= self.from + self.held.len() as u64 {
+            self.held.resize(256 << 10, 0);
+            let got = self.file.seek_read(&mut self.held, self.at);
+            self.held.truncate(*got.as_ref().unwrap_or(&0));
+            self.from = self.at;
+            got?;
+        }
+        let ready = &self.held[(self.at - self.from) as usize..];
+        let n = ready.len().min(into.len());
+        into[..n].copy_from_slice(&ready[..n]);
+        self.at += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for Window {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.at = match to {
+            SeekFrom::Start(at) => Some(at),
+            SeekFrom::Current(by) => self.at.checked_add_signed(by),
+            SeekFrom::End(by) => self.len.checked_add_signed(by),
+        }
+        .ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(self.at)
+    }
+}
+
+/// Un archivo de dentro de un ZIP.
+struct Packing {
+    index: usize,
+    name: String,
+    to: PathBuf,
+    size: u64,
+    packed: u64,
+    modified: Option<i64>,
+}
+
+/// Uno grande: mientras se escribe un trozo, ya se está descomprimiendo el siguiente.
+/// Por fuera, lo que falle al escribir; por dentro, lo que falle al leer.
+fn pour_big(zip: &mut ZipArchive<Window>, entry: &Packing, mut write: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<Result<(), Option<io::Error>>> {
+    let (send, ready) = sync_channel::<Vec<u8>>(4);
+    let (back, spare) = channel::<Vec<u8>>();
+    thread::scope(|scope| {
+        let reading = scope.spawn(move || {
+            let mut from = match zip.by_index(entry.index) {
+                Ok(from) => from,
+                Err(ZipError::Io(error)) => return Err(Some(error)),
+                Err(_) => return Err(None),
+            };
+            let mut size = 0;
+            loop {
+                let mut buffer = spare.try_recv().unwrap_or_default();
+                buffer.resize(1 << 20, 0);
+                let mut full = 0;
+                while full < buffer.len() {
+                    match from.read(&mut buffer[full..]) {
+                        Ok(0) => break,
+                        Ok(n) => full += n,
+                        Err(error) => return Err(Some(error)),
+                    }
+                }
+                size += full as u64;
+                if size > entry.size {
+                    return Err(None);
+                }
+                let last = full < buffer.len();
+                buffer.truncate(full);
+                // Si quien escribe lo ha dejado, ya da igual.
+                if send.send(buffer).is_err() || last {
+                    return if size == entry.size { Ok(()) } else { Err(None) };
+                }
+            }
+        });
+        let mut wrote = Ok(());
+        for buffer in ready {
+            wrote = write(&buffer);
+            if wrote.is_err() {
+                break;
+            }
+            let _ = back.send(buffer);
+        }
+        let read = reading.join().unwrap_or(Err(None));
+        wrote.map(|()| read)
+    })
+}
+
+impl Bound for Packing {
+    fn folder(&self) -> &Path {
+        self.to.parent().unwrap_or(&self.to)
+    }
+}
+
+/// Lo que hay que sacar de un ZIP corriente.
+struct Plan {
+    zip: ZipArchive<Window>,
+    folders: Vec<PathBuf>,
+    files: Vec<Packing>,
+    /// Lo que no se saca, y por qué.
+    links: Vec<(String, String)>,
+    locked: bool,
+}
+
+impl Plan {
+    /// `None` si tiene algo fuera de lo normal: de eso se ocupa el ayudante, que entiende mucho más.
+    fn of(source: &Path) -> Option<Plan> {
+        // Lo ha podido hacer cualquiera: si rompe el lector, tampoco pasa nada.
+        catch_unwind(|| Plan::read(source)).ok().flatten()
+    }
+
+    fn read(source: &Path) -> Option<Plan> {
+        let mut file = open_source(source, FILE_FLAG_RANDOM_ACCESS).ok()?;
+        let len = file.metadata().ok()?.len();
+        let mut mark = [0; 4];
+        file.read_exact(&mut mark).ok()?;
+        if mark != *b"PK\x03\x04" {
+            return None;
+        }
+        // Cuántas cosas dice que lleva. Si hay nombres repetidos, la biblioteca solo da una de ellas.
+        let mut tail = vec![0; len.min(22 + 0xFFFF) as usize];
+        file.seek(SeekFrom::End(-(tail.len() as i64))).ok()?;
+        file.read_exact(&mut tail).ok()?;
+        let end = tail.windows(4).rposition(|w| w == b"PK\x05\x06")?;
+        let count = u16::from_le_bytes(tail.get(end + 10..end + 12)?.try_into().ok()?);
+        let zip = ZipArchive::new(Window { file: Arc::new(file), len, at: 0, held: Vec::new(), from: 0 }).ok()?;
+        if count != 0xFFFF && count as usize != zip.len() {
+            return None;
+        }
+        let mut plan = Plan { zip, folders: vec![], files: vec![], links: vec![], locked: false };
+        let (mut folders, mut names) = (HashSet::new(), HashSet::new());
+        for index in 0..plan.zip.len() {
+            let entry = plan.zip.by_index_data(index).ok()?;
+            let name = entry.name().ok()?.into_owned();
+            // Los antiguos escriben las tildes como MS-DOS.
+            if entry.name_raw() != name.as_bytes() || !matches!(entry.compression(), CompressionMethod::Stored | CompressionMethod::Deflated) {
+                return None;
+            }
+            plan.locked |= entry.encrypted();
+            let Some(to) = inside(&name) else {
+                plan.links.push((name, t!("Quería salirse de la carpeta", "It tried to write outside the folder").into()));
+                continue;
+            };
+            if entry.is_symlink() {
+                plan.links.push((name, t!("Es un enlace, y no se extrae", "It's a link, so it isn't extracted").into()));
+                continue;
+            }
+            let dir = entry.is_dir() || name.ends_with('\\');
+            let folder = if dir { Some(to.as_path()) } else { to.parent() };
+            for folder in folder.into_iter().flat_map(Path::ancestors).filter(|f| !f.as_os_str().is_empty()) {
+                if !folders.insert(folder.to_string_lossy().to_lowercase()) {
+                    break;
+                }
+                plan.folders.push(folder.to_owned());
+            }
+            if dir || to.as_os_str().is_empty() {
+                continue;
+            }
+            // Dos que aquí serían el mismo ("a.txt" y "A.txt") van en orden, uno detrás de otro.
+            if !names.insert(to.to_string_lossy().to_lowercase()) {
+                return None;
+            }
+            let modified = entry.last_modified().and_then(seconds);
+            plan.files.push(Packing { index, name, to, size: entry.size(), packed: entry.compressed_size(), modified });
+        }
+        names.is_disjoint(&folders).then_some(plan)
+    }
+}
+
+/// De la hora de aquí, como la guarda un ZIP, a segundos desde 1970.
+fn seconds(time: DateTime) -> Option<i64> {
+    let local = SYSTEMTIME {
+        wYear: time.year(), wMonth: time.month() as u16, wDayOfWeek: 0, wDay: time.day() as u16, wHour: time.hour() as u16, wMinute: time.minute() as u16, wSecond: time.second() as u16, wMilliseconds: 0,
+    };
+    let (mut utc, mut ticks) = (local, FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 });
+    let known = unsafe { TzSpecificLocalTimeToSystemTime(null(), &local, &mut utc) != 0 && SystemTimeToFileTime(&utc, &mut ticks) != 0 };
+    known.then(|| ((ticks.dwHighDateTime as u64) << 32 | ticks.dwLowDateTime as u64) as i64 / 10_000_000 - 11_644_473_600)
+}
+
 /// Lo que se va a comprimir.
 struct Piece {
     from: PathBuf,
@@ -237,7 +445,12 @@ impl Job {
         }
         show(&room, false);
         self.set(Phase::Copying);
-        let locked = match self.pour(&source, file, &room, stem) {
+        // Un ZIP corriente se saca aquí, varios archivos a la vez; lo demás, con el ayudante.
+        let poured = match Plan::of(&source) {
+            Some(plan) => self.pour_zip(&source, plan, &room),
+            None => self.pour(&source, file, &room, stem),
+        };
+        let locked = match poured {
             Ok(locked) => locked,
             Err(trouble) => {
                 order.sweep_scratch();
@@ -271,6 +484,120 @@ impl Job {
             return Ok(());
         }
         done
+    }
+
+    /// Saca un ZIP con varias manos. Dice si tenía contraseña.
+    fn pour_zip(&self, source: &Path, plan: Plan, room: &Path) -> Result<bool, Trouble> {
+        let Plan { zip, folders, files, links, locked } = plan;
+        if locked {
+            return Ok(true);
+        }
+        let mark = fs::read(format!("{}:Zone.Identifier", source.display())).ok().filter(|m| m.len() < 64 << 10);
+        let mark = mark.as_deref();
+        for (name, reason) in links {
+            self.fail(Path::new(&name), reason);
+        }
+        for folder in folders {
+            match self.insist(room, || fs::create_dir_all(room.join(&folder))) {
+                Err(Trouble::File(reason)) => self.fail(&folder, reason),
+                other => other?,
+            }
+        }
+        let len = self.bytes.load(Relaxed);
+        let solid = disk_of(room).solid && disk_of(source).solid;
+        let one = |zip: &mut ZipArchive<Window>, entry: &Packing, buffer: &mut [u8]| -> Result<(), Trouble> {
+            let before = AtomicU64::new(0);
+            let mut hurt = None;
+            // La fecha exacta, si la trae, va junto al archivo.
+            let exact = || zip.by_index_raw(entry.index).ok()?.extra_data_fields().find_map(|f| if let ExtraField::ExtendedTimestamp(t) = f { t.mod_time() } else { None });
+            let modified = catch_unwind(AssertUnwindSafe(exact)).ok().flatten().map(i64::from).or(entry.modified);
+            let done = self.keep(&entry.name, &room.join(&entry.to), modified, mark, |out| {
+                // Lo que falle al leer se cuenta aquí; lo que falle al escribir, en `keep`.
+                let mut pour = || -> io::Result<Result<(), Option<io::Error>>> {
+                    let count = |n: usize| {
+                        // Se cuenta lo leído del ZIP, que es lo que se sabe de antemano.
+                        let part = (entry.packed as f64 * n as f64 / entry.size as f64) as u64;
+                        before.fetch_add(part, Relaxed);
+                        self.bytes_done.fetch_add(part, Relaxed);
+                    };
+                    if entry.size > SMALL {
+                        return pour_big(zip, entry, |bytes| out.write_all(bytes).map(|()| count(bytes.len())));
+                    }
+                    let mut from = match zip.by_index(entry.index) {
+                        Ok(from) => from,
+                        Err(ZipError::Io(error)) => return Ok(Err(Some(error))),
+                        Err(_) => return Ok(Err(None)),
+                    };
+                    let mut size = 0;
+                    loop {
+                        match from.read(buffer) {
+                            Ok(0) => return Ok(if size == entry.size { Ok(()) } else { Err(None) }),
+                            Ok(n) if size + n as u64 > entry.size => return Ok(Err(None)),
+                            Ok(n) => {
+                                out.write_all(&buffer[..n])?;
+                                size += n as u64;
+                                count(n);
+                            }
+                            Err(error) => return Ok(Err(Some(error))),
+                        }
+                    }
+                };
+                let error = match catch_unwind(AssertUnwindSafe(&mut pour)) {
+                    Ok(Ok(Ok(()))) => return Ok(true),
+                    Ok(Err(error)) => return Err(error),
+                    Ok(Ok(Err(error))) => error,
+                    Err(_) => None,
+                };
+                hurt = Some(error.filter(|e| e.raw_os_error().is_some()).map_or(t!("Está dañado", "It's damaged").into(), |e| describe(&e)));
+                Ok(false)
+            });
+            if let Some(reason) = hurt.filter(|_| !self.stopped()) {
+                self.fail(Path::new(&entry.name), reason);
+            }
+            self.bytes_done.fetch_add(entry.packed.saturating_sub(before.load(Relaxed)), Relaxed);
+            done
+        };
+        // Los grandes primero: si quedaran para el final, una mano trabajaría sola.
+        let (big, small): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| f.size > SMALL);
+        let (mut some, alone) = if solid { (big, vec![]) } else { (vec![], big) };
+        some.sort_by_key(|f| std::cmp::Reverse(f.size));
+        some.extend(small);
+        // Uno grande va solo; los pequeños, juntos los de cada carpeta.
+        let (count, line, mut batch) = (some.len(), Line::new(), Vec::new());
+        for one in some {
+            let big = one.size > SMALL;
+            line.gather(&mut batch, one);
+            if big {
+                line.add(&mut batch);
+            }
+        }
+        line.add(&mut batch);
+        line.close();
+        let hands = if solid { SOLID_HANDS } else { MOVING_HANDS };
+        thread::scope(|scope| {
+            let hands: Vec<_> = (0..hands.min(count))
+                .map(|_| {
+                    let mut zip = zip.clone();
+                    let (line, one) = (&line, &one);
+                    scope.spawn(move || {
+                        let mut buffer = vec![0; 256 << 10];
+                        let mut folder = None;
+                        while let Some((place, batch)) = line.take(folder.take()) {
+                            batch.iter().try_for_each(|entry| one(&mut zip, entry, &mut buffer))?;
+                            folder = Some(place);
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            hands.into_iter().map(|h| h.join().unwrap()).collect::<Result<Vec<()>, Trouble>>()
+        })?;
+        // En un disco mecánico, de uno en uno.
+        let (mut zip, mut buffer) = (zip, vec![0; 1 << 20]);
+        alone.iter().try_for_each(|entry| one(&mut zip, entry, &mut buffer))?;
+        self.halted()?;
+        self.bytes_done.store(len, Relaxed);
+        Ok(false)
     }
 
     /// Saca todo a `room`. Dice si tenía contraseña.
@@ -494,7 +821,7 @@ impl Job {
             }
             Err(error) => {
                 order.sweep_scratch();
-                return self.refuse(&to, tell(&error));
+                return self.refuse(&to, describe(&error));
             }
             Ok(0) => {
                 order.sweep_scratch();
@@ -538,104 +865,183 @@ impl Job {
         Ok(())
     }
 
-    /// Escribe el ZIP y dice cuántas cosas lleva. Los pequeños se comprimen a la vez y se añaden en orden.
-    fn press(&self, pieces: &[Piece], out: Patient) -> Result<usize, ZipError> {
-        let solid = disk_of(&pieces[0].from).solid;
-        let mut zip = ZipWriter::new(BufWriter::with_capacity(1 << 20, out));
-        let (mut at, mut kept) = (0, 0);
-        while let Some(piece) = pieces.get(at) {
-            if !self.go_on() {
-                return Err(io::Error::other(t!("Cancelado", "Cancelled")).into());
-            }
-            if piece.dir {
-                zip.add_directory(&*piece.name, options(piece))?;
-                (at, kept) = (at + 1, kept + 1);
-                continue;
-            }
-            if piece.size > SMALL {
-                at += 1;
-                match self.press_big(piece, &mut zip)? {
-                    None => kept += 1,
-                    Some(reason) => self.fail(&piece.from, reason),
+    /// Escribe el ZIP y dice cuántas cosas lleva. Mientras se escribe una tanda, se comprime la siguiente con todos los núcleos.
+    fn press(&self, pieces: &[Piece], out: Patient) -> io::Result<usize> {
+        let mut zip = Zipped::new(BufWriter::with_capacity(1 << 20, out));
+        // Por debajo de lo demás: comprimir no debe dejar el equipo atascado.
+        let crew = rayon::ThreadPoolBuilder::new().start_handler(|_| unsafe { _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) }).build().map_err(io::Error::other)?;
+        let (send, made) = sync_channel::<Made>(1);
+        thread::scope(|scope| {
+            scope.spawn(|| crew.install(move || self.squeeze(pieces, send)));
+            // Si no se puede escribir, se suelta `made` y el que comprime lo deja.
+            for made in made {
+                if !self.go_on() {
+                    return Err(io::Error::other(t!("Cancelado", "Cancelled")));
                 }
-                self.files_done.fetch_add(1, Relaxed);
+                match made {
+                    Made::Whole(batch) => {
+                        for (piece, packed) in batch {
+                            match packed {
+                                Ok((crc, size, packed)) => zip.add(head(piece), crc, size, &packed)?,
+                                Err(reason) => self.fail(&piece.from, reason),
+                            }
+                            if !piece.dir {
+                                self.files_done.fetch_add(1, Relaxed);
+                            }
+                        }
+                    }
+                    Made::Begin(piece) => zip.begin(head(piece))?,
+                    Made::More(parts) => parts.iter().try_for_each(|p| zip.more(p))?,
+                    Made::End(piece, crc, size) => {
+                        if !zip.end(crc, size)? {
+                            self.fail(&piece.from, t!("Cambió mientras se comprimía", "It changed while being compressed").into());
+                        }
+                        self.files_done.fetch_add(1, Relaxed);
+                    }
+                    Made::Broken(piece, reason) => {
+                        zip.abort()?;
+                        self.fail(&piece.from, reason);
+                        self.files_done.fetch_add(1, Relaxed);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        self.halted().map_err(|_| io::Error::other(t!("Cancelado", "Cancelled")))?;
+        let kept = zip.len();
+        let (out, end) = zip.finish()?;
+        out.into_inner().map_err(|e| e.into_error())?.file.set_len(end)?;
+        Ok(kept)
+    }
+
+    /// Lee y comprime todo en orden, y lo va entregando.
+    fn squeeze<'a>(&self, pieces: &'a [Piece], send: SyncSender<Made<'a>>) {
+        let solid = disk_of(&pieces[0].from).solid;
+        let mut left = pieces;
+        while let Some(first) = left.first() {
+            if !self.go_on() {
+                return;
+            }
+            if first.size > SMALL {
+                left = &left[1..];
+                if !self.squeeze_big(first, &send) {
+                    return;
+                }
                 continue;
             }
             let mut load = 0;
             let fits = |p: &&Piece| {
                 load += p.size;
-                !p.dir && p.size <= SMALL && load <= LOAD
+                p.size <= SMALL && load <= LOAD
             };
-            let count = pieces[at..].iter().take(COUNT).take_while(fits).count();
-            let batch = &pieces[at..at + count];
-            at += count;
-            // En SSD cada hilo lee y comprime seguido; un disco mecánico lee mejor de uno en uno.
-            let compress_one = |piece: &Piece, bytes: io::Result<Vec<u8>>| -> Result<Vec<u8>, ZipError> {
-                let mut one = ZipWriter::new(Cursor::new(Vec::new()));
-                one.start_file(&*piece.name, options(piece))?;
-                one.write_all(&bytes?)?;
-                self.bytes_done.fetch_add(piece.size, Relaxed);
-                Ok(one.finish()?.into_inner())
+            let count = left.iter().take(COUNT).take_while(fits).count().max(1);
+            let (batch, later) = left.split_at(count);
+            left = later;
+            let one = |piece: &'a Piece, bytes: io::Result<Vec<u8>>| {
+                let packed = bytes.and_then(|bytes| {
+                    let packed = if tight(piece) { None } else { Some(deflate(&[], &bytes, true)?) };
+                    self.bytes_done.fetch_add(piece.size, Relaxed);
+                    Ok((crc(&bytes).sum(), bytes.len() as u64, packed.unwrap_or(bytes)))
+                });
+                (piece, packed.map_err(|e| describe(&e)))
             };
-            let pressed: Vec<_> = if solid {
-                batch.par_iter().map(|piece| compress_one(piece, fs::read(&piece.from))).collect()
+            let read = |piece: &Piece| if piece.dir { Ok(vec![]) } else { fs::read(&piece.from) };
+            // En SSD cada hilo lee y comprime seguido; un disco mecánico lee de uno en uno, en el orden en que está escrito.
+            let packed = if solid {
+                batch.par_iter().map(|piece| one(piece, read(piece))).collect()
             } else {
-                let bytes: Vec<_> = batch.iter().map(|p| fs::read(&p.from)).collect();
-                batch.par_iter().zip(bytes).map(|(piece, bytes)| compress_one(piece, bytes)).collect()
+                let mut order: Vec<usize> = (0..batch.len()).collect();
+                order.sort_by_cached_key(|i| if batch[*i].dir { 0 } else { place(&batch[*i].from) });
+                let mut bytes: Vec<_> = batch.iter().map(|_| Ok(vec![])).collect();
+                order.into_iter().for_each(|i| bytes[i] = read(&batch[i]));
+                batch.par_iter().zip(bytes).map(|(piece, bytes)| one(piece, bytes)).collect()
             };
-            for (piece, pressed) in batch.iter().zip(pressed) {
-                match pressed {
-                    Ok(bytes) => {
-                        zip.raw_copy_file(ZipArchive::new(Cursor::new(bytes))?.by_index_raw(0)?)?;
-                        kept += 1;
-                    }
-                    Err(error) => self.fail(&piece.from, tell(&error)),
-                }
-                self.files_done.fetch_add(1, Relaxed);
+            if send.send(Made::Whole(packed)).is_err() {
+                return;
             }
         }
-        zip.finish()?.flush()?;
-        Ok(kept)
     }
 
-    /// Uno grande, poco a poco. Devuelve el motivo si no se pudo leer.
-    fn press_big<W: Write + Seek>(&self, piece: &Piece, zip: &mut ZipWriter<W>) -> Result<Option<String>, ZipError> {
-        let mut file = match File::open(&piece.from) {
+    /// Uno grande, por trozos: mientras se comprimen unos se leen los siguientes. Dice si hay que seguir.
+    fn squeeze_big<'a>(&self, piece: &'a Piece, send: &SyncSender<Made<'a>>) -> bool {
+        let mut file = match open_source(&piece.from, FILE_FLAG_SEQUENTIAL_SCAN) {
             Ok(file) => file,
-            Err(error) => return Ok(Some(describe(&error))),
+            Err(error) => return send.send(Made::Broken(piece, describe(&error))).is_ok(),
         };
-        zip.start_file(&*piece.name, options(piece))?;
-        let mut buffer = vec![0; 1 << 20];
+        let mut read = || -> io::Result<Vec<u8>> {
+            let mut bytes = Vec::with_capacity(LOAD as usize);
+            (&mut file).take(LOAD).read_to_end(&mut bytes).map(|_| bytes)
+        };
+        let tight = tight(piece);
+        let (mut before, mut sum, mut size) = (Vec::new(), crc(&[]), 0);
+        let mut now = read();
+        if send.send(Made::Begin(piece)).is_err() {
+            return false;
+        }
         loop {
-            match file.read(&mut buffer) {
-                Ok(0) => return Ok(None),
-                Ok(n) => {
-                    zip.write_all(&buffer[..n])?;
-                    self.bytes_done.fetch_add(n as u64, Relaxed);
-                }
-                Err(error) => {
-                    zip.abort_file()?;
-                    return Ok(Some(describe(&error)));
-                }
+            if !self.go_on() {
+                return false;
             }
+            let bytes = match now {
+                Ok(bytes) => bytes,
+                Err(error) => return send.send(Made::Broken(piece, describe(&error))).is_ok(),
+            };
+            // Una tanda a medio llenar es la última; vacía también vale: cierra.
+            let last = (bytes.len() as u64) < LOAD;
+            let press = || -> io::Result<Vec<_>> {
+                let count = bytes.len().div_ceil(CHUNK).max(1);
+                (0..count)
+                    .into_par_iter()
+                    .map(|i| {
+                        let chunk = &bytes[i * CHUNK..bytes.len().min((i + 1) * CHUNK)];
+                        let packed = match (tight, i) {
+                            (true, _) => chunk.to_vec(),
+                            (_, 0) => deflate(&before, chunk, last && count == 1)?,
+                            _ => deflate(&bytes[..i * CHUNK], chunk, last && i + 1 == count)?,
+                        };
+                        self.bytes_done.fetch_add(chunk.len() as u64, Relaxed);
+                        Ok((packed, crc(chunk)))
+                    })
+                    .collect()
+            };
+            let (packed, next) = rayon::join(press, || if last { Ok(vec![]) } else { read() });
+            let packed = match packed {
+                Ok(packed) => packed,
+                Err(error) => return send.send(Made::Broken(piece, describe(&error))).is_ok(),
+            };
+            let (parts, sums): (Vec<_>, Vec<_>) = packed.into_iter().unzip();
+            sums.iter().for_each(|s| sum.combine(s));
+            size += bytes.len() as u64;
+            if send.send(Made::More(parts)).is_err() {
+                return false;
+            }
+            if last {
+                return send.send(Made::End(piece, sum.sum(), size)).is_ok();
+            }
+            (before, now) = (bytes, next);
         }
     }
 }
 
-fn tell(error: &ZipError) -> String {
-    match error {
-        ZipError::Io(error) => describe(error),
-        error => error.to_string(),
-    }
+type Packed = Result<(u32, u64, Vec<u8>), String>;
+
+/// Lo que se va entregando a quien escribe.
+enum Made<'a> {
+    Whole(Vec<(&'a Piece, Packed)>),
+    Begin(&'a Piece),
+    More(Vec<Vec<u8>>),
+    End(&'a Piece, u32, u64),
+    Broken(&'a Piece, String),
 }
 
-fn options(piece: &Piece) -> SimpleFileOptions {
-    let extension = piece.from.extension().unwrap_or_default().to_string_lossy().to_lowercase();
-    let method = if piece.dir || TIGHT.contains(&extension.as_str()) { CompressionMethod::Stored } else { CompressionMethod::Deflated };
-    let time = style::local_time(piece.modified).and_then(|t| DateTime::from_date_and_time(t.wYear, t.wMonth as u8, t.wDay as u8, t.wHour as u8, t.wMinute as u8, t.wSecond as u8).ok());
-    // Nivel 3 comprime casi igual que el 6 y va el doble de rápido.
-    let level = (method == CompressionMethod::Deflated).then_some(3);
-    SimpleFileOptions::default().compression_method(method).compression_level(level).last_modified_time(time.unwrap_or_default()).large_file(piece.size > 3 << 30)
+fn tight(piece: &Piece) -> bool {
+    piece.dir || TIGHT.contains(&piece.from.extension().unwrap_or_default().to_string_lossy().to_lowercase().as_str())
+}
+
+fn head(piece: &Piece) -> Head {
+    let time = style::local_time(piece.modified).and_then(|t| DateTime::from_date_and_time(t.wYear, t.wMonth as u8, t.wDay as u8, t.wHour as u8, t.wMinute as u8, t.wSecond as u8).ok()).unwrap_or_default();
+    let name = if piece.dir { format!("{}/", piece.name) } else { piece.name.clone() };
+    Head { name, dir: piece.dir, tight: tight(piece), time: (time.datepart(), time.timepart()), large: piece.size > 3 << 30 }
 }
 
 #[cfg(test)]
@@ -695,5 +1101,192 @@ mod tests {
         // La carpeta, los dos ZIP y la de encargos: nada a medias.
         assert_eq!(fs::read_dir(&folder).unwrap().count(), 4 - !folder.join("encargos").exists() as usize);
         fs::remove_dir_all(folder).unwrap();
+    }
+
+    struct Room(PathBuf);
+
+    impl Room {
+        fn new(name: &str) -> Room {
+            let room = Room(std::env::temp_dir().join(format!("rastro-zip-{name}-{}", std::process::id())));
+            let _ = fs::remove_dir_all(&room.0);
+            fs::create_dir_all(&room.0).unwrap();
+            room
+        }
+
+        fn text(&self, name: &str) -> String {
+            self.0.join(name).to_string_lossy().into_owned()
+        }
+
+        /// Hace el encargo y devuelve lo que no salió.
+        fn run(&self, order: Order) -> Vec<(String, String)> {
+            let job = Job::new(order, self.0.join("encargos"));
+            job.run();
+            assert_eq!(*job.phase.lock().unwrap(), Phase::Done);
+            assert_eq!(job.bytes.load(Relaxed), job.bytes_done.load(Relaxed));
+            job.failures.into_inner().unwrap()
+        }
+
+        fn unpack(&self, zip: &str) -> Vec<(String, String)> {
+            fs::create_dir_all(self.0.join("fuera")).unwrap();
+            self.run(Order::unpack_to(&self.text(zip), &self.text("fuera")).unwrap())
+        }
+    }
+
+    impl Drop for Room {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Ni todo igual ni todo al azar.
+    fn stuff(len: usize) -> Vec<u8> {
+        let mut seed = 7u32;
+        (0..len)
+            .map(|i| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                if i / 5000 % 3 == 0 { (seed >> 24) as u8 } else { b"Rastro comprime por trozos. "[i % 28] }
+            })
+            .collect()
+    }
+
+    fn head_of(name: &str) -> Head {
+        Head { name: name.into(), dir: name.ends_with('/'), tight: false, time: (0x5B99, 0x6000), large: false }
+    }
+
+    #[test]
+    fn what_goes_in_comes_out() {
+        let room = Room::new("ida");
+        let load = LOAD as usize;
+        // Justo lo que cabe en una tanda, y un byte de más o de menos.
+        let files = [("a.dat", load), ("b.dat", load + 1), ("c.dat", load - 1), ("d.jpg", load * 2 + CHUNK + 3), ("e.txt", 0), ("ñ/f.txt", 100), ("ñ/日本/g.dat", SMALL as usize)];
+        for (name, len) in files {
+            let path = room.0.join("todo").join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, stuff(len)).unwrap();
+        }
+        fs::create_dir_all(room.0.join("todo/vacía")).unwrap();
+        let date = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        File::options().write(true).open(room.0.join("todo/a.dat")).unwrap().set_modified(date).unwrap();
+        assert!(room.run(Order::pack(&[room.text("todo")], &room.text("")).unwrap()).is_empty());
+        let zip = fs::metadata(room.0.join("todo.zip")).unwrap().len();
+        assert!(zip < files.iter().map(|f| f.1 as u64).sum::<u64>() * 9 / 10);
+        assert!(Plan::of(&room.0.join("todo.zip")).is_some());
+        assert!(room.unpack("todo.zip").is_empty());
+        for (name, len) in files {
+            assert!(fs::read(room.0.join("fuera/todo").join(name)).unwrap() == stuff(len), "{name}");
+        }
+        assert!(room.0.join("fuera/todo/vacía").is_dir());
+        assert_eq!(fs::metadata(room.0.join("fuera/todo/a.dat")).unwrap().modified().unwrap(), date);
+        assert_eq!(fs::read_dir(room.0.join("fuera")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn many_and_abandoned_ones() {
+        let mut zip = Zipped::new(std::io::Cursor::new(Vec::new()));
+        for i in 0..70_000 {
+            zip.add(head_of(&format!("{i}")), crc(b"").sum(), 0, &deflate(&[], b"", true).unwrap()).unwrap();
+        }
+        // Uno que se quedó a medias no deja rastro.
+        zip.begin(head_of("roto")).unwrap();
+        zip.more(&[9; 5000]).unwrap();
+        zip.abort().unwrap();
+        zip.begin(Head { large: true, ..head_of("último ñ") }).unwrap();
+        zip.more(&deflate(&[], b"hola ", false).unwrap()).unwrap();
+        zip.more(&deflate(b"hola ", b"hola", true).unwrap()).unwrap();
+        assert!(zip.end(crc(b"hola hola").sum(), 9).unwrap());
+        let (out, end) = zip.finish().unwrap();
+        let mut bytes = out.into_inner();
+        bytes.truncate(end as usize);
+        let mut zip = ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        assert_eq!(zip.len(), 70_001);
+        let mut text = String::new();
+        zip.by_name("último ñ").unwrap().read_to_string(&mut text).unwrap();
+        assert_eq!(text, "hola hola");
+    }
+
+    /// Un ZIP hecho a mano con esos nombres y textos.
+    fn made_of(files: &[(&str, &str)]) -> Vec<u8> {
+        let mut zip = Zipped::new(std::io::Cursor::new(Vec::new()));
+        for (name, text) in files {
+            zip.add(head_of(name), crc(text.as_bytes()).sum(), text.len() as u64, &deflate(&[], text.as_bytes(), true).unwrap()).unwrap();
+        }
+        let (out, end) = zip.finish().unwrap();
+        let mut bytes = out.into_inner();
+        bytes.truncate(end as usize);
+        bytes
+    }
+
+    #[test]
+    fn a_bad_zip_does_no_harm() {
+        let room = Room::new("malo");
+        let mut bytes = made_of(&[("bien.txt", "todo bien"), ("mal.txt", "esto se va a romper"), ("../../escapa.txt", "x"), ("dir/", ""), ("dir/CON", "y")]);
+        // Se estropea lo de dentro de uno.
+        let at = bytes.windows(7).position(|w| w == b"mal.txt").unwrap() + 7;
+        bytes[at + 3] ^= 0x55;
+        fs::write(room.0.join("x.zip"), &bytes).unwrap();
+        fs::write(room.0.join("x.zip:Zone.Identifier"), "[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
+        let mut failed: Vec<_> = room.unpack("x.zip").into_iter().map(|f| f.0).collect();
+        failed.sort();
+        assert_eq!(failed, ["../../escapa.txt", "mal.txt"]);
+        assert_eq!(fs::read_to_string(room.0.join("fuera/x/bien.txt")).unwrap(), "todo bien");
+        assert_eq!(fs::read_to_string(room.0.join("fuera/x/dir/_CON")).unwrap(), "y");
+        assert!(!room.0.join("fuera/x/mal.txt").exists() && !room.0.join("escapa.txt").exists() && !room.0.join("fuera/escapa.txt").exists());
+        // Lo que vino de Internet sigue marcado.
+        assert!(fs::read_to_string(room.0.join("fuera/x/bien.txt:Zone.Identifier")).unwrap().contains("ZoneId=3"));
+    }
+
+    #[test]
+    fn a_big_damaged_one_is_not_left_behind() {
+        let room = Room::new("grande-malo");
+        for (name, seed) in [("sano.dat", 0), ("roto.dat", 1)] {
+            fs::write(room.0.join(name), &stuff(SMALL as usize * 2 + 1)[seed..]).unwrap();
+        }
+        assert!(room.run(Order::pack(&[room.text("sano.dat"), room.text("roto.dat")], &room.text("")).unwrap()).is_empty());
+        let zip = fs::read_dir(&room.0).unwrap().flatten().map(|f| f.path()).find(|p| p.extension().is_some_and(|e| e == "zip")).unwrap();
+        let mut bytes = fs::read(&zip).unwrap();
+        // Hacia el final del segundo, cuando ya se ha escrito mucho.
+        let at = bytes.windows(8).rposition(|w| w == b"roto.dat").unwrap() - 4096;
+        bytes[at] ^= 0x55;
+        fs::write(room.0.join("x.zip"), &bytes).unwrap();
+        assert_eq!(room.unpack("x.zip").into_iter().map(|f| f.0).collect::<Vec<_>>(), ["roto.dat"]);
+        assert!(fs::read(room.0.join("fuera/sano.dat")).unwrap() == stuff(SMALL as usize * 2 + 1));
+        assert_eq!(fs::read_dir(room.0.join("fuera")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn odd_ones_go_to_the_helper() {
+        let room = Room::new("raro");
+        let normal = |bytes: &[u8]| {
+            fs::write(room.0.join("y.zip"), bytes).unwrap();
+            Plan::of(&room.0.join("y.zip"))
+        };
+        assert!(normal(&made_of(&[("a.txt", "1"), ("b/a.txt", "2")])).is_some_and(|p| p.files.len() == 2 && p.folders.len() == 1 && !p.locked));
+        // Dos que en Windows son el mismo, el mismo dos veces, y un archivo donde hay una carpeta.
+        assert!(normal(&made_of(&[("a.txt", "1"), ("A.TXT", "2")])).is_none());
+        assert!(normal(&made_of(&[("a.txt", "1"), ("a.txt", "2")])).is_none());
+        assert!(normal(&made_of(&[("a", "1"), ("a/b", "2")])).is_none());
+        let good = made_of(&[("a.txt", "1"), ("b.txt", "2")]);
+        assert!(normal(b"Rar!\x1a\x07 otra cosa").is_none() && normal(&good[..good.len() / 2]).is_none() && normal(b"PK").is_none());
+        // Con contraseña: basta con la señal en el índice.
+        let mut locked = good.clone();
+        let at = locked.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        locked[at + 8] |= 1;
+        assert!(normal(&locked).is_some_and(|p| p.locked));
+        // Romper cualquier byte no tumba nada.
+        for i in 0..good.len() {
+            let mut bad = good.clone();
+            bad[i] ^= 0xFF;
+            drop(normal(&bad));
+        }
+    }
+
+    #[test]
+    fn hours_go_and_come_back() {
+        // Invierno y verano.
+        for now in [1_700_000_000i64, 1_720_000_000] {
+            let t = style::local_time((now + 11_644_473_600) as u64 * 10_000_000).unwrap();
+            let time = DateTime::from_date_and_time(t.wYear, t.wMonth as u8, t.wDay as u8, t.wHour as u8, t.wMinute as u8, t.wSecond as u8).unwrap();
+            assert_eq!(seconds(time), Some(now));
+        }
     }
 }

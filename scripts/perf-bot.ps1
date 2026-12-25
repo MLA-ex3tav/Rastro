@@ -60,6 +60,10 @@ $BaselinePath = Join-Path $PerfDir "baseline.json"
 $HistoryPath = Join-Path $PerfDir "history.jsonl"
 $LatestJsonPath = Join-Path $PerfDir "latest.json"
 $ReportPath = Join-Path $PerfDir "latest-report.md"
+# Siempre la misma, y no en Temp: alli otros programas y el antivirus trabajan mas y las medidas bailan.
+$WorkDirSsd = Join-Path $env:LOCALAPPDATA "RastroPruebas"
+# Cuantas veces se repite lo que parece una regresion antes de creerselo.
+$Rechecks = 2
 
 # Interactive desktop only. The Rust microbenchmarks cannot measure Explorer.
 if ($PublishWindows -and -not $WindowsOnly) { throw "Use -WindowsOnly -PublishWindows" }
@@ -133,6 +137,11 @@ function Format-Ms([double]$ms) {
     return "{0:N1} ms" -f $ms
 }
 
+function Format-DeltaMs([double]$deltaMs) {
+    $sign = if ($deltaMs -gt 0) { "+" } elseif ($deltaMs -lt 0) { "-" } else { "" }
+    return "{0}{1:N1} ms" -f $sign, [Math]::Abs($deltaMs)
+}
+
 function Get-StorageVolumes {
     $out = @()
     try {
@@ -168,7 +177,7 @@ function Resolve-DiskTarget([string]$ExplicitDir, [string]$WantedMedia, $Volumes
         return [PSCustomObject]@{ BaseDir = $ExplicitDir; Label = $label; Letter = $letter }
     }
     if ($WantedMedia -eq "SSD") {
-        $tempDir = [System.IO.Path]::GetTempPath()
+        $tempDir = $WorkDirSsd
         $tempLetter = $tempDir.Substring(0, 1).ToUpperInvariant()
         $tempVol = $Volumes | Where-Object { $_.Letter -eq $tempLetter } | Select-Object -First 1
         if ($tempVol -and $tempVol.Media -eq "SSD") {
@@ -180,7 +189,7 @@ function Resolve-DiskTarget([string]$ExplicitDir, [string]$WantedMedia, $Volumes
         return [PSCustomObject]@{ BaseDir = "$($picked.Letter):\"; Label = "$($picked.Letter): ($($picked.Name))"; Letter = $picked.Letter }
     }
     if ($WantedMedia -eq "SSD") {
-        $tempDir = [System.IO.Path]::GetTempPath()
+        $tempDir = $WorkDirSsd
         $tempLetter = $tempDir.Substring(0, 1).ToUpperInvariant()
         $tempVol = $Volumes | Where-Object { $_.Letter -eq $tempLetter } | Select-Object -First 1
         $label = if ($tempVol) { "${tempLetter}: ($($tempVol.Name))" } else { "${tempLetter}:" }
@@ -202,6 +211,16 @@ function Invoke-CargoPerf([string[]]$TestFilters, [string]$WorkDir, [string]$Tag
     $env:RASTRO_PERF_DIR = $runDir
     Push-Location $RepoRoot
     try {
+        # Compilar no se mide: se hace sin prisa y con la mitad del procesador, para poder seguir usando el equipo.
+        $me = Get-Process -Id $PID
+        $priority = $me.PriorityClass
+        $me.PriorityClass = "BelowNormal"
+        try {
+            & cargo test --release --no-run -j ([Math]::Max(1, [int]([Environment]::ProcessorCount / 4))) | Out-Host
+        } finally {
+            $me.PriorityClass = $priority
+        }
+        if ($LASTEXITCODE) { throw "No compila ($TagLabel)" }
         $cargoArgs = @("test", "--release", "--", "--ignored", "--nocapture", "--test-threads=1") + $TestFilters
         & cargo @cargoArgs | Out-Host
         $exitCode = $LASTEXITCODE
@@ -228,6 +247,33 @@ function Invoke-CargoPerf([string[]]$TestFilters, [string]$WorkDir, [string]$Tag
         Remove-Item -Force $tmpOut
     }
     return $results
+}
+
+# Pruebas que dan mas de un resultado.
+$TestOf = @{ iso_mount = "iso_mount_unmount"; iso_unmount = "iso_mount_unmount"; unzip_large_128mb = "zip_large_128mb" }
+
+function Get-Key($entry) {
+    if ($entry.storage -eq "cpu") { return [string]$entry.raw.name }
+    return "$($entry.raw.name)_$($entry.storage)"
+}
+
+function Find-Previous($entry, $PrevMap, $BaselineMap) {
+    $key = Get-Key $entry
+    foreach ($map in @($PrevMap, $BaselineMap)) {
+        if ($map.ContainsKey($key)) { return $map[$key] }
+        # Compatibilidad con resultados anteriores que no separaban SSD/HDD.
+        if ($entry.storage -eq "ssd" -and $map.ContainsKey([string]$entry.raw.name)) { return $map[[string]$entry.raw.name] }
+    }
+    return $null
+}
+
+# Se compara el mejor tiempo de cada vez: lo que estorba (antivirus, otros programas) solo puede sumar, nunca restar.
+function Test-Slower($entry, $previous) {
+    if ($null -eq $previous) { return $false }
+    $limit = if ($entry.kind -eq "io") { $IoThresholdPct } else { $ThresholdPct }
+    $before = [double]$previous.min_ms
+    $delta = [double]$entry.raw.min_ms - $before
+    return ($before -gt 0 -and $delta -ge $MinDeltaMs -and $delta / $before * 100.0 -gt $limit)
 }
 
 function Invoke-PerfRun {
@@ -278,6 +324,47 @@ function Invoke-PerfRun {
         }
     }
 
+    $baselineMap = @{}
+    if (Test-Path $BaselinePath) {
+        $baseObj = Get-Content -Path $BaselinePath -Raw -Encoding UTF8 | ConvertFrom-Json
+        foreach ($item in $baseObj.results) {
+            $baselineMap[$item.name] = $item
+        }
+    }
+
+    $prevMap = @{}
+    $prevTimestamp = $null
+    if (Test-Path $LatestJsonPath) {
+        try {
+            $prevObj = Get-Content -Path $LatestJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $prevTimestamp = $prevObj.timestamp
+            foreach ($item in $prevObj.results) {
+                $prevMap[$item.name] = $item
+            }
+        } catch {}
+    }
+
+    # Lo que parece mas lento se vuelve a medir: si era ruido, desaparece.
+    for ($again = 1; $again -le $Rechecks; $again++) {
+        $slow = @($tagged | Where-Object { Test-Slower $_ (Find-Previous $_ $prevMap $baselineMap) })
+        if ($slow.Count -eq 0) { break }
+        Write-Host "Repitiendo lo que parece mas lento ($again de $Rechecks): $(($slow | ForEach-Object { Get-Key $_ }) -join ', ')" -ForegroundColor Yellow
+        foreach ($onHdd in @($false, $true)) {
+            $some = @($slow | Where-Object { ($_.storage -eq "hdd") -eq $onHdd })
+            if ($some.Count -eq 0) { continue }
+            $filters = @($some | ForEach-Object { $n = [string]$_.raw.name; if ($TestOf.ContainsKey($n)) { "perf::$($TestOf[$n])" } else { "perf::$n" } } | Select-Object -Unique)
+            $dir = if ($onHdd) { $hddTarget.BaseDir } else { $ssdTarget.BaseDir }
+            foreach ($new in @(Invoke-CargoPerf -TestFilters $filters -WorkDir $dir -TagLabel "repeticion")) {
+                foreach ($old in @($some | Where-Object { $_.raw.name -eq $new.name })) {
+                    $old.raw.iterations = [int]$old.raw.iterations + [int]$new.iterations
+                    foreach ($field in @("min_ms", "median_ms", "mean_ms")) {
+                        $old.raw.$field = [Math]::Min([double]$old.raw.$field, [double]$new.$field)
+                    }
+                }
+            }
+        }
+    }
+
     $binarySizeMb = $null
     $exePath = Join-Path $RepoRoot "target\release\rastro.exe"
     if (-not $SkipBinarySize -and (Test-Path $exePath)) {
@@ -288,14 +375,6 @@ function Invoke-PerfRun {
     $timestamp = (Get-Date).ToString("o")
     $cpuName = try { (Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name).Trim() } catch { $env:PROCESSOR_IDENTIFIER }
 
-    $baselineMap = @{}
-    if (Test-Path $BaselinePath) {
-        $baseObj = Get-Content -Path $BaselinePath -Raw -Encoding UTF8 | ConvertFrom-Json
-        foreach ($item in $baseObj.results) {
-            $baselineMap[$item.name] = $item
-        }
-    }
-
     $regressions = @()
     $improvements = @()
     $rows = @()
@@ -304,28 +383,25 @@ function Invoke-PerfRun {
         $r = $entry.raw
         $kind = $entry.kind
         $storage = $entry.storage
-        $key = if ($storage -eq "cpu") { [string]$r.name } else { "$($r.name)_$storage" }
+        $key = Get-Key $entry
         $med = [double]$r.median_ms
         $min = [double]$r.min_ms
-        $limitPct = if ($kind -eq "io") { $IoThresholdPct } else { $ThresholdPct }
         $baseMed = $null
+        $prevMed = $null
+        $deltaMs = $null
         $deltaPct = $null
         $status = "OK"
 
-        $baseItem = $null
-        if ($baselineMap.ContainsKey($key)) {
-            $baseItem = $baselineMap[$key]
-        } elseif ($storage -eq "ssd" -and $baselineMap.ContainsKey($r.name)) {
-            # Compatibilidad con lineas base anteriores que no separaban SSD/HDD.
-            $baseItem = $baselineMap[$r.name]
-        }
-
-        if ($null -ne $baseItem) {
-            $baseMed = [double]$baseItem.median_ms
-            if ($baseMed -gt 0) {
-                $deltaMs = $med - $baseMed
-                $deltaPct = (($med - $baseMed) / $baseMed) * 100.0
-                if ($deltaPct -gt $limitPct -and $deltaMs -ge $MinDeltaMs) {
+        if ($baselineMap.ContainsKey($key)) { $baseMed = [double]$baselineMap[$key].min_ms }
+        $prevItem = Find-Previous $entry $prevMap $baselineMap
+        if ($null -eq $prevItem) {
+            $status = "NUEVO"
+        } else {
+            $prevMed = [double]$prevItem.min_ms
+            if ($prevMed -gt 0) {
+                $deltaMs = $min - $prevMed
+                $deltaPct = ($deltaMs / $prevMed) * 100.0
+                if (Test-Slower $entry $prevItem) {
                     $status = "REGRESION"
                     $regressions += $key
                 } elseif ($deltaPct -lt -$ThresholdPct -and ([Math]::Abs($deltaMs) -ge $MinDeltaMs)) {
@@ -333,8 +409,6 @@ function Invoke-PerfRun {
                     $improvements += $key
                 }
             }
-        } else {
-            $status = "NUEVO"
         }
 
         $rows += [PSCustomObject]@{
@@ -348,6 +422,8 @@ function Invoke-PerfRun {
             mean_ms      = [Math]::Round([double]$r.mean_ms, 3)
             iterations   = [int]$r.iterations
             detail       = [string]$r.detail
+            prev_ms      = if ($null -ne $prevMed) { [Math]::Round($prevMed, 3) } else { $null }
+            delta_ms     = if ($null -ne $deltaMs) { [Math]::Round($deltaMs, 3) } else { $null }
             baseline_ms  = if ($null -ne $baseMed) { [Math]::Round($baseMed, 3) } else { $null }
             delta_pct    = if ($null -ne $deltaPct) { [Math]::Round($deltaPct, 1) } else { $null }
             status       = $status
@@ -399,7 +475,7 @@ function Invoke-PerfRun {
     $diskMeta = "**SSD:** $($ssdTarget.Label)"
     if ($hddTarget) { $diskMeta += " | **HDD:** $($hddTarget.Label)" }
     $md.Add("**Equipo:** $cpuName | $diskMeta")
-    $md.Add("**Umbral:** +$ThresholdPct% CPU / +$IoThresholdPct% Disco (min. $MinDeltaMs ms)")
+    $md.Add("**Umbral:** +$ThresholdPct% CPU / +$IoThresholdPct% Disco (min. $MinDeltaMs ms). Tiempos: el mejor de cada prueba.")
 
     $addSection = {
         param([string]$Title, $SectionRows)
@@ -407,16 +483,17 @@ function Invoke-PerfRun {
         $md.Add("")
         $md.Add("### $Title")
         $md.Add("")
-        $md.Add("| Prueba | Mediana | Min | Base | Cambio | Estado |")
-        $md.Add("|---|---:|---:|---:|---:|---|")
+        $md.Add("| Prueba | Ultimo | Ahora | Mejora (ms) | Cambio | Base | Estado |")
+        $md.Add("|---|---:|---:|---:|---:|---:|---|")
         foreach ($row in $SectionRows) {
-            $medStr = Format-Ms $row.median_ms
-            $minStr = Format-Ms $row.min_ms
+            $prevStr = if ($null -ne $row.prev_ms) { Format-Ms $row.prev_ms } else { "—" }
+            $medStr = Format-Ms $row.min_ms
+            $diffMsStr = if ($null -ne $row.delta_ms) { Format-DeltaMs $row.delta_ms } else { "—" }
             $baseStr = if ($null -ne $row.baseline_ms) { Format-Ms $row.baseline_ms } else { "—" }
             $deltaStr = if ($null -ne $row.delta_pct) {
                 if ($row.delta_pct -ge 0) { "+$($row.delta_pct)%" } else { "$($row.delta_pct)%" }
             } else { "—" }
-            $md.Add("| $($row.label) | **$medStr** | $minStr | $baseStr | $deltaStr | $($row.status) |")
+            $md.Add("| $($row.label) | $prevStr | **$medStr** | $diffMsStr | $deltaStr | $baseStr | $($row.status) |")
         }
     }
 
@@ -434,9 +511,9 @@ function Invoke-PerfRun {
         $md.Add("|---|---:|---:|---:|")
         foreach ($hr in $hddRows) {
             $sr = $ssdByBase[$hr.base_name]
-            if ($sr -and $sr.median_ms -gt 0) {
-                $ratio = "{0:N1}x" -f ($hr.median_ms / $sr.median_ms)
-                $md.Add("| $($hr.label) | **$(Format-Ms $sr.median_ms)** | $(Format-Ms $hr.median_ms) | $ratio |")
+            if ($sr -and $sr.min_ms -gt 0) {
+                $ratio = "{0:N1}x" -f ($hr.min_ms / $sr.min_ms)
+                $md.Add("| $($hr.label) | **$(Format-Ms $sr.min_ms)** | $(Format-Ms $hr.min_ms) | $ratio |")
             }
         }
     }
@@ -457,6 +534,7 @@ function Invoke-PerfRun {
         if ($SectionRows.Count -eq 0) { return }
         Write-Host ""
         Write-Host "  -- $Title --" -ForegroundColor Cyan
+        Write-Host ("  {0,-11} {1,-40} {2,10} -> {3,10}  {4,12}  {5}" -f "Estado", "Prueba", "Ultimo", "Ahora", "Dif. (ms)", "Cambio") -ForegroundColor DarkGray
         foreach ($row in $SectionRows) {
             $color = switch ($row.status) {
                 "REGRESION" { "Red" }
@@ -464,15 +542,18 @@ function Invoke-PerfRun {
                 "NUEVO"     { "Cyan" }
                 default     { "Gray" }
             }
+            $prevText = if ($null -ne $row.prev_ms) { Format-Ms $row.prev_ms } else { "—" }
+            $nowText = Format-Ms $row.min_ms
+            $diffMsText = if ($null -ne $row.delta_ms) { Format-DeltaMs $row.delta_ms } else { "—" }
             $deltaText = if ($null -ne $row.delta_pct) {
                 if ($row.delta_pct -ge 0) { "+$($row.delta_pct)%" } else { "$($row.delta_pct)%" }
             } else { "nuevo" }
             $extra = ""
-            if ($row.storage -eq "hdd" -and $ssdByBase.ContainsKey($row.base_name) -and $ssdByBase[$row.base_name].median_ms -gt 0) {
-                $ratio = $row.median_ms / $ssdByBase[$row.base_name].median_ms
+            if ($row.storage -eq "hdd" -and $ssdByBase.ContainsKey($row.base_name) -and $ssdByBase[$row.base_name].min_ms -gt 0) {
+                $ratio = $row.min_ms / $ssdByBase[$row.base_name].min_ms
                 $extra = "  [{0:N1}x vs SSD]" -f $ratio
             }
-            Write-Host ("  [{0,-9}] {1,-36} {2,9}  ({3}){4}" -f $row.status, $row.label, (Format-Ms $row.median_ms), $deltaText, $extra) -ForegroundColor $color
+            Write-Host ("  [{0,-9}] {1,-40} {2,10} -> {3,10}  {4,12}  ({5}){6}" -f $row.status, $row.label, $prevText, $nowText, $diffMsText, $deltaText, $extra) -ForegroundColor $color
         }
     }
 

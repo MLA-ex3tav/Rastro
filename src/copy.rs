@@ -4,7 +4,7 @@
 //! aparte y solo se cambia de nombre al terminar. Al mover, los originales se borran al final del todo.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     ffi::c_void,
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
@@ -251,7 +251,7 @@ impl Order {
                 Step::Remove(path) => format!("quitar\t{path}\n"),
                 Step::Back { now, was } => format!("volver\t{now}\t{was}\n"),
                 Step::Folder { now, was } => format!("carpeta\t{now}\t{}\n", was.as_deref().unwrap_or_default()),
-                Step::Restore { .. } => String::new(),
+                Step::Restore { .. } | Step::Binned { .. } => String::new(),
             })
             .collect();
         if !text.is_empty() {
@@ -924,28 +924,30 @@ impl Job {
 
         let (send, finished) = channel();
         let over = AtomicBool::new(false);
-        let (tx, rx) = channel::<Vec<(usize, Item)>>();
-        let rx = Mutex::new(rx);
+        let line = Line::new();
         let mut batch = Vec::with_capacity(16);
 
         self.counting.store(true, Relaxed);
         self.set(Phase::Copying);
 
         let result = thread::scope(|scope| {
+            let _closing = Closing(&line);
             let over = &over;
             let keeper = scope.spawn(move || keep_diary(finished, diary_file, over));
             let workers: Vec<_> = (0..SOLID_HANDS)
                 .map(|_| {
-                    let rx = &rx;
+                    let line = &line;
                     let send = send.clone();
                     scope.spawn(move || -> Result<Vec<usize>, Trouble> {
                         let mut done_here = Vec::new();
-                        while let Ok(chunk) = rx.lock().unwrap().recv() {
+                        let mut folder = None;
+                        while let Some((place, chunk)) = line.take(folder.take()) {
                             for (index, item) in chunk {
                                 if self.copy_one(&item, index, order, small_fat, false, false, None, diary_file, &send)? {
                                     done_here.push(index);
                                 }
                             }
+                            folder = Some(place);
                         }
                         Ok(done_here)
                     })
@@ -957,7 +959,7 @@ impl Job {
                 let from = long(path);
                 match fs::symlink_metadata(&from) {
                     Ok(meta) => {
-                        if let Err(e) = self.stream_at(&from, &to.join(name), &meta, false, twice, known, &mut free, &mut seen_bytes, to, &mut plan, &mut made, &mut big_indices, &mut batch, &tx, &is_big) {
+                        if let Err(e) = self.stream_at(&from, &to.join(name), &meta, false, twice, known, &mut free, &mut seen_bytes, to, &mut plan, &mut made, &mut big_indices, &mut batch, &line, &is_big) {
                             walk_res = Err(e);
                             break;
                         }
@@ -965,9 +967,7 @@ impl Job {
                     Err(error) => self.fail(&from, describe(&error)),
                 }
             }
-            if !batch.is_empty() {
-                let _ = tx.send(std::mem::take(&mut batch));
-            }
+            line.add(&mut batch);
             self.counting.store(false, Relaxed);
 
             if walk_res.is_ok() && !plan.clashes.is_empty() {
@@ -989,20 +989,15 @@ impl Job {
                             if is_big(item) {
                                 big_indices.push(index);
                             } else {
-                                batch.push((index, item.clone()));
-                                if batch.len() >= 16 {
-                                    let _ = tx.send(std::mem::replace(&mut batch, Vec::with_capacity(16)));
-                                }
+                                line.gather(&mut batch, (index, item.clone()));
                             }
                         }
-                        if !batch.is_empty() {
-                            let _ = tx.send(std::mem::take(&mut batch));
-                        }
+                        line.add(&mut batch);
                     }
                 }
             }
 
-            drop(tx);
+            line.close();
             let mut worker_res = Ok(());
             let mut copied_indices = Vec::new();
             for w in workers {
@@ -1085,7 +1080,7 @@ impl Job {
         made: &mut HashSet<PathBuf>,
         big_indices: &mut Vec<usize>,
         batch: &mut Vec<(usize, Item)>,
-        tx: &Sender<Vec<(usize, Item)>>,
+        line: &Line<(usize, Item)>,
         is_big: &impl Fn(&Item) -> bool,
     ) -> Result<(), Trouble> {
         if !self.go_on() {
@@ -1128,7 +1123,7 @@ impl Job {
                 Ok(items) => {
                     for item in items.flatten() {
                         if let Ok(meta) = item.metadata() {
-                            self.stream_at(&item.path(), &to.join(item.file_name()), &meta, there.is_none(), twice, known, free, seen_bytes, dest_root, plan, made, big_indices, batch, tx, is_big)?;
+                            self.stream_at(&item.path(), &to.join(item.file_name()), &meta, there.is_none(), twice, known, free, seen_bytes, dest_root, plan, made, big_indices, batch, line, is_big)?;
                         }
                     }
                 }
@@ -1148,10 +1143,7 @@ impl Job {
                 if big {
                     big_indices.push(index);
                 } else {
-                    batch.push((index, item));
-                    if batch.len() >= 16 {
-                        let _ = tx.send(std::mem::replace(batch, Vec::with_capacity(16)));
-                    }
+                    line.gather(batch, (index, item));
                 }
             }
             Some(there) if there.is_dir() => self.fail(from, t!("En el destino hay una carpeta con ese nombre", "There is a folder with that name at the destination").into()),
@@ -1701,6 +1693,91 @@ fn traces(order: &Order, to: &Path, fresh: &[bool], plan: &Plan, copied: &[bool]
 }
 
 /// Medido en un NVMe y en discos mecánicos.
+/// Lo que espera a que alguien lo escriba, por carpetas. Windows no crea dos archivos a la vez en la misma: en cambio,
+/// si cada mano está en una distinta, no se esperan.
+struct Line<T> {
+    inner: Mutex<Queue<T>>,
+    news: Condvar,
+}
+
+struct Queue<T> {
+    waiting: VecDeque<(PathBuf, Vec<T>)>,
+    /// Cuántas manos hay en cada carpeta.
+    busy: HashMap<PathBuf, usize>,
+    closed: bool,
+}
+
+/// Algo que va a una carpeta.
+trait Bound {
+    fn folder(&self) -> &Path;
+}
+
+impl Bound for (usize, Item) {
+    fn folder(&self) -> &Path {
+        self.1.to.parent().unwrap_or(&self.1.to)
+    }
+}
+
+/// La cierra pase lo que pase, para que nadie se quede esperando si quien la llena falla.
+struct Closing<'a, T: Bound>(&'a Line<T>);
+
+impl<T: Bound> Drop for Closing<'_, T> {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+impl<T: Bound> Line<T> {
+    fn new() -> Line<T> {
+        Line { inner: Mutex::new(Queue { waiting: VecDeque::new(), busy: HashMap::new(), closed: false }), news: Condvar::new() }
+    }
+
+    /// Lo junta con lo anterior, de 16 en 16 y sin mezclar carpetas.
+    fn gather(&self, batch: &mut Vec<T>, one: T) {
+        if batch.len() >= 16 || batch.first().is_some_and(|b| b.folder() != one.folder()) {
+            self.add(batch);
+        }
+        batch.push(one);
+    }
+
+    fn add(&self, batch: &mut Vec<T>) {
+        let Some(folder) = batch.first().map(|b| b.folder().to_owned()) else { return };
+        self.inner.lock().unwrap().waiting.push_back((folder, std::mem::take(batch)));
+        self.news.notify_one();
+    }
+
+    /// No habrá más.
+    fn close(&self) {
+        self.inner.lock().unwrap().closed = true;
+        self.news.notify_all();
+    }
+
+    /// Lo siguiente, mejor de una carpeta en la que no haya nadie. `left` es la que se deja. `None` si ya está todo.
+    fn take(&self, left: Option<PathBuf>) -> Option<(PathBuf, Vec<T>)> {
+        let mut queue = self.inner.lock().unwrap();
+        if let Some(left) = left
+            && let Some(hands) = queue.busy.get_mut(&left)
+        {
+            *hands -= 1;
+            if *hands == 0 {
+                queue.busy.remove(&left);
+            }
+        }
+        loop {
+            // Sin mirar toda la cola: puede ser larguísima.
+            let free = queue.waiting.iter().take(256).position(|w| !queue.busy.contains_key(&w.0)).unwrap_or(0);
+            if let Some(next) = queue.waiting.remove(free) {
+                *queue.busy.entry(next.0.clone()).or_default() += 1;
+                return Some(next);
+            }
+            if queue.closed {
+                return None;
+            }
+            queue = self.news.wait(queue).unwrap();
+        }
+    }
+}
+
 const SOLID_HANDS: usize = 8;
 const MOVING_HANDS: usize = 4;
 
@@ -2105,6 +2182,28 @@ mod tests {
         assert!(clash(&[ssd.clone(), ssd.clone()], &[ssd.clone(), ssd.clone()]));
         assert!(!clash(&[ssd.clone(), ssd.clone()], &[ssd, hdd]));
         assert!(disk_of(Path::new("C:\\Windows")).number.is_some());
+    }
+
+    #[test]
+    fn each_hand_goes_to_its_own_folder() {
+        struct One(&'static str);
+        impl Bound for One {
+            fn folder(&self) -> &Path {
+                Path::new(self.0)
+            }
+        }
+        let line = Line::new();
+        let mut batch = Vec::new();
+        (0..40).map(|_| One("a")).chain([One("b"), One("a")]).for_each(|one| line.gather(&mut batch, one));
+        line.add(&mut batch);
+        let take = |left: Option<&str>| line.take(left.map(PathBuf::from)).map(|t| (t.0.to_string_lossy().into_owned(), t.1.len()));
+        assert_eq!(take(None), Some(("a".into(), 16)));
+        // En «a» ya hay alguien; cuando no queda otra cosa, se comparte.
+        assert_eq!(take(None), Some(("b".into(), 1)));
+        assert_eq!(take(None), Some(("a".into(), 16)));
+        assert_eq!([take(Some("b")), take(Some("a"))], [Some(("a".into(), 8)), Some(("a".into(), 1))]);
+        line.close();
+        assert_eq!(take(Some("a")), None);
     }
 
     #[test]

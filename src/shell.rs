@@ -224,6 +224,24 @@ pub fn drag(window: isize, paths: &[String]) {
 mod tests {
     use super::*;
 
+    /// Por ese nombre se reconoce «Propiedades» en el menú de un disco, para abrir las nuestras.
+    #[test]
+    fn a_drive_menu_names_its_properties() {
+        start();
+        unsafe {
+            let menu: IContextMenu = items(&["C:\\".to_owned()]).unwrap().BindToHandler(None, &BHID_SFUIObject).unwrap();
+            let popup = CreatePopupMenu().unwrap();
+            menu.QueryContextMenu(popup, 0, FIRST, LAST, CMF_NORMAL).ok().unwrap();
+            let named = |at| {
+                let id = GetMenuItemID(popup, at);
+                let mut name = [0u16; 80];
+                (FIRST..=LAST).contains(&id) && menu.GetCommandString((id - FIRST) as usize, VERB_NAME, None, PSTR(name.as_mut_ptr().cast()), 79).is_ok() && crate::style::text_of(&name).eq_ignore_ascii_case("properties")
+            };
+            assert!((0..GetMenuItemCount(Some(popup))).any(named));
+            DestroyMenu(popup).unwrap();
+        }
+    }
+
     #[test]
     fn refuses_partial_selections() {
         start();

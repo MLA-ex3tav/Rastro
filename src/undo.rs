@@ -20,7 +20,7 @@ use windows::{
 };
 use windows_core::{Ref, implement};
 
-use crate::{copy, rename, shell};
+use crate::{copy, rename, shell, trash};
 
 const SSF_NOCONFIRMRECYCLE: SSF_MASK = SSF_MASK(0x8000);
 const FIXED: u32 = 3;
@@ -36,6 +36,8 @@ pub enum Step {
     Folder { now: String, was: Option<String> },
     /// Está en la papelera, con la identidad que le da Windows allí.
     Restore { id: Vec<u8>, was: String },
+    /// Está en la papelera y lo pusimos nosotros: `now` es su sitio allí.
+    Binned { now: String, was: String },
 }
 
 pub enum Deed {
@@ -214,7 +216,7 @@ impl IFileOperationProgressSink_Impl for Watcher_Impl {
 /// Lo que va dentro de una carpeta ya apuntada no hace falta apuntarlo.
 fn outermost(steps: Vec<Step>) -> Vec<Step> {
     let key = |step: &Step| match step {
-        Step::Remove(path) | Step::Back { now: path, .. } | Step::Folder { now: path, .. } | Step::Restore { was: path, .. } => path.to_lowercase(),
+        Step::Remove(path) | Step::Back { now: path, .. } | Step::Folder { now: path, .. } | Step::Restore { was: path, .. } | Step::Binned { was: path, .. } => path.to_lowercase(),
     };
     let all: HashSet<String> = steps.iter().map(key).collect();
     let mut seen = HashSet::new();
@@ -223,12 +225,16 @@ fn outermost(steps: Vec<Step>) -> Vec<Step> {
 
 /// Encarga a Windows lo que diga `fill`. Dice si se hizo todo, y cómo deshacer lo que se hiciera.
 fn perform(window: isize, flags: FILEOPERATION_FLAGS, fill: impl FnOnce(&IFileOperation) -> Result<()>) -> (bool, Vec<Step>) {
+    perform_as(window, flags | FOF_ALLOWUNDO | FOFX_ADDUNDORECORD, fill)
+}
+
+fn perform_as(window: isize, flags: FILEOPERATION_FLAGS, fill: impl FnOnce(&IFileOperation) -> Result<()>) -> (bool, Vec<Step>) {
     let log = Rc::new(RefCell::new(Log::default()));
     let run = || -> Result<bool> {
         unsafe {
             let work: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
             work.SetOwnerWindow(HWND(window as _))?;
-            work.SetOperationFlags(flags | FOF_ALLOWUNDO | FOFX_ADDUNDORECORD)?;
+            work.SetOperationFlags(flags)?;
             let watcher: IFileOperationProgressSink = Watcher(log.clone()).into();
             work.Advise(&watcher)?;
             fill(&work)?;
@@ -280,7 +286,33 @@ pub fn recycles(path: &str) -> bool {
 
 /// A la papelera, preguntando solo si la persona lo tiene así en Windows, o si algo no cabe.
 pub fn recycle(window: isize, paths: &[String]) -> (bool, Vec<Step>) {
+    // Si hay que preguntar, que pregunte Windows.
+    let (mut steps, left) = if asks() { (vec![], paths.to_vec()) } else { trash::recycle(paths) };
+    if left.is_empty() {
+        return (true, steps);
+    }
+    let (whole, more) = recycle_by_windows(window, &left);
+    steps.extend(more);
+    (whole, steps)
+}
+
+pub fn recycle_by_windows(window: isize, paths: &[String]) -> (bool, Vec<Step>) {
     perform(window, discreet(!asks()), |work| unsafe { work.DeleteItems(&shell::items(paths)?) })
+}
+
+pub fn erase_by_windows(window: isize, paths: &[String]) {
+    perform_as(window, FOF_NOCONFIRMATION | FOFX_SHOWELEVATIONPROMPT, |work| unsafe { work.DeleteItems(&shell::items(paths)?) });
+}
+
+/// Para siempre, y ya se ha preguntado. Lo que no se deja (abierto, sin permiso) lo sigue Windows, que explica por qué.
+pub fn erase(window: isize, paths: &[String]) {
+    let all: Vec<(String, bool)> = paths.iter().map(|p| (p.clone(), copy::long(p).is_dir())).collect();
+    let left = trash::wipe(window, &paths.iter().map(|p| copy::long(p)).collect::<Vec<_>>());
+    if let Some(left) = left.filter(|l| !l.is_empty()) {
+        let left: Vec<String> = left.iter().map(|p| copy::plain(p)).collect();
+        erase_by_windows(window, &left);
+    }
+    trash::tell_gone(&all);
 }
 
 fn discreet(quiet: bool) -> FILEOPERATION_FLAGS {
@@ -321,6 +353,13 @@ pub fn undo(window: isize, steps: &[Step]) -> Outcome {
                     None => missing += 1,
                 }
             }
+            Step::Binned { now, was } if there(now) => {
+                if trash::restore(now, was).is_ok() {
+                    any = true;
+                } else {
+                    moves.extend(item(now).ok().zip(split(was)).map(|(i, w)| (i, w, None)));
+                }
+            }
             Step::Folder { .. } => {}
             _ => missing += 1,
         }
@@ -347,6 +386,12 @@ pub fn undo(window: isize, steps: &[Step]) -> Outcome {
             Ok(())
         })
         .0;
+    }
+    // Lo que haya devuelto Windows ya no necesita ficha.
+    for step in steps {
+        if let Step::Binned { now, .. } = step {
+            trash::forget(now);
+        }
     }
     // Ya sin lo suyo dentro, y de dentro afuera. Con algo más, Windows no la quita.
     for step in steps.iter().rev() {

@@ -93,6 +93,34 @@ pub enum Event {
 /// Ruta y fecha: si el archivo cambia, su miniatura es otra.
 pub type ThumbKey = (String, u64);
 
+/// Las miniaturas que esperan.
+#[derive(Default)]
+struct Thumbs {
+    waiting: Vec<(ThumbKey, i32)>,
+    /// Si están en un disco sólido.
+    solid: bool,
+    /// Vídeos y música que se están abriendo.
+    films: usize,
+}
+
+impl Thumbs {
+    /// Lo que le toca a esta mano, y si es un vídeo. Los vídeos tardan mucho más: nunca ocupan todas las manos, y así las
+    /// fotos que tengan al lado no esperan por ellos.
+    fn next(&mut self, hand: usize) -> Option<((ThumbKey, i32), bool)> {
+        // Un disco mecánico va peor cuantos más le piden a la vez.
+        if hand >= 3 && !self.solid {
+            return None;
+        }
+        let film = |path: &str| path.rsplit_once('.').is_some_and(|e| crate::media::is_media(&e.1.to_lowercase(), ""));
+        let full = self.films >= if self.solid { 2 } else { 1 };
+        let at = self.waiting.iter().rposition(|w| !full || !film(&w.0.0))?;
+        let job = self.waiting.remove(at);
+        let film = film(&job.0.0);
+        self.films += film as usize;
+        Some((job, film))
+    }
+}
+
 pub struct Query {
     pub turn: u64,
     pub step: Move,
@@ -166,6 +194,10 @@ impl App {
         self.status.lock().unwrap().clone()
     }
 
+    pub fn known(&self) -> &measure::Known {
+        &self.known
+    }
+
     pub fn send(&self, event: Event) {
         (self.notify)(event);
     }
@@ -176,7 +208,8 @@ impl App {
     }
 
     /// Un hilo por lectura: una red caída no bloquea la siguiente carpeta.
-    pub fn list(&'static self, turn: u64, place: Place, step: Move, choose: Option<String>) {
+    /// Llega ya en orden: con muchísimos archivos, ordenarlos en la ventana se notaría.
+    pub fn list(&'static self, turn: u64, (key, down): (folder::Key, bool), place: Place, step: Move, choose: Option<String>) {
         thread::spawn(move || {
             let Place::Folder(path) = &place else {
                 let mut step = step;
@@ -195,6 +228,8 @@ impl App {
                         row.size = Some(had.size);
                     }
                 }
+                drop(known);
+                folder::sort(list, key, down);
             }
             let total = rows.as_ref().map_or(0, Vec::len);
             self.send(Event::Listed { turn, listing: Listing { place, step, choose, rows, total } });
@@ -328,11 +363,10 @@ impl App {
         send
     }
 
-    /// Miniaturas: primero las últimas pedidas, que son las que están a la vista.
+    /// Miniaturas: primero las últimas pedidas, que son las que están a la vista. Una sin ruta olvida las que esperan.
     pub fn thumbs(&'static self) -> mpsc::Sender<(ThumbKey, i32)> {
         let (send, jobs) = mpsc::channel::<(ThumbKey, i32)>();
-        // Lo que espera, y si está en un disco sólido.
-        let line = Arc::new((Mutex::new((Vec::<(ThumbKey, i32)>::new(), false)), Condvar::new()));
+        let line = Arc::new((Mutex::new(Thumbs::default()), Condvar::new()));
         let (keep, kept) = mpsc::channel::<(String, i32)>();
         let cores = thread::available_parallelism().map_or(4, |n| n.get());
         for hand in 0..(cores / 2).clamp(3, 6) {
@@ -340,12 +374,20 @@ impl App {
             thread::spawn(move || {
                 crate::shell::start();
                 loop {
-                    let (key, side) = {
-                        // Un disco mecánico va peor cuantos más le piden a la vez.
-                        let mut waiting = line.1.wait_while(line.0.lock().unwrap(), |w| w.0.is_empty() || hand >= 3 && !w.1).unwrap();
-                        waiting.0.pop().unwrap()
+                    let ((key, side), film) = {
+                        let mut waiting = line.0.lock().unwrap();
+                        loop {
+                            if let Some(job) = waiting.next(hand) {
+                                break job;
+                            }
+                            waiting = line.1.wait(waiting).unwrap();
+                        }
                     };
                     let (picture, missing) = picture::small(&key.0, side);
+                    if film {
+                        line.0.lock().unwrap().films -= 1;
+                        line.1.notify_all();
+                    }
                     if missing {
                         let _ = keep.send((key.0.clone(), side));
                     }
@@ -365,12 +407,17 @@ impl App {
         thread::spawn(move || {
             let mut disks: HashMap<String, bool> = HashMap::new();
             for job in jobs {
+                if job.0.0.is_empty() {
+                    let forgotten = std::mem::take(&mut line.0.lock().unwrap().waiting);
+                    forgotten.into_iter().for_each(|(key, _)| self.send(Event::Thumb { key, picture: None }));
+                    continue;
+                }
                 let root: String = job.0.0.chars().take(3).collect();
                 let solid = root.ends_with(":\\") && *disks.entry(root.clone()).or_insert_with(|| crate::copy::disk_of(std::path::Path::new(&root)).solid);
                 let mut waiting = line.0.lock().unwrap();
-                waiting.0.push(job);
-                waiting.1 = solid;
-                let dropped = if waiting.0.len() > 300 { Some(waiting.0.remove(0)) } else { None };
+                waiting.waiting.push(job);
+                waiting.solid = solid;
+                let dropped = if waiting.waiting.len() > 300 { Some(waiting.waiting.remove(0)) } else { None };
                 drop(waiting);
                 line.1.notify_all();
                 if let Some((key, _)) = dropped {
@@ -574,5 +621,24 @@ impl App {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn films_never_hold_up_the_photos() {
+        let job = |name: &str| ((format!(r"E:\{name}"), 0), 96);
+        let mut line = Thumbs { waiting: ["1.jpg", "2.mp4", "3.jpg", "4.MKV", "5.mp4"].map(job).into(), ..Default::default() };
+        let mut take = |hand| line.next(hand).map(|j| j.0.0.0);
+        // En un disco mecánico, un solo vídeo a la vez y tres manos.
+        assert_eq!([take(3), take(0), take(1), take(2), take(0)], [None, Some(r"E:\5.mp4".into()), Some(r"E:\3.jpg".into()), Some(r"E:\1.jpg".into()), None]);
+        line.solid = true;
+        assert_eq!(line.next(5).map(|j| (j.0.0.0, j.1)), Some((r"E:\4.MKV".into(), true)));
+        assert!(line.next(0).is_none());
+        line.films -= 1;
+        assert!(line.next(0).is_some());
     }
 }

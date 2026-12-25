@@ -1,6 +1,6 @@
 [package]
 name = "rastro"
-version = "0.5.0"
+version = "0.6.0"
 description = "Explorador de archivos rápido para Windows"
 edition = "2024"
 
@@ -8,6 +8,8 @@ edition = "2024"
 embed-resource = "3"
 
 [dependencies]
+# La misma que ya usa `zip`.
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 memchr = "2"
 rayon = "1"
 roxmltree = "0.21.3"

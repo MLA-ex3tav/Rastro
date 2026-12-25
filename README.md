@@ -34,6 +34,8 @@ puede avisar, y se continúa con «Más información» y «Ejecutar de todas for
   sustituye nada. Revisa cada nombre para que nada salga de su carpeta, y lo que vino de Internet conserva esa marca.
 - `drop.rs`: soltar archivos sobre una lista. Con el botón derecho sale el menú de Windows.
 - `measure.rs`: qué ocupa más y qué está repetido. Dos archivos son iguales solo si coincide su SHA-256.
+- `disk.rs` y `disk/view.rs`: las propiedades de un disco y qué lo llena. Una sola pasada; enseña al momento lo de la vez anterior.
+- `trash.rs`: la papelera y el borrado definitivo. Cada cosa va a la papelera de una vez, con la ficha que usa Windows para devolverla.
 - `rename.rs`: cambiar el nombre a varios de una vez. O cambian todos o ninguno, y se puede deshacer.
 - `preview.rs`: panel de vista previa y vista grande, en su propio hilo. Para lo que Rastro no sabe leer usa los visores
   instalados: corren en otro proceso, y no se usan con archivos marcados como descargados de Internet.

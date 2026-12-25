@@ -140,6 +140,37 @@ pub fn photo(path: &str, limit: u32) -> Result<Picture> {
     }
 }
 
+/// Una foto en pequeño. Si trae dentro su propia miniatura, basta con el principio del archivo: en un disco mecánico es
+/// la diferencia entre leer unos KB o la foto entera.
+fn photo_small(path: &str, side: u32) -> Result<Picture> {
+    unsafe {
+        let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let decoder = factory.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
+        match carried(&factory, &decoder, side) {
+            Some(ready) => Ok(ready),
+            None => decode(&factory, &decoder, side),
+        }
+    }
+}
+
+/// La miniatura que trae la foto, si da la talla y tiene su misma forma: algunas llevan bandas negras o están recortadas.
+unsafe fn carried(factory: &IWICImagingFactory, decoder: &IWICBitmapDecoder, side: u32) -> Option<Picture> {
+    unsafe {
+        let frame = decoder.GetFrame(0).ok()?;
+        let (mut whole, mut own) = ((0, 0), (0, 0));
+        frame.GetSize(&mut whole.0, &mut whole.1).ok()?;
+        let thumb = frame.GetThumbnail().ok()?;
+        thumb.GetSize(&mut own.0, &mut own.1).ok()?;
+        let (one, other) = (own.0 as u64 * whole.1 as u64, own.1 as u64 * whole.0 as u64);
+        if own.0.max(own.1) < side || one.abs_diff(other) * 50 > one.max(other) {
+            return None;
+        }
+        let mut picture = paint(factory, &thumb, own, side).ok()?;
+        picture.original = whole;
+        Some(picture.turn(orientation(&frame)))
+    }
+}
+
 /// Lo mismo con una imagen que ya está en memoria, como las de un documento.
 pub fn photo_in(bytes: &[u8], limit: u32) -> Result<Picture> {
     photo_from(&unsafe { SHCreateMemStream(Some(bytes)) }.ok_or_else(Error::empty)?, limit)
@@ -158,6 +189,22 @@ unsafe fn decode(factory: &IWICImagingFactory, decoder: &IWICBitmapDecoder, limi
         let frame = decoder.GetFrame(0)?;
         let mut original = (0, 0);
         frame.GetSize(&mut original.0, &mut original.1)?;
+        Ok(paint(factory, &frame, original, limit)?.turn(orientation(&frame)))
+    }
+}
+
+/// Cómo se sostuvo la cámara.
+unsafe fn orientation(frame: &IWICBitmapFrameDecode) -> u16 {
+    unsafe {
+        let mut orientation = PROPVARIANT::default();
+        let read = frame.GetMetadataQueryReader().and_then(|r| r.GetMetadataByName(w!("System.Photo.Orientation"), &mut orientation));
+        let inner = &orientation.Anonymous.Anonymous;
+        if read.is_ok() && inner.vt == VT_UI2 { inner.Anonymous.uiVal } else { 1 }
+    }
+}
+
+unsafe fn paint(factory: &IWICImagingFactory, source: &IWICBitmapSource, original: (u32, u32), limit: u32) -> Result<Picture> {
+    unsafe {
         let largest = original.0.max(original.1);
         if largest == 0 {
             return Err(Error::empty());
@@ -165,18 +212,13 @@ unsafe fn decode(factory: &IWICImagingFactory, decoder: &IWICBitmapDecoder, limi
         let shrink = |side: u32| if largest > limit { (side as u64 * limit as u64 / largest as u64).max(1) as u32 } else { side };
         let (width, height) = (shrink(original.0), shrink(original.1));
         let scaler = factory.CreateBitmapScaler()?;
-        scaler.Initialize(&frame, width, height, WICBitmapInterpolationModeFant)?;
+        scaler.Initialize(source, width, height, WICBitmapInterpolationModeFant)?;
         let converter = factory.CreateFormatConverter()?;
         converter.Initialize(&scaler, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
         let mut pixels = vec![0u32; width as usize * height as usize];
         let bytes = std::slice::from_raw_parts_mut(pixels.as_mut_ptr().cast::<u8>(), pixels.len() * 4);
         converter.CopyPixels(std::ptr::null(), width * 4, bytes)?;
-
-        let mut orientation = PROPVARIANT::default();
-        let read = frame.GetMetadataQueryReader().and_then(|r| r.GetMetadataByName(w!("System.Photo.Orientation"), &mut orientation));
-        let inner = &orientation.Anonymous.Anonymous;
-        let orientation = if read.is_ok() && inner.vt == VT_UI2 { inner.Anonymous.uiVal } else { 1 };
-        Ok(Picture { width: width as usize, height: height as usize, pixels, original }.turn(orientation))
+        Ok(Picture { width: width as usize, height: height as usize, pixels, original })
     }
 }
 
@@ -225,7 +267,7 @@ pub fn small(path: &str, side: i32) -> (Picture, bool) {
         if let Ok(ready) = thumbnail_as(path, side, SIIGBF_THUMBNAILONLY | SIIGBF_INCACHEONLY) {
             return (ready, false);
         }
-        if let Ok(own) = photo(path, side as u32) {
+        if let Ok(own) = photo_small(path, side as u32) {
             return (own, true);
         }
     }
@@ -304,6 +346,18 @@ mod tests {
         assert!(photo.width <= 16 && photo.pixels.len() == photo.width * photo.height);
         assert!(super::photo(concat!(env!("CARGO_MANIFEST_DIR"), r"\Cargo.toml"), 16).is_err());
         assert!(thumbnail(r"C:\Windows", 48, true).unwrap().pixels.iter().any(|p| p >> 24 != 0));
+    }
+
+    #[test]
+    fn uses_the_thumbnail_inside_the_photo() {
+        crate::shell::start();
+        let small = |name: &str, side| photo_small(&format!(r"{}\src\picture\{name}.jpg", env!("CARGO_MANIFEST_DIR")), side).unwrap();
+        // La foto es roja y su miniatura verde: así se sabe cuál se ha usado.
+        let green = |p: &Picture| (p.pixels[p.pixels.len() / 2] >> 8 & 0xFF) > 100;
+        let turned = small("con-miniatura", 96);
+        assert!(green(&turned) && (turned.width, turned.height, turned.original) == (72, 96, (300, 400)), "{:?}", (turned.width, turned.height, turned.original));
+        assert!(!green(&small("con-miniatura", 192)));
+        assert!(!green(&small("con-bandas", 96)));
     }
 
     #[test]

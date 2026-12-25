@@ -2,6 +2,7 @@
 
 use std::{
     cmp::Ordering,
+    collections::{HashMap, HashSet},
     io,
     os::windows::fs::MetadataExt,
     path::Path,
@@ -383,6 +384,33 @@ pub fn sort(rows: &mut Vec<Row>, key: Key, descending: bool) {
     rows.extend(keyed.into_iter().map(|k| k.3));
 }
 
+/// Pone los datos nuevos en su fila y quita las que ya no están. Dice si ha cambiado algo de lo que decide el orden `key`.
+/// Con miles de filas llegan datos varias veces por segundo: no se copia la lista entera cada vez.
+pub fn merge(rows: &mut Vec<Row>, fresh: Vec<Row>, gone: &[u32], key: Key) -> bool {
+    let mut moves = false;
+    if !fresh.is_empty() {
+        let mut fresh: HashMap<u32, Row> = fresh.into_iter().map(|r| (r.seq, r)).collect();
+        for row in rows.iter_mut() {
+            if let Some(new) = fresh.remove(&row.seq) {
+                moves |= match key {
+                    Key::Modified => new.modified != row.modified,
+                    Key::Size => new.size != row.size,
+                    _ => false,
+                };
+                *row = new;
+                if fresh.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+    if !gone.is_empty() {
+        let gone: HashSet<u32> = gone.iter().copied().collect();
+        rows.retain(|r| !gone.contains(&r.seq));
+    }
+    moves || !gone.is_empty()
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Move {
     New,
@@ -411,12 +439,28 @@ impl History {
         }
     }
 
+    /// A dónde lleva un paso. Viendo qué ocupa espacio, atrás no quita ese modo: enseña así la carpeta anterior.
+    pub fn target(&self, step: Move) -> Option<Place> {
+        let place = self.peek(step)?;
+        if step != Move::Back || !matches!(self.now, Place::Sizes(_)) {
+            return Some(place.clone());
+        }
+        // La misma carpeta sin el modo sería quitarlo, así que se salta. Si no hay nada antes, sí se vuelve a ella.
+        let same = |p: &&Place| p.folder().eq_ignore_ascii_case(self.now.folder());
+        Some(match self.past.iter().rev().find(|p| !same(p)) {
+            Some(Place::Folder(folder)) => Place::Sizes(folder.clone()),
+            Some(other) => other.clone(),
+            None => place.clone(),
+        })
+    }
+
     pub fn commit(&mut self, step: Move, place: Place) {
         let searching = matches!(self.now, Place::Search { .. });
         let old = std::mem::replace(&mut self.now, place);
         match step {
             Move::Back => {
-                self.past.pop();
+                // Hasta la que se enseña, que puede no ser la última: ver `target`.
+                while self.past.pop().is_some_and(|p| !p.folder().eq_ignore_ascii_case(self.now.folder())) {}
                 self.future.push(old);
             }
             Move::Forward => {
@@ -514,6 +558,19 @@ mod tests {
     }
 
     #[test]
+    fn late_details_find_their_row() {
+        let mut rows: Vec<Row> = (0..5).map(|i| Row { seq: i, ..row(&i.to_string(), false, 1) }).collect();
+        let fresh = |seq: u32, size| vec![Row { seq, ..row(&seq.to_string(), false, size) }];
+        assert!(!merge(&mut rows, fresh(3, 9), &[], Key::Name));
+        assert_eq!(rows[3].size, Some(9));
+        // Si no cambia lo que ordena, la lista no se vuelve a ordenar.
+        assert!(!merge(&mut rows, fresh(3, 9), &[], Key::Size));
+        assert!(merge(&mut rows, fresh(3, 8), &[], Key::Size));
+        assert!(merge(&mut rows, fresh(77, 8), &[0, 4], Key::Name));
+        assert_eq!(rows.iter().map(|r| r.seq).collect::<Vec<_>>(), [1, 2, 3]);
+    }
+
+    #[test]
     fn paths_split_and_climb() {
         let names = |p: &str| crumbs(p).into_iter().map(|c| c.0).collect::<Vec<_>>();
         assert_eq!(names(r"C:\Users\ana"), ["Este equipo", "C:", "Users", "ana"]);
@@ -542,6 +599,32 @@ mod tests {
         h.commit(Move::New, a);
         assert_eq!(h.peek(Move::Back), Some(&Place::Computer));
         assert_eq!(h.peek(Move::Forward), None);
+    }
+
+    #[test]
+    fn going_back_keeps_showing_sizes() {
+        let (a, b) = (Place::of("C:\\a"), Place::of("C:\\a\\b"));
+        let sizes = |folder: &str| Place::Sizes(folder.into());
+        let mut h = History::new();
+        let back = |h: &mut History| {
+            let to = h.target(Move::Back).unwrap();
+            h.commit(Move::Back, to.clone());
+            to
+        };
+        [a.clone(), b.clone(), sizes("C:\\a\\b"), sizes("C:\\a\\b\\c")].into_iter().for_each(|p| h.commit(Move::New, p));
+        assert_eq!(back(&mut h), sizes("C:\\a\\b"));
+        // Antes estaba la misma carpeta sin el modo: se salta.
+        assert_eq!(back(&mut h), sizes("C:\\a"));
+        assert_eq!(h.target(Move::Forward), Some(sizes("C:\\a\\b")));
+        assert_eq!(back(&mut h), Place::Computer);
+        assert_eq!(h.target(Move::Back), None);
+        // Sin el modo, atrás es atrás.
+        [a.clone(), b].into_iter().for_each(|p| h.commit(Move::New, p));
+        assert_eq!(back(&mut h), a);
+        // Si no hay nada antes, se vuelve a la carpeta.
+        let mut h = History { past: vec![a.clone()], now: sizes("C:\\a"), future: vec![] };
+        assert_eq!(back(&mut h), a);
+        assert_eq!(h.target(Move::Back), None);
     }
 
     #[test]

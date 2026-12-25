@@ -6,6 +6,7 @@ mod app;
 mod archive;
 mod copier;
 mod copy;
+mod disk;
 mod document;
 mod drop;
 mod feed;
@@ -27,6 +28,7 @@ mod settings;
 mod setup;
 mod shell;
 mod style;
+mod trash;
 mod undo;
 mod update;
 mod vector;
@@ -58,6 +60,8 @@ fn main() {
     match words.as_slice() {
         ["--copy"] => copier::run(false),
         ["--copy", "--pending"] => copier::run(true),
+        // Elevado, solo para cambiar el nombre de un disco.
+        ["--label", drive, name] => std::process::exit(disk::set_label(drive, name)),
         // Al actualizarse, vuelve con las mismas pestañas.
         ["--resume"] => window::run(None, true),
         ["--install"] => setup::run(false),

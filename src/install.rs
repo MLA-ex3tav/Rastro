@@ -405,7 +405,7 @@ fn elevation() -> Option<bool> {
 }
 
 /// Lanza un programa elevado, espera a que termine y devuelve su código de salida.
-fn run_elevated(exe: &Path, parameters: &str) -> io::Result<i32> {
+pub fn run_elevated(exe: &Path, parameters: &str) -> io::Result<i32> {
     let (verb, file, args) = (wide("runas"), wide(&exe.to_string_lossy()), wide(parameters));
     let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;

@@ -75,7 +75,7 @@ pub fn remember(known: &Known, from: &Path) {
     }
 }
 
-fn write_down(known: &Known, to: &Path) {
+pub fn write_down(known: &Known, to: &Path) {
     let mut all: Vec<(String, u64)> = known.lock().unwrap().iter().map(|(path, w)| (path.clone(), w.size)).collect();
     all.sort_unstable_by_key(|(_, size)| Reverse(*size));
     all.truncate(REMEMBERED);
@@ -95,8 +95,15 @@ fn hands(folder: &Path) -> rayon::ThreadPool {
 }
 
 /// Está en la nube y no en el disco: ni ocupa ni hay que descargarlo.
-fn elsewhere(attributes: u32) -> bool {
+pub fn elsewhere(attributes: u32) -> bool {
     attributes & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN) != 0
+}
+
+/// Apunta lo que mide una carpeta, si merece la pena.
+pub fn keep(known: &Known, folder: &Path, size: u64) {
+    if size >= WORTH_KEEPING {
+        known.lock().unwrap().insert(plain(folder).to_lowercase(), Weighed::now(size));
+    }
 }
 
 struct Scale<'a> {
@@ -129,8 +136,8 @@ impl Scale<'_> {
         self.files.fetch_add(count, Relaxed);
         running.fetch_add(here, Relaxed);
         let total = here + inside.par_iter().map(|f| self.weigh(f, running)).sum::<u64>();
-        if total >= WORTH_KEEPING && !self.stop.load(Relaxed) {
-            self.known.lock().unwrap().insert(plain(folder).to_lowercase(), Weighed::now(total));
+        if !self.stop.load(Relaxed) {
+            keep(self.known, folder, total);
         }
         total
     }
