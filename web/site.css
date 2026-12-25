@@ -47,6 +47,8 @@ button:hover{border-color:var(--blue)}
 i{display:block;height:100%;background:#808d9e;transform-origin:left;border-radius:0 4px 4px 0}
 .row+.row i{background:var(--blue)}
 b,#samples{font:16px var(--mono);text-align:right}
+#tested{margin:0;font:14px var(--mono)}
+#change{margin-top:8px;text-wrap:pretty}
 .result strong{display:block;font-size:26px;font-variant-numeric:tabular-nums}
 #play{margin-top:16px;font-size:15px}
 details{margin-top:40px;border-top:1px solid var(--line);padding-top:20px;font-size:15px}

@@ -1,4 +1,10 @@
 ﻿<#
+.EXAMPLE
+    .\scripts\perf-bot.ps1 -WindowsOnly
+    Compila en release y mide 30 aperturas en Windows con Python 3.9+. Actualiza web/benchmark.js localmente.
+.EXAMPLE
+    .\scripts\perf-bot.ps1 -WindowsOnly -RastroExe "C:\Ruta\rastro.exe" -PublishWindows
+    Usa un ejecutable existente y publica solo las mediciones en main para activar GitHub Pages.
 .SYNOPSIS
     Bot de rendimiento para Rastro. Ejecuta las pruebas de rendimiento, guarda el historial,
     compara contra la linea base (perf/baseline.json) y genera perf/latest-report.md.
@@ -21,6 +27,9 @@
 #>
 [CmdletBinding()]
 param(
+    [switch]$WindowsOnly,
+    [string]$RastroExe,
+    [switch]$PublishWindows,
     [switch]$UpdateBaseline,
     [switch]$Watch,
     [switch]$FailOnRegression,
@@ -41,6 +50,39 @@ $HistoryPath = Join-Path $PerfDir "history.jsonl"
 $LatestJsonPath = Join-Path $PerfDir "latest.json"
 $ReportPath = Join-Path $PerfDir "latest-report.md"
 
+# Interactive desktop only. The Rust microbenchmarks cannot measure Explorer.
+if ($PublishWindows -and -not $WindowsOnly) { throw "Use -WindowsOnly -PublishWindows" }
+if ($WindowsOnly) {
+    if ($Watch -or $InstallTask -or $UninstallTask) { throw "Run window tests from an interactive desktop" }
+    Push-Location $RepoRoot
+    try {
+        if ($PublishWindows) {
+            $branch = git branch --show-current
+            $base = git rev-parse HEAD
+            $remote = git ls-remote origin refs/heads/main
+            if ($branch -ne 'main' -or !$remote -or ($remote -split '\s+')[0] -ne $base) {
+                throw "Sync main with origin before publishing"
+            }
+            if (git status --porcelain -- web/benchmark.js) { throw "Existing changes to web/benchmark.js" }
+        }
+        if (!$RastroExe) {
+            cargo build --release --locked
+            if ($LASTEXITCODE) { throw "Build failed" }
+            $RastroExe = "target/release/rastro.exe"
+        }
+        python scripts/measure-windows.py $RastroExe
+        if ($LASTEXITCODE) { throw "Window test failed" }
+        if ($PublishWindows) {
+            if ((git rev-parse HEAD) -ne $base -or (git branch --show-current) -ne 'main') { throw "Branch changed during test" }
+            git commit --only -m "Actualizar mediciones de apertura de ventanas" -- web/benchmark.js
+            if ($LASTEXITCODE) { throw "Commit failed" }
+            $result = git rev-parse HEAD
+            git push origin "${result}:refs/heads/main"
+            if ($LASTEXITCODE) { throw "Push failed" }
+        }
+    } finally { Pop-Location }
+    exit 0
+}
 if ($InstallTask) {
     $taskName = "RastroPerfBot"
     $scriptPath = Join-Path $RepoRoot "scripts\perf-bot.ps1"

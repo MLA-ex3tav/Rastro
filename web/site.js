@@ -1,18 +1,11 @@
-// Datos medidos. Publicar otra versión no cambia la atribución de las pruebas.
-const benchmark = {
-  version: '0.4.1',
-  runs: [
-    ['C:\\Users', [1369,1281,721,821,820], [270,220,185,215,239]],
-    ['C:\\Windows\\System32', [1120,1250,666,655,769], [202,202,266,238,288]],
-    ['C:\\Windows\\WinSxS', [1085,869,1868,787,702], [238,238,304,250,221]]
-  ]
-};
 const get = id => document.getElementById(id);
 const median = values => [...values].sort((a,b) => a-b)[Math.floor(values.length/2)];
 const rows = [...document.querySelectorAll('.row')];
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 const scale = Math.max(...benchmark.runs.flatMap(([,a,b]) => [median(a),median(b)]));
-get('tested').textContent = benchmark.version;
+get('tested').textContent = 'v' + benchmark.version;
+get('testDate').textContent = new Intl.DateTimeFormat('es-CL', {dateStyle:'long'})
+  .format(new Date(benchmark.date + 'T12:00:00'));
 let selected = 1;
 
 function show(index, replay = false) {
@@ -36,7 +29,19 @@ function show(index, replay = false) {
     }
   });
   const diff = times[0] - times[1];
-  get('saving').textContent = Math.abs(diff) + ' ms ' + (diff >= 0 ? 'menos' : 'más') + ' con Rastro';
+  get('saving').textContent = diff === 0 ? 'Mismo tiempo de apertura'
+    : Math.abs(diff) + ' ms ' + (diff > 0 ? 'menos' : 'más') + ' con Rastro';
+  const prior = benchmark.previous;
+  const old = prior?.times[path];
+  let trend = '';
+  if (old > 0) {
+    const delta = times[1] - old;
+    const percent = (Math.abs(delta) * 100 / old).toLocaleString('es-CL', {maximumFractionDigits: 1});
+    const comparison = delta === 0 ? 'Sin cambios' : percent + ' % ' + (delta < 0 ? 'menos' : 'más') + ' de espera';
+    const label = prior.version === benchmark.version ? 'la prueba anterior' : 'Rastro ' + prior.version;
+    trend = comparison + ' frente a ' + label + ' (' + old + ' ms)';
+  }
+  get('change').textContent = trend;
   get('samples').textContent = path + ' · milisegundos\nExplorador  ' + explorer.join(' · ') + '\nRastro      ' + rastro.join(' · ');
 }
 benchmark.runs.forEach(([path],i) => {
