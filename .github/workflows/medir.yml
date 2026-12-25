@@ -1,0 +1,44 @@
+# Al publicar una versión, mide las ventanas (Explorador, versión nueva y anterior) y actualiza la web.
+name: Medir ventanas
+on:
+  workflow_run:
+    workflows: ["Publicar"]
+    types: [completed]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: medir
+jobs:
+  medir:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Descargar la última versión y la anterior
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          i=0
+          for tag in $(gh release list --exclude-drafts --exclude-pre-releases --limit 2 --json tagName --jq '.[].tagName'); do
+            i=$((i + 1))
+            mkdir -p "$RUNNER_TEMP/$i"
+            gh release download "$tag" -p Rastro-Instalador.exe -O "$RUNNER_TEMP/$i/rastro.exe"
+          done
+          test "$i" = 2
+      - name: Medir
+        run: python scripts/measure-windows.py "$RUNNER_TEMP/1/rastro.exe" "$RUNNER_TEMP/2/rastro.exe"
+      - run: cat web/benchmark.js
+      - name: Guardar en la web
+        if: github.ref == 'refs/heads/main'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add web/benchmark.js
+          git diff --cached --quiet && exit 0
+          git commit -m "Actualizar mediciones de apertura de ventanas"
+          git pull --rebase origin main
+          git push origin HEAD:main

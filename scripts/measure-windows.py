@@ -116,8 +116,8 @@ def measure(path, exe):
     raise RuntimeError("No new window for " + path)
 
 
-def main():
-    exe = Path(sys.argv[1]).resolve(strict=True)
+def check(name):
+    exe = Path(name).resolve(strict=True)
     if exe.name.lower() != 'rastro.exe':
         raise ValueError("Use rastro.exe, not an installer")
     version = subprocess.check_output(
@@ -126,19 +126,34 @@ def main():
         env={**os.environ, 'BENCH_EXE': str(exe)}, text=True).strip()
     if not version or not all(n.isdigit() for n in version.split('.')):
         raise ValueError('Invalid executable version')
-    binary = hashlib.sha256(exe.read_bytes()).hexdigest()
+    return exe, version, hashlib.sha256(exe.read_bytes()).hexdigest()
+
+
+def main():
+    # Optional second executable: the previous version, measured in the same run.
+    apps = [check(name) for name in sys.argv[1:3]]
+    exe, version, _ = apps[0]
     old = json.loads(output.read_text(encoding='utf8').removeprefix(prefix).strip().rstrip(';'))
-    runs = [[path, [], []] for path in paths]
+    runs = [[path, [], [], []] for path in paths]
+    slots = [None, *(app[0] for app in apps)]
+    order = list(range(1, len(slots)+1))
+    # Unrecorded warm-up, so the first program does not pay for the cold disk cache.
+    for path in paths:
+        for slot in slots:
+            measure(path, slot)
     for attempt in range(5):
         for row in runs:
-            for slot in ([1,2] if attempt % 2 == 0 else [2,1]):
-                row[slot].append(measure(row[0], exe if slot == 2 else None))
+            for slot in (order if attempt % 2 == 0 else order[::-1]):
+                row[slot].append(measure(row[0], slots[slot-1]))
                 print(row[0], slot, row[slot], flush=True)
-    if binary != hashlib.sha256(exe.read_bytes()).hexdigest():
+    if any(binary != hashlib.sha256(app.read_bytes()).hexdigest() for app, _, binary in apps):
         raise RuntimeError('Executable changed during measurement')
-    data = dict(version=version, date=date.today().isoformat(), runs=runs,
-                previous=dict(version=old['version'], date=old['date'],
-                              times={p: median(r) for p, _, r in old['runs']}))
+    today = date.today().isoformat()
+    if len(apps) == 2:
+        previous = dict(version=apps[1][1], date=today, times={row[0]: median(row[3]) for row in runs})
+    else:
+        previous = dict(version=old['version'], date=old['date'], times={p: median(r) for p, _, r in old['runs']})
+    data = dict(version=version, date=today, runs=[row[:3] for row in runs], previous=previous)
     temp = output.with_suffix('.tmp')
     temp.write_text(prefix + json.dumps(data, indent=2) + ';\n', encoding='utf8')
     temp.replace(output)
