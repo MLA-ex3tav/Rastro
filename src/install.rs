@@ -55,6 +55,8 @@ const CLASSES: &str = r"Software\Classes";
 /// Lo que había antes de abrir las carpetas con Rastro, para dejarlo igual.
 const BEFORE: &str = r"Software\Rastro\Before";
 const OLD: &str = "rastro-viejo-";
+/// La lleva quien ya se ha lanzado pidiendo permiso de administrador.
+pub const ELEVATED: &str = "--elevated";
 
 #[derive(Clone, Copy)]
 pub struct Options {
@@ -373,21 +375,32 @@ pub fn ensure_elevated(parameters: &str) -> Option<i32> {
     if elevated() {
         return None;
     }
+    // Ya se pidió una vez y sigue sin permiso: repetirlo abriría instaladores sin fin.
+    if std::env::args().any(|arg| arg == ELEVATED) {
+        return Some(1);
+    }
     let exe = std::env::current_exe().ok()?;
-    Some(run_elevated(&exe, parameters).unwrap_or(1))
+    Some(run_elevated(&exe, &format!("{parameters} {ELEVATED}")).unwrap_or(1))
 }
 
 fn elevated() -> bool {
+    elevation() == Some(true)
+}
+
+/// Si este proceso va como administrador, o nada si Windows no lo dice.
+fn elevation() -> Option<bool> {
     unsafe {
         let mut token = null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            return false;
+            return None;
         }
         let mut elevation: TOKEN_ELEVATION = std::mem::zeroed();
         let size = std::mem::size_of_val(&elevation) as u32;
-        let ok = GetTokenInformation(token, TokenElevation, (&raw mut elevation).cast(), size, null_mut()) != 0;
+        // El último no puede ser nulo: sin él falla siempre, y el instalador se creía sin permiso.
+        let mut used = 0;
+        let ok = GetTokenInformation(token, TokenElevation, (&raw mut elevation).cast(), size, &mut used) != 0;
         CloseHandle(token);
-        ok && elevation.TokenIsElevated != 0
+        ok.then_some(elevation.TokenIsElevated != 0)
     }
 }
 
@@ -561,6 +574,12 @@ fn delete_key_in(hive: HKEY, key: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_says_if_it_is_elevated() {
+        // Sin respuesta, el instalador para todos los usuarios se lanzaría a sí mismo.
+        assert!(elevation().is_some());
+    }
 
     #[test]
     fn folders_go_back_to_how_they_were() {

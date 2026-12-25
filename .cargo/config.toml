@@ -1,0 +1,3 @@
+# Sin depender de VCRUNTIME140.dll, que un Windows recién instalado no trae.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

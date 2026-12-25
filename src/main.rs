@@ -52,7 +52,7 @@ fn main() {
     {
         std::process::exit(if flag == "--draw" { vector::run() } else { archive::run(flag == "--unpack") });
     }
-    let words: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
+    let words: Vec<&str> = args.iter().skip(1).map(String::as_str).filter(|word| *word != install::ELEVATED).collect();
     match words.as_slice() {
         ["--copy"] => copier::run(false),
         ["--copy", "--pending"] => copier::run(true),

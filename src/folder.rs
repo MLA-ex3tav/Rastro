@@ -6,9 +6,12 @@ use std::{
     os::windows::fs::MetadataExt,
     path::Path,
     ptr::null_mut,
-    sync::mpsc,
-    thread,
-    time::{Duration, Instant},
+    sync::{
+        Mutex,
+        mpsc::{self, Receiver},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant, SystemTime},
 };
 
 use rayon::prelude::*;
@@ -131,6 +134,36 @@ impl Row {
         self.modified = Some(meta.last_write_time());
         self.hidden = meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0;
     }
+}
+
+/// Una carpeta que se empezó a leer antes de tener ventana: cuál, cómo estaba y su lectura.
+type Ahead = (String, Receiver<Option<SystemTime>>, JoinHandle<io::Result<Vec<Row>>>);
+static AHEAD: Mutex<Option<Ahead>> = Mutex::new(None);
+
+fn changed(folder: &str) -> Option<SystemTime> {
+    std::fs::metadata(folder).and_then(|m| m.modified()).ok()
+}
+
+pub fn read_ahead(folder: String) {
+    // El hilo la mira y la lee: un disco dormido no para a quien abre la ventana.
+    let path = folder.clone();
+    let (send, when) = mpsc::channel();
+    let reading = thread::spawn(move || {
+        let _ = send.send(changed(&path));
+        read(&path, shows_hidden())
+    });
+    *AHEAD.lock().unwrap() = Some((folder, when, reading));
+}
+
+/// Lo leído por adelantado, una sola vez. No vale si la carpeta ha cambiado antes de empezar a vigilarla.
+pub fn take_ahead(folder: &str) -> Option<io::Result<Vec<Row>>> {
+    let (path, when, reading) = AHEAD.lock().unwrap().take()?;
+    if path != folder {
+        return None;
+    }
+    let rows = reading.join().ok()?;
+    let before = when.recv().ok().flatten();
+    (rows.is_err() || before.is_some() && before == changed(folder)).then_some(rows)
 }
 
 pub fn read(folder: &str, show_hidden: bool) -> io::Result<Vec<Row>> {
@@ -444,6 +477,27 @@ pub fn shows_hidden() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_ahead_is_dropped_if_the_folder_changed() {
+        let folder = std::env::temp_dir().join(format!("rastro-ahead-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("uno"), "").unwrap();
+        let path = folder.to_string_lossy().into_owned();
+        read_ahead(path.clone());
+        assert_eq!(take_ahead(&path).unwrap().unwrap().len(), 1);
+        assert!(take_ahead(&path).is_none(), "vale una sola vez");
+        read_ahead(path.clone());
+        while !AHEAD.lock().unwrap().as_ref().unwrap().2.is_finished() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        thread::sleep(Duration::from_millis(20));
+        std::fs::write(folder.join("dos"), "").unwrap();
+        assert!(take_ahead(&path).is_none(), "ha cambiado");
+        read_ahead(path);
+        assert!(take_ahead("otra").is_none());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 
     fn row(name: &str, dir: bool, size: u64) -> Row {
         Row { name: name.into(), dir, size: (!dir).then_some(size), ..Default::default() }

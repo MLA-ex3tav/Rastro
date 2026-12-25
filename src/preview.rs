@@ -128,18 +128,30 @@ enum Found {
 
 /// Lo que ve la ventana principal.
 pub struct Preview {
-    pub window: HWND,
+    window: Cell<HWND>,
+    /// Lo que espera su hilo hasta que arranca.
+    waiting: Cell<Option<Receiver<Command>>>,
     send: Sender<Command>,
     /// Un visor tiene abierto el archivo: hay que soltarlo antes de borrarlo o moverlo.
     pub holds: Arc<AtomicBool>,
 }
 
 impl Preview {
-    pub fn new(parent: HWND, theme: Theme, dpi: u32) -> Preview {
+    pub fn new() -> Preview {
         let (send, commands) = channel();
+        Preview { window: Cell::new(null_mut()), waiting: Cell::new(Some(commands)), send, holds: Arc::default() }
+    }
+
+    /// Nula hasta que arranca.
+    pub fn window(&self) -> HWND {
+        self.window.get()
+    }
+
+    /// Crea su ventana, si aún no está. Va aparte para no retrasar la lista al abrir Rastro. Lo pedido antes no se pierde.
+    pub fn start(&self, parent: HWND, theme: Theme, dpi: u32) -> bool {
+        let Some(commands) = self.waiting.take() else { return false };
         let (ready, window) = channel();
-        let holds = Arc::new(AtomicBool::new(false));
-        let (parent, again, held) = (parent as isize, send.clone(), holds.clone());
+        let (parent, again, held) = (parent as isize, self.send.clone(), self.holds.clone());
         thread::spawn(move || run(parent, theme, dpi, again, commands, held, ready));
         // Crear una ventana hija avisa a la madre: hay que atenderla mientras se espera.
         let window = loop {
@@ -152,12 +164,18 @@ impl Preview {
                 },
             }
         };
-        Preview { window: window as HWND, send, holds }
+        self.window.set(window as HWND);
+        unsafe { PostMessageW(self.window.get(), WM_COMMANDS, 0, 0) };
+        true
     }
 
     fn tell(&self, command: Command) {
         if self.send.send(command).is_ok() {
-            unsafe { PostMessageW(self.window, WM_COMMANDS, 0, 0) };
+            let window = self.window.get();
+            // Sin ventana, el aviso caería en la cola de este hilo.
+            if !window.is_null() {
+                unsafe { PostMessageW(window, WM_COMMANDS, 0, 0) };
+            }
         }
     }
 

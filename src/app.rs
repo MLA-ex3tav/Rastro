@@ -184,7 +184,7 @@ impl App {
                     step = Move::Stay;
                 });
             };
-            let rows = folder::read(path, folder::shows_hidden());
+            let rows = folder::take_ahead(path).unwrap_or_else(|| folder::read(path, folder::shows_hidden()));
             let total = rows.as_ref().map_or(0, Vec::len);
             self.send(Event::Listed { turn, listing: Listing { place, step, choose, rows, total } });
         });

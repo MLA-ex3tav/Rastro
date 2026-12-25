@@ -10,6 +10,7 @@ use std::{
     ptr::{null, null_mut},
     sync::mpsc::{Receiver, Sender, channel},
     thread,
+    time::{Duration, Instant},
 };
 
 use windows_sys::{
@@ -430,6 +431,7 @@ struct Ui {
     thumb_reader: Sender<(ThumbKey, i32)>,
 
     preview: Preview,
+    settling: Cell<u8>,
     /// Panel lateral y vista grande: qué está abierto.
     panel: Cell<bool>,
     /// Ancho elegido para el panel, sin escalar. `None`: el de siempre.
@@ -511,6 +513,11 @@ pub fn run(start: Option<&str>, resume: bool) {
     unsafe {
         let alone = FindWindowW(wide(CLASS).as_ptr(), null()).is_null();
         shell::start();
+        // Mientras se crea la ventana: los iconos de Windows y la carpeta tardan más que ella.
+        thread::spawn(warm_icons);
+        if let Some(Place::Folder(path)) = start.map(|p| Place::of(&folder::typed_path(p))) {
+            folder::read_ahead(path);
+        }
         style::allow_dark_menus();
         let controls = INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -552,6 +559,10 @@ unsafe fn create(start: Place, session: &str, keeps: bool) {
             CreateWindowExW(0, class.lpszClassName, w!("Rastro"), style, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, null_mut(), null_mut(), instance, null());
         assert!(!window.is_null(), "no se pudo crear la ventana");
         let dpi = GetDpiForWindow(window);
+        // Con su tamaño desde el principio, lo de dentro se coloca una sola vez.
+        let mut r: RECT = zeroed();
+        GetWindowRect(window, &mut r);
+        SetWindowPos(window, null_mut(), r.left, r.top, 1120 * dpi as i32 / 96, 700 * dpi as i32 / 96, SWP_NOZORDER | SWP_NOACTIVATE);
         let child = |class: PCWSTR, text: &str, style: u32, id: usize| {
             CreateWindowExW(0, class, wide(text).as_ptr(), WS_CHILD | WS_TABSTOP | style, 0, 0, 0, 0, window, id as HMENU, instance, null())
         };
@@ -611,7 +622,8 @@ unsafe fn create(start: Place, session: &str, keeps: bool) {
             searcher: app.searcher(),
             icon_reader: app.icons(),
             thumb_reader: app.thumbs(),
-            preview: Preview::new(window, style::theme(), dpi),
+            preview: Preview::new(),
+            settling: Cell::new(0),
             panel: Cell::new(settings::panel()),
             panel_width: Cell::new(settings::panel_width()),
             dragging: Cell::new(None),
@@ -661,9 +673,6 @@ unsafe fn create(start: Place, session: &str, keeps: bool) {
         ui.apply_dpi();
         ui.fill_tree();
         AddClipboardFormatListener(window);
-        let mut r: RECT = zeroed();
-        GetWindowRect(window, &mut r);
-        SetWindowPos(window, null_mut(), r.left, r.top, ui.px(1120), ui.px(700), SWP_NOZORDER | SWP_NOACTIVATE);
         ui.update_buttons();
         if settings::thumbs() {
             ui.each(|| ui.show_thumbs(true));
@@ -672,6 +681,7 @@ unsafe fn create(start: Place, session: &str, keeps: bool) {
             (visits, _) if visits.is_empty() => ui.navigate(start, Move::New, None),
             (visits, active) => ui.resume(visits, active),
         }
+        ui.wait_list();
         ShowWindow(window, SW_SHOWNORMAL);
         // Con Win+E, Windows pide que la primera orden de mostrarse no valga.
         if IsWindowVisible(window) == 0 {
@@ -706,12 +716,29 @@ impl Ui {
         }
     }
 
-    fn settle(&self) {
+    /// La carpeta suele estar ya leída: un momento de espera y la ventana sale llena, en vez de vacía y repintada.
+    fn wait_list(&self) {
+        let end = Instant::now() + Duration::from_millis(15);
+        while self.loading.get() && let Ok(event) = self.events.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            self.event(event);
+        }
+    }
+
+    /// Lo que no hace falta para ver la carpeta, cuando ya se ve. Dice si ya está; un disco lento no lo retrasa sin fin.
+    fn settle(&self) -> bool {
+        self.settling.set(self.settling.get() + 1);
+        if self.loading.get() && self.settling.get() < 10 {
+            return false;
+        }
+        if self.preview.start(self.window, self.theme.get(), self.dpi.get()) {
+            self.layout();
+        }
         for (i, pane) in self.panes.iter().enumerate() {
             drop::accept(pane.list as isize, i);
         }
         // Sugiere, pero no completa sola: "C:\" y Entrar va a C:\, no a la primera carpeta que haya.
         unsafe { SHAutoComplete(self.address, SHACF_FILESYS_DIRS | SHACF_AUTOSUGGEST_FORCE_ON | SHACF_AUTOAPPEND_FORCE_OFF) };
+        true
     }
 
     fn pane_of(&self, list: HWND) -> Option<usize> {
@@ -1235,7 +1262,7 @@ impl Ui {
             let from = if self.large.get() { 0 } else { a.all.right - a.panel + self.px(6) };
             // La vista previa vive en otro hilo: se le pide que se coloque, sin esperarla.
             let flags = SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS | if shown { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
-            SetWindowPos(self.preview.window, HWND_TOP, from, first, (a.all.right - from).max(0), height.max(0), flags);
+            SetWindowPos(self.preview.window(), HWND_TOP, from, first, (a.all.right - from).max(0), height.max(0), flags);
             self.place_card(a.all.right - a.panel, a.foot);
             InvalidateRect(self.window, null(), 0);
             if jumps {
@@ -2905,7 +2932,7 @@ impl Ui {
             VK_SPACE if !control && !typing => self.show_large(!self.large.get()),
             VK_ESCAPE if self.large.get() => self.show_large(false),
             VK_PRIOR | VK_NEXT | VK_HOME | VK_END if self.large.get() => unsafe {
-                PostMessageW(self.preview.window, WM_KEYDOWN, key as usize, 0);
+                PostMessageW(self.preview.window(), WM_KEYDOWN, key as usize, 0);
             },
             VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN if self.large.get() => {
                 let count = self.rows.borrow().len();
@@ -3588,7 +3615,11 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                     TIMER_SLOW => ui.each(|| ui.still_opening()),
                     TIMER_DELETE => ui.delete_now(),
                     peek::TIMER_PEEK => ui.peek_now(),
-                    TIMER_SETTLE => ui.settle(),
+                    TIMER_SETTLE => {
+                        if !ui.settle() {
+                            SetTimer(window, TIMER_SETTLE, 30, None);
+                        }
+                    }
                     TIMER_LEAVE if undo::busy() => {
                         SetTimer(window, TIMER_LEAVE, 200, None);
                     }
@@ -3855,6 +3886,18 @@ pub fn known_folder(id: &GUID) -> Option<String> {
         let text = ok.then(|| text_at(path));
         CoTaskMemFree(path as *const c_void);
         text
+    }
+}
+
+/// La primera pregunta por un icono carga medio Windows: así ya está hecha cuando la ventana la necesita.
+fn warm_icons() {
+    shell::start();
+    for (attributes, size) in [(FILE_ATTRIBUTE_DIRECTORY, SHGFI_SMALLICON), (FILE_ATTRIBUTE_NORMAL, SHGFI_LARGEICON)] {
+        unsafe {
+            let mut info: SHFILEINFOW = zeroed();
+            let flags = SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES | SHGFI_TYPENAME | size;
+            SHGetFileInfoW(w!("a"), attributes, &mut info, size_of::<SHFILEINFOW>() as u32, flags);
+        }
     }
 }
 
