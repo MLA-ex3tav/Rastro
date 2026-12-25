@@ -1,6 +1,7 @@
 # Comprueba las traducciones que llegan en un pull request.
 name: Idiomas
 on:
+  workflow_dispatch:
   pull_request:
     paths: ["lang/**"]
 permissions:
@@ -11,4 +12,5 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - run: cargo test --release --locked lang::
+      - run: |
+          cargo test --release --locked lang::
