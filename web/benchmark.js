@@ -56,11 +56,11 @@ const benchmark = {
   ],
   "previous": {
     "version": "0.4.2",
-    "date": "2026-12-24",
+    "date": "2026-12-25",
     "times": {
-      "C:\\Users": 321,
-      "C:\\Windows\\System32": 269,
-      "C:\\Windows\\WinSxS": 220
+      "C:\\Users": 187,
+      "C:\\Windows\\System32": 192,
+      "C:\\Windows\\WinSxS": 203
     }
   }
 };
