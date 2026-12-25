@@ -205,6 +205,10 @@ tr: Zielordner zum Entpacken wählen
 en: Close
 tr: Schließen
 
+# es: Cerrar el reproductor
+en: Close the player
+tr: Player schließen
+
 # es: Comparando el contenido… {percent} %
 en: Comparing contents… {percent}%
 tr: Inhalte werden verglichen… {percent} %
@@ -344,6 +348,10 @@ tr: Das Kopieren konnte nicht gestartet werden
 # es: No se pudo desmontar la imagen: cierra los archivos abiertos desde ella
 en: Couldn't unmount the image: close any files opened from it
 tr: Das Abbild konnte nicht ausgehängt werden: Schließen Sie die daraus geöffneten Dateien
+
+# es: Contando y copiando…
+en: Counting and copying…
+tr:
 
 # es: Crear imagen ISO
 en: Create ISO image
@@ -972,6 +980,10 @@ tr: Anhalten
 # es: Pausar (Espacio)
 en: Pause (Space)
 tr: Pause (Leertaste)
+
+# es: En pausa
+en: Paused
+tr:
 
 # es: En pausa · {percent}
 en: Paused · {percent}

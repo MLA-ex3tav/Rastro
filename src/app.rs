@@ -151,12 +151,15 @@ impl Drop for Watch {
 
 impl App {
     pub fn new(notify: impl Fn(Event) + Send + Sync + 'static) -> &'static App {
-        Box::leak(Box::new(App {
+        let app: &App = Box::leak(Box::new(App {
             index: RwLock::default(),
             status: Mutex::new(Status { phase: Phase::Idle, reading: vec![] }),
             known: measure::Known::default(),
             notify: Box::new(notify),
-        }))
+        }));
+        // Los tamaños de otros días, para enseñar algo mientras se miden.
+        thread::spawn(|| measure::memory().map(|file| measure::remember(&app.known, &file)));
+        app
     }
 
     pub fn status(&self) -> Status {
@@ -184,10 +187,30 @@ impl App {
                     step = Move::Stay;
                 });
             };
-            let rows = folder::take_ahead(path).unwrap_or_else(|| folder::read(path, folder::shows_hidden()));
+            let mut rows = folder::take_ahead(path).unwrap_or_else(|| folder::read(path, folder::shows_hidden()));
+            if let Ok(list) = &mut rows {
+                let known = self.known.lock().unwrap();
+                for row in list.iter_mut().filter(|r| r.dir && r.size.is_none()) {
+                    if let Some(had) = known.get(&row.path().to_lowercase()) {
+                        row.size = Some(had.size);
+                    }
+                }
+            }
             let total = rows.as_ref().map_or(0, Vec::len);
             self.send(Event::Listed { turn, listing: Listing { place, step, choose, rows, total } });
         });
+    }
+
+    /// Calcula el tamaño de las subcarpetas en segundo plano. Al soltar lo que devuelve, se cancela.
+    pub fn folder_sizes(&'static self, turn: u64, mut dirs: Vec<Row>) -> Watch {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        thread::spawn(move || {
+            measure::folder_sizes(&mut dirs, &self.known, measure::memory().as_deref(), &stopped, |changed| {
+                self.send(Event::Details { turn, rows: changed.to_vec(), gone: vec![] });
+            });
+        });
+        Watch(stop)
     }
 
     /// Mide o compara sin parar la ventana. Al soltar lo que devuelve, lo deja.

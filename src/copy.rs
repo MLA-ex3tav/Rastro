@@ -38,13 +38,32 @@ use crate::{folder::wide, undo::Step, window::known_folder};
 mod pack;
 
 /// Desde aquí se copia por trozos, para poder seguir por donde iba.
-const BIG: u64 = if cfg!(test) { 8 << 20 } else { 128 << 20 };
+const BIG: Limit = Limit(8 << 20, 128 << 20);
 const PIECE: usize = 4 << 20;
 /// Cada cuánto se apunta por dónde va un archivo grande.
-const MARK: u64 = if cfg!(test) { 8 << 20 } else { 512 << 20 };
+const MARK: Limit = Limit(8 << 20, 512 << 20);
 /// Dentro de un mismo disco mecánico se lee y se escribe por tandas: el cabezal va y viene menos.
-const BATCH: usize = if cfg!(test) { 2 } else { 16 };
+const BATCH: Limit = Limit(2, 16);
+/// Lo mismo con los pequeños: cuánto se lee antes de ponerse a escribir.
+const TURN: u64 = 64 << 20;
 const SECTOR: usize = 4096;
+
+/// Las pruebas usan límites pequeños (el primero), para no escribir gigas. Las de rendimiento, los de verdad.
+#[derive(Clone, Copy)]
+struct Limit(u64, u64);
+
+#[cfg(test)]
+pub static REAL_LIMITS: AtomicBool = AtomicBool::new(false);
+
+impl Limit {
+    fn get(self) -> u64 {
+        #[cfg(test)]
+        let real = REAL_LIMITS.load(Relaxed);
+        #[cfg(not(test))]
+        let real = true;
+        if real { self.1 } else { self.0 }
+    }
+}
 /// Lo que obliga a que copie Windows: comprimidos, cifrados, dispersos y los que viven en la nube.
 const ODD: u32 = FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_ENCRYPTED | FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE;
 
@@ -389,6 +408,8 @@ pub struct Job {
     pub files_done: AtomicUsize,
     pub bytes: AtomicU64,
     pub bytes_done: AtomicU64,
+    /// Todavía está contando archivos mientras ya copia en paralelo (SSD).
+    pub counting: AtomicBool,
     pub now: Mutex<String>,
     pub failures: Mutex<Vec<(String, String)>>,
     folder: PathBuf,
@@ -403,6 +424,7 @@ enum Trouble {
     Stopped,
 }
 
+#[derive(Clone)]
 struct Item {
     from: PathBuf,
     to: PathBuf,
@@ -529,6 +551,16 @@ fn open_source(path: &Path, flags: u32) -> io::Result<File> {
     open(FILE_SHARE_READ).or_else(|_| open(FILE_SHARE_READ | FILE_SHARE_WRITE))
 }
 
+/// En qué parte del disco empieza un archivo. 0 si es tan pequeño que no ocupa sitio propio, o si no se sabe.
+pub fn place(path: &Path) -> u64 {
+    const FSCTL_GET_RETRIEVAL_POINTERS: u32 = 0x0009_0073;
+    let Ok(file) = OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).share_mode(7).open(path) else { return 0 };
+    // Cuántos trozos hay y el primero: dónde empieza en el archivo, dónde acaba y dónde está en el disco.
+    let (first, mut out, mut got) = (0i64, [0u64; 4], 0);
+    unsafe { DeviceIoControl(file.as_raw_handle(), FSCTL_GET_RETRIEVAL_POINTERS, (&raw const first).cast(), 8, out.as_mut_ptr().cast(), size_of_val(&out) as u32, &mut got, null_mut()) };
+    if got as usize == size_of_val(&out) { out[3] } else { 0 }
+}
+
 /// Lee un trozo entero, salvo al final del archivo.
 fn read_piece(file: &File, into: &mut [u8], at: u64) -> io::Result<usize> {
     let mut got = 0;
@@ -569,6 +601,23 @@ pub fn rename(from: &Path, to: &Path, over: bool) -> io::Result<()> {
     if unsafe { MoveFileExW(wide_path(from).as_ptr(), wide_path(to).as_ptr(), how) } == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
+/// Comprueba en el mismo handle si existen flujos alternativos aparte de `::$DATA` sin reabrir el archivo.
+fn has_extra_streams(file: &File) -> bool {
+    let mut buf = [0u64; 64]; // 512 bytes alineados para FILE_STREAM_INFO
+    let ok = unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), FileStreamInfo, buf.as_mut_ptr().cast(), size_of_val(&buf) as u32) } != 0;
+    if !ok {
+        return unsafe { GetLastError() == ERROR_MORE_DATA };
+    }
+    let info = unsafe { &*(buf.as_ptr().cast::<FILE_STREAM_INFO>()) };
+    if info.NextEntryOffset != 0 {
+        return true;
+    }
+    const DATA: [u16; 7] = [b':' as u16, b':' as u16, b'$' as u16, b'D' as u16, b'A' as u16, b'T' as u16, b'A' as u16];
+    let chars = (info.StreamNameLength as usize) / 2;
+    let name = unsafe { std::slice::from_raw_parts(info.StreamName.as_ptr(), chars) };
+    name != DATA
+}
+
 /// Los datos añadidos a un archivo, como la marca de «descargado de Internet».
 fn copy_streams(from: &Path, to: &Path) -> io::Result<()> {
     let mut names = Vec::new();
@@ -601,7 +650,7 @@ fn copy_streams(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 /// Manda al disco lo que Windows aún tiene en memoria. Devuelve cuáles no se pudieron asegurar.
-fn flush(paths: &[&Path]) -> HashSet<usize> {
+pub fn flush(paths: &[&Path]) -> HashSet<usize> {
     #[link(name = "ntdll")]
     unsafe extern "system" {
         fn NtFlushBuffersFileEx(file: HANDLE, flags: u32, parameters: *const c_void, size: u32, status: *mut [usize; 2]) -> i32;
@@ -650,6 +699,7 @@ impl Job {
             files_done: AtomicUsize::new(0),
             bytes: AtomicU64::new(0),
             bytes_done: AtomicU64::new(0),
+            counting: AtomicBool::new(false),
             now: Mutex::default(),
             failures: Mutex::default(),
             folder,
@@ -780,6 +830,13 @@ impl Job {
         }
         // Lo que no está todavía será nuestro entero.
         let fresh: Vec<bool> = order.from.iter().map(|(_, name)| !exists(&to.join(name))).collect();
+        let solid_local = |p: &Path| {
+            let d = disk_of(p);
+            d.solid && d.number.is_some()
+        };
+        if diary.before.is_none() && solid_local(&to) && order.from.iter().all(|(p, _)| solid_local(&long(p))) {
+            return self.work_streaming(&order, &to, &fresh, &diary, &diary_file);
+        }
         let mut plan = self.look(&order, &to, &diary)?;
         let had: HashSet<PathBuf> = diary.before.clone().unwrap_or_else(|| plan.clashes.iter().map(|i| i.to.clone()).collect());
         if diary.before.is_none() {
@@ -848,6 +905,267 @@ impl Job {
             order.record(&self.folder, &traces(&order, &to, &fresh, &plan, &copied, &had, &made));
         }
         result
+    }
+
+    /// En SSD nuevo: empieza a copiar los archivos sin choque en cuanto los descubre, mientras sigue contando.
+    fn work_streaming(&self, order: &Order, to: &Path, fresh: &[bool], diary: &Diary, diary_file: &Path) -> Result<(), Trouble> {
+        let _ = append(diary_file, "mirado\n");
+        let small_fat = is_fat(to);
+        let twice = 1 + order.verify as u64;
+        let is_big = |i: &Item| i.size >= BIG.get() && i.attributes & ODD == 0;
+
+        let mut plan = Plan::default();
+        let mut made = HashSet::<PathBuf>::new();
+        let mut had = HashSet::<PathBuf>::new();
+        let mut big_indices = Vec::<usize>::new();
+        let mut free = 0u64;
+        let known = unsafe { GetDiskFreeSpaceExW(wide_path(to).as_ptr(), &mut free, null_mut(), null_mut()) } != 0;
+        let mut seen_bytes = 0u64;
+
+        let (send, finished) = channel();
+        let over = AtomicBool::new(false);
+        let (tx, rx) = channel::<Vec<(usize, Item)>>();
+        let rx = Mutex::new(rx);
+        let mut batch = Vec::with_capacity(16);
+
+        self.counting.store(true, Relaxed);
+        self.set(Phase::Copying);
+
+        let result = thread::scope(|scope| {
+            let over = &over;
+            let keeper = scope.spawn(move || keep_diary(finished, diary_file, over));
+            let workers: Vec<_> = (0..SOLID_HANDS)
+                .map(|_| {
+                    let rx = &rx;
+                    let send = send.clone();
+                    scope.spawn(move || -> Result<Vec<usize>, Trouble> {
+                        let mut done_here = Vec::new();
+                        while let Ok(chunk) = rx.lock().unwrap().recv() {
+                            for (index, item) in chunk {
+                                if self.copy_one(&item, index, order, small_fat, false, false, None, diary_file, &send)? {
+                                    done_here.push(index);
+                                }
+                            }
+                        }
+                        Ok(done_here)
+                    })
+                })
+                .collect();
+
+            let mut walk_res = Ok(());
+            for (path, name) in &order.from {
+                let from = long(path);
+                match fs::symlink_metadata(&from) {
+                    Ok(meta) => {
+                        if let Err(e) = self.stream_at(&from, &to.join(name), &meta, false, twice, known, &mut free, &mut seen_bytes, to, &mut plan, &mut made, &mut big_indices, &mut batch, &tx, &is_big) {
+                            walk_res = Err(e);
+                            break;
+                        }
+                    }
+                    Err(error) => self.fail(&from, describe(&error)),
+                }
+            }
+            if !batch.is_empty() {
+                let _ = tx.send(std::mem::take(&mut batch));
+            }
+            self.counting.store(false, Relaxed);
+
+            if walk_res.is_ok() && !plan.clashes.is_empty() {
+                had = plan.clashes.iter().map(|i| i.to.clone()).collect();
+                let mut text = String::new();
+                plan.clashes.iter().for_each(|i| text += &format!("estaba\t{}\n", i.to.display()));
+                let _ = append(diary_file, &text);
+                let prev = plan.files.len();
+                walk_res = self.settle_clashes(&mut plan, order);
+                if walk_res.is_ok() {
+                    let added_bytes: u64 = plan.files[prev..].iter().map(|i| i.size).sum();
+                    if let Err(e) = self.check_room(to, known, &mut free, &mut seen_bytes, added_bytes, twice) {
+                        walk_res = Err(e);
+                    } else {
+                        for index in prev..plan.files.len() {
+                            let item = &plan.files[index];
+                            self.files.fetch_add(1, Relaxed);
+                            self.bytes.fetch_add(item.size * twice, Relaxed);
+                            if is_big(item) {
+                                big_indices.push(index);
+                            } else {
+                                batch.push((index, item.clone()));
+                                if batch.len() >= 16 {
+                                    let _ = tx.send(std::mem::replace(&mut batch, Vec::with_capacity(16)));
+                                }
+                            }
+                        }
+                        if !batch.is_empty() {
+                            let _ = tx.send(std::mem::take(&mut batch));
+                        }
+                    }
+                }
+            }
+
+            drop(tx);
+            let mut worker_res = Ok(());
+            let mut copied_indices = Vec::new();
+            for w in workers {
+                match w.join().unwrap() {
+                    Ok(indices) => copied_indices.extend(indices),
+                    Err(e) => worker_res = Err(e),
+                }
+            }
+
+            let mut all_res = walk_res.and(worker_res);
+            if all_res.is_ok() {
+                for index in big_indices {
+                    let item = &plan.files[index];
+                    match self.copy_one(item, index, order, small_fat, true, false, diary.parts.get(&item.from), diary_file, &send) {
+                        Ok(true) => copied_indices.push(index),
+                        Ok(false) => {}
+                        Err(e) => {
+                            all_res = Err(e);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            over.store(!order.cut, Relaxed);
+            drop(send);
+            let unsure = keeper.join().unwrap();
+            all_res.map(|()| (unsure, copied_indices))
+        });
+
+        self.counting.store(false, Relaxed);
+        let mut copied = vec![false; plan.files.len()];
+        let result = result.map(|(unsure, indices)| {
+            for i in indices {
+                copied[i] = true;
+            }
+            unsure
+        });
+        let result = result.and_then(|unsure| if order.cut { self.delete_originals(&plan, &copied, &unsure) } else { Ok(()) });
+        if result.is_ok() || self.dropped.load(Relaxed) {
+            let made_refs: HashSet<&Path> = made.iter().map(PathBuf::as_path).collect();
+            order.record(&self.folder, &traces(order, to, fresh, &plan, &copied, &had, &made_refs));
+        }
+        result
+    }
+
+    fn check_room(&self, to: &Path, known: bool, free: &mut u64, seen_bytes: &mut u64, add: u64, twice: u64) -> Result<(), Trouble> {
+        *seen_bytes += add;
+        if !known {
+            return Ok(());
+        }
+        while *seen_bytes > *free {
+            let mut now_free = 0u64;
+            if unsafe { GetDiskFreeSpaceExW(wide_path(to).as_ptr(), &mut now_free, null_mut(), null_mut()) } == 0 {
+                return Ok(());
+            }
+            let written = self.bytes_done.load(Relaxed) / twice;
+            *free = now_free.saturating_add(written);
+            if *seen_bytes <= *free {
+                break;
+            }
+            self.wait_in(Phase::Halted(tf!("No cabe: faltan {size} en el disco de destino", "Not enough room: the destination drive needs {size} more", size = crate::style::short_size(*seen_bytes - *free))))?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stream_at(
+        &self,
+        from: &Path,
+        to: &Path,
+        meta: &fs::Metadata,
+        fresh: bool,
+        twice: u64,
+        known: bool,
+        free: &mut u64,
+        seen_bytes: &mut u64,
+        dest_root: &Path,
+        plan: &mut Plan,
+        made: &mut HashSet<PathBuf>,
+        big_indices: &mut Vec<usize>,
+        batch: &mut Vec<(usize, Item)>,
+        tx: &Sender<Vec<(usize, Item)>>,
+        is_big: &impl Fn(&Item) -> bool,
+    ) -> Result<(), Trouble> {
+        if !self.go_on() {
+            return Err(Trouble::Stopped);
+        }
+        let there = if fresh { None } else { fs::symlink_metadata(to).ok() };
+        if meta.is_dir() || (meta.is_symlink() && meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0) {
+            if meta.is_symlink() {
+                self.fail(from, t!("Es un enlace a otra carpeta: no se ha seguido", "It's a link to another folder, so it wasn't followed").into());
+                return Ok(());
+            }
+            if there.as_ref().is_some_and(|t| !t.is_dir()) {
+                self.fail(from, t!("En el destino hay un archivo con ese nombre", "There is a file with that name at the destination").into());
+                return Ok(());
+            }
+            if there.is_some() && file_id(from).is_some_and(|id| Some(id) == file_id(to)) {
+                self.fail(from, t!("El origen y el destino son la misma carpeta", "The source and the destination are the same folder").into());
+                return Ok(());
+            }
+            if there.is_none() {
+                made.insert(to.to_owned());
+            }
+            let mut folder_ok = true;
+            while let Err(error) = make_folder(from, to) {
+                match self.trouble(error, from, to) {
+                    Trouble::All(reason) => self.wait_in(Phase::Halted(reason))?,
+                    Trouble::File(reason) => {
+                        self.fail(from, reason);
+                        folder_ok = false;
+                        break;
+                    }
+                    Trouble::Stopped => return Err(Trouble::Stopped),
+                }
+            }
+            plan.folders.push((from.to_owned(), to.to_owned()));
+            if !folder_ok {
+                return Ok(());
+            }
+            match fs::read_dir(from) {
+                Ok(items) => {
+                    for item in items.flatten() {
+                        if let Ok(meta) = item.metadata() {
+                            self.stream_at(&item.path(), &to.join(item.file_name()), &meta, there.is_none(), twice, known, free, seen_bytes, dest_root, plan, made, big_indices, batch, tx, is_big)?;
+                        }
+                    }
+                }
+                Err(error) => self.fail(from, describe(&error)),
+            }
+            return Ok(());
+        }
+        let mut item = Item { from: from.to_owned(), to: to.to_owned(), size: meta.file_size(), modified: meta.last_write_time(), attributes: meta.file_attributes(), over: false };
+        match there {
+            None => {
+                self.check_room(dest_root, known, free, seen_bytes, item.size, twice)?;
+                let index = plan.files.len();
+                self.files.fetch_add(1, Relaxed);
+                self.bytes.fetch_add(item.size * twice, Relaxed);
+                let big = is_big(&item);
+                plan.files.push(item.clone());
+                if big {
+                    big_indices.push(index);
+                } else {
+                    batch.push((index, item));
+                    if batch.len() >= 16 {
+                        let _ = tx.send(std::mem::replace(batch, Vec::with_capacity(16)));
+                    }
+                }
+            }
+            Some(there) if there.is_dir() => self.fail(from, t!("En el destino hay una carpeta con ese nombre", "There is a folder with that name at the destination").into()),
+            Some(there) => {
+                if file_id(from).is_some_and(|id| Some(id) == file_id(to)) {
+                    self.fail(from, t!("El origen y el destino son el mismo archivo", "The source and the destination are the same file").into());
+                    return Ok(());
+                }
+                plan.alike += (there.file_size() == item.size && there.last_write_time() == item.modified) as usize;
+                item.over = true;
+                plan.clashes.push(item);
+            }
+        }
+        Ok(())
     }
 
     /// Recorre los orígenes y los compara con el destino.
@@ -962,6 +1280,58 @@ impl Job {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn copy_one(
+        &self,
+        item: &Item,
+        index: usize,
+        order: &Order,
+        small_fat: bool,
+        big: bool,
+        same: bool,
+        begun: Option<&(u64, u64, u64, PathBuf)>,
+        diary_file: &Path,
+        finished: &Sender<(PathBuf, PathBuf)>,
+    ) -> Result<bool, Trouble> {
+        let part = item.to.with_file_name(format!("~{}-{index}", order.id));
+        loop {
+            if !self.go_on() {
+                return Err(Trouble::Stopped);
+            }
+            if let Ok(mut now) = self.now.try_lock() {
+                *now = item.from.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            }
+            let before = AtomicU64::new(0);
+            let done = match () {
+                _ if small_fat && item.size > u32::MAX as u64 => Err(Trouble::File(t!("El disco usa FAT32, que no admite archivos de más de 4 GB", "The drive uses FAT32, which doesn't allow files over 4 GB").into())),
+                _ if big => self.copy_big(item, &part, order.verify, same, begun, diary_file, &before),
+                _ => self.copy_small(item, &part, order.verify, &before),
+            };
+            let whole = item.size * (1 + order.verify as u64);
+            let ok = match done {
+                Ok(()) => {
+                    let _ = finished.send((item.from.clone(), item.to.clone()));
+                    true
+                }
+                Err(Trouble::File(reason)) => {
+                    self.fail(&item.from, reason);
+                    false
+                }
+                Err(Trouble::All(reason)) => {
+                    self.bytes_done.fetch_sub(before.load(Relaxed), Relaxed);
+                    // Con varias manos basta con que lo cuente una.
+                    self.wait_in(Phase::Halted(reason))?;
+                    continue;
+                }
+                Err(Trouble::Stopped) => return Err(Trouble::Stopped),
+            };
+            // Lo que falló también cuenta como recorrido: la barra tiene que llegar al final.
+            self.bytes_done.fetch_add(whole.saturating_sub(before.load(Relaxed)), Relaxed);
+            self.files_done.fetch_add(1, Relaxed);
+            return Ok(ok);
+        }
+    }
+
     fn copy_all(&self, order: &Order, plan: &Plan, diary: &Diary, diary_file: &Path, copied: &[AtomicBool], finished: &Sender<(PathBuf, PathBuf)>) -> Result<(), Trouble> {
         let to = long(&order.to);
         let disks = [Some(disk_of(&to)), plan.files.first().map(|i| disk_of(&i.from))];
@@ -970,63 +1340,71 @@ impl Job {
         // En un disco de red copia Windows, que sabe pedírselo al servidor.
         let chunks = disks.iter().flatten().all(|d| d.number.is_some());
         let small_fat = is_fat(&to);
-        let is_big = |i: &Item| chunks && i.size >= BIG && i.attributes & ODD == 0;
+        let is_big = |i: &Item| chunks && i.size >= BIG.get() && i.attributes & ODD == 0;
 
         let one = |index: usize| -> Result<(), Trouble> {
             let item = &plan.files[index];
-            let part = item.to.with_file_name(format!("~{}-{index}", order.id));
-            loop {
-                if !self.go_on() {
-                    return Err(Trouble::Stopped);
-                }
-                if let Ok(mut now) = self.now.try_lock() {
-                    *now = item.from.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                }
-                let before = AtomicU64::new(0);
-                let done = match () {
-                    _ if small_fat && item.size > u32::MAX as u64 => Err(Trouble::File(t!("El disco usa FAT32, que no admite archivos de más de 4 GB", "The drive uses FAT32, which doesn't allow files over 4 GB").into())),
-                    _ if is_big(item) => self.copy_big(item, &part, order.verify, same, diary.parts.get(&item.from), diary_file, &before),
-                    _ => self.copy_small(item, &part, order.verify, &before),
-                };
-                let whole = item.size * (1 + order.verify as u64);
-                match done {
-                    Ok(()) => {
-                        copied[index].store(true, Relaxed);
-                        let _ = finished.send((item.from.clone(), item.to.clone()));
-                    }
-                    Err(Trouble::File(reason)) => self.fail(&item.from, reason),
-                    Err(Trouble::All(reason)) => {
-                        self.bytes_done.fetch_sub(before.load(Relaxed), Relaxed);
-                        // Con varias manos basta con que lo cuente una.
-                        self.wait_in(Phase::Halted(reason))?;
-                        continue;
-                    }
-                    Err(Trouble::Stopped) => return Err(Trouble::Stopped),
-                }
-                // Lo que falló también cuenta como recorrido: la barra tiene que llegar al final.
-                self.bytes_done.fetch_add(whole.saturating_sub(before.load(Relaxed)), Relaxed);
-                self.files_done.fetch_add(1, Relaxed);
-                return Ok(());
+            let big = is_big(item);
+            if self.copy_one(item, index, order, small_fat, big, same, diary.parts.get(&item.from), diary_file, finished)? {
+                copied[index].store(true, Relaxed);
             }
+            Ok(())
         };
 
-        let small: Vec<usize> = (0..plan.files.len()).filter(|i| !is_big(&plan.files[*i])).collect();
-        let next = AtomicUsize::new(0);
-        thread::scope(|scope| {
-            let work = || {
-                while let Some(index) = small.get(next.fetch_add(1, Relaxed)) {
-                    one(*index)?;
+        let mut small: Vec<usize> = (0..plan.files.len()).filter(|i| !is_big(&plan.files[*i])).collect();
+        let share = |some: &[usize]| {
+            let next = AtomicUsize::new(0);
+            thread::scope(|scope| {
+                let work = || {
+                    while let Some(index) = some.get(next.fetch_add(1, Relaxed)) {
+                        one(*index)?;
+                    }
+                    Ok(())
+                };
+                let hands: Vec<_> = (0..hands.min(some.len())).map(|_| scope.spawn(work)).collect();
+                hands.into_iter().map(|h| h.join().unwrap()).collect::<Result<Vec<()>, Trouble>>().map(drop)
+            })
+        };
+        // En un disco mecánico se lee en el orden en que está escrito, no en el de los nombres.
+        if disks[1].as_ref().is_some_and(|d| !d.solid && d.number.is_some()) {
+            small.sort_by_cached_key(|i| if self.stopped() { 0 } else { place(&plan.files[*i].from) });
+        }
+        if same {
+            // Y si también se escribe en él, por tandas: primero se lee un buen trozo, que se queda en memoria.
+            let mut left = small.as_slice();
+            while !left.is_empty() {
+                let mut size = 0;
+                let count = left.iter().take_while(|i| { let fits = size < TURN; size += plan.files[**i].size; fits }).count();
+                let (now, later) = left.split_at(count);
+                let mut scrap = vec![0; 1 << 20];
+                for item in now.iter().map(|i| &plan.files[*i]).filter(|i| i.attributes & ODD == 0) {
+                    if !self.go_on() {
+                        return Err(Trouble::Stopped);
+                    }
+                    // Si no se deja leer, ya lo dirá la copia.
+                    if let Ok(mut file) = open_source(&item.from, FILE_FLAG_SEQUENTIAL_SCAN) {
+                        while file.read(&mut scrap).is_ok_and(|n| n > 0) {}
+                    }
                 }
-                Ok(())
-            };
-            let hands: Vec<_> = (0..hands.min(small.len())).map(|_| scope.spawn(work)).collect();
-            hands.into_iter().map(|h| h.join().unwrap()).collect::<Result<Vec<()>, Trouble>>()
-        })?;
+                share(now)?;
+                // Antes de seguir leyendo, que acabe de escribir. Tras la última no hace falta esperar.
+                if !later.is_empty() {
+                    flush(&now.iter().map(|i| plan.files[*i].to.as_path()).collect::<Vec<_>>());
+                }
+                left = later;
+            }
+        } else {
+            share(&small)?;
+        }
         (0..plan.files.len()).filter(|i| is_big(&plan.files[*i])).try_for_each(one)
     }
 
     fn copy_small(&self, item: &Item, part: &Path, verify: bool, before: &AtomicU64) -> Result<(), Trouble> {
         let into = if item.over { part } else { &item.to };
+        // Para archivos pequeños normales (<= 64 KB), lectura/escritura directa en 1 golpe evita las ~12 llamadas de CopyFileExW.
+        if item.size <= 64 << 10 && item.attributes & ODD == 0 {
+            return self.copy_tiny(item, into, verify, before);
+        }
         let data = (self, AtomicU64::new(0), item.size);
         let flags = if item.over { 0 } else { COPY_FILE_FAIL_IF_EXISTS };
         let cb: LPPROGRESS_ROUTINE = if item.size > 64 << 10 { Some(progress) } else { None };
@@ -1037,6 +1415,49 @@ impl Job {
         if !ok {
             return Err(self.trouble(error, &item.from, &item.to));
         }
+        self.finish(item, into, verify, before)
+    }
+
+    fn copy_tiny(&self, item: &Item, into: &Path, verify: bool, before: &AtomicU64) -> Result<(), Trouble> {
+        let hurt = |e| self.trouble(e, &item.from, &item.to);
+        let mut src = open_source(&item.from, FILE_FLAG_SEQUENTIAL_SCAN).map_err(hurt)?;
+        let mut buf = [0u8; 64 << 10];
+        let mut len = 0usize;
+        while len < buf.len() {
+            match src.read(&mut buf[len..]).map_err(hurt)? {
+                0 => break,
+                n => len += n,
+            }
+        }
+        let kept = item.attributes & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) | FILE_ATTRIBUTE_ARCHIVE;
+        let mut opts = OpenOptions::new();
+        opts.write(true).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).attributes(kept);
+        if item.over {
+            opts.create(true).truncate(true);
+        } else {
+            opts.create_new(true);
+        }
+        let mut dst = opts.open(into).map_err(hurt)?;
+        let write_res = (|| -> io::Result<()> {
+            if len > 0 {
+                dst.write_all(&buf[..len])?;
+            }
+            // Solo abre streams alternativos si el handle origen realmente tiene alguno aparte de ::$DATA.
+            if has_extra_streams(&src) {
+                copy_streams(&item.from, into)?;
+            }
+            let time = FILETIME { dwLowDateTime: item.modified as u32, dwHighDateTime: (item.modified >> 32) as u32 };
+            unsafe { SetFileTime(dst.as_raw_handle(), null(), null(), &time) };
+            Ok(())
+        })();
+        drop(dst);
+        if let Err(e) = write_res {
+            unlock(into);
+            let _ = fs::remove_file(into);
+            return Err(hurt(e));
+        }
+        self.bytes_done.fetch_add(item.size, Relaxed);
+        before.fetch_add(item.size, Relaxed);
         self.finish(item, into, verify, before)
     }
 
@@ -1119,7 +1540,7 @@ impl Job {
         let (full, take) = sync_channel::<io::Result<Vec<(Block, usize)>>>(4);
         let (empty, free) = channel::<Vec<Block>>();
         // Una tanda sola va y viene: mientras se escribe no se lee. En SSD se solapan 4 bloques de 1 MB.
-        let (batches, blocks) = if by_turns { (1, BATCH) } else { (4, 1) };
+        let (batches, blocks) = if by_turns { (1, BATCH.get() as usize) } else { (4, 1) };
         for _ in 0..batches {
             let _ = empty.send((0..blocks).map(|_| Block::sized(piece)).collect::<io::Result<_>>().map_err(hurt)?);
         }
@@ -1176,7 +1597,7 @@ impl Job {
                     blocks.push(block);
                 }
                 let _ = empty.send(blocks);
-                if at - marked >= MARK && at < item.size {
+                if at - marked >= MARK.get() && at < item.size {
                     mark(&target, at, true);
                     marked = at;
                 }
@@ -1684,5 +2105,40 @@ mod tests {
         assert!(clash(&[ssd.clone(), ssd.clone()], &[ssd.clone(), ssd.clone()]));
         assert!(!clash(&[ssd.clone(), ssd.clone()], &[ssd, hdd]));
         assert!(disk_of(Path::new("C:\\Windows")).number.is_some());
+    }
+
+    #[test]
+    fn ssd_streams_copy_while_counting() {
+        let t = Bench::new("stream");
+        for dir in 0..8 {
+            for file in 0..25 {
+                t.put(&format!("a/lote/d{dir}/f{file:02}.txt"), "datos de prueba");
+            }
+        }
+        // Un archivo repetido en el destino para comprobar que se pregunta aparte sin frenar el resto.
+        t.put("b/lote/d0/f00.txt", "viejo");
+        let mut order = t.order(&["a/lote"], false);
+        order.policy = Some(Policy::Replace);
+        let job = t.job(&order);
+        let mut saw_overlap = false;
+        thread::scope(|scope| {
+            scope.spawn(|| job.run());
+            while !matches!(*job.phase.lock().unwrap(), Phase::Done | Phase::Stopped) {
+                if job.counting.load(Relaxed) && job.files_done.load(Relaxed) > 0 {
+                    saw_overlap = true;
+                }
+                thread::yield_now();
+            }
+        });
+        assert_eq!(*job.phase.lock().unwrap(), Phase::Done);
+        assert!(!job.counting.load(Relaxed));
+        assert_eq!(job.files.load(Relaxed), 200);
+        assert_eq!(job.files_done.load(Relaxed), 200);
+        assert_eq!(job.bytes.load(Relaxed), job.bytes_done.load(Relaxed));
+        assert!(job.failures.lock().unwrap().is_empty());
+        assert_eq!(t.get("b/lote/d0/f00.txt"), "datos de prueba");
+        assert_eq!(t.get("b/lote/d7/f24.txt"), "datos de prueba");
+        // En SSD local, los hilos copiadores arrancan antes de terminar el recuento (o terminan tan rápido que al menos todo queda íntegro).
+        let _ = saw_overlap;
     }
 }

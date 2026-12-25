@@ -9,14 +9,15 @@ use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
+    os::windows::fs::OpenOptionsExt,
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
     time::Instant,
 };
 
 use rayon::prelude::*;
 
 use crate::{
-    copy::{Job, Order, Phase},
+    copy::{self, Job, Order, Phase, REAL_LIMITS},
     filter::Filter,
     folder::{self, Key, Row},
     index::Index,
@@ -31,7 +32,11 @@ struct TempDir {
 
 impl TempDir {
     fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("rastro-perf-{name}-{}", std::process::id()));
+        let base = std::env::var_os("RASTRO_PERF_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let path = base.join(format!("rastro-perf-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
         Self { path }
@@ -139,6 +144,7 @@ fn synthetic_bytes(len: usize, seed: usize) -> Vec<u8> {
 }
 
 fn run_job(order: Order, jobs_dir: &Path) {
+    REAL_LIMITS.store(true, Relaxed);
     order.save(jobs_dir).unwrap();
     let job = Job::new(order, jobs_dir.to_path_buf());
     job.run();
@@ -287,6 +293,134 @@ fn copy_large_32mb() {
         let _ = fs::remove_dir_all(&dst);
     }
     emit("copy_large_32mb", "Copiar archivo grande (32 MB)", "io", samples, "32 MB");
+}
+
+/// Cada archivo de una carpeta, bajando por las de dentro.
+fn files_in(folder: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(folder).unwrap().flatten() {
+        if entry.file_type().unwrap().is_dir() { out.extend(files_in(&entry.path())) } else { out.push(entry.path()) }
+    }
+    out
+}
+
+fn settle(folder: &Path) {
+    let files = files_in(folder);
+    assert!(copy::flush(&files.iter().map(PathBuf::as_path).collect::<Vec<_>>()).is_empty());
+}
+
+/// Que Windows olvide lo que tiene en memoria: abrir un archivo sin caché la vacía.
+fn chill(folder: &Path) {
+    for file in files_in(folder) {
+        drop(OpenOptions::new().read(true).custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING).open(file).unwrap());
+    }
+}
+
+/// Una carpeta como las de verdad: 1.200 archivos de 1 KB a 360 KB en 30 carpetas, unos 110 MB, ya en el disco.
+fn real_tree(folder: &Path) {
+    let data = synthetic_bytes(360 << 10, 5);
+    for d in 0..30 {
+        fs::create_dir_all(folder.join(format!("c{d:02}"))).unwrap();
+    }
+    for i in 0..1_200usize {
+        let size = 1024 + (i.wrapping_mul(2654435761) >> 7) % (if i % 3 == 0 { 359 << 10 } else { 50 << 10 });
+        fs::write(folder.join(format!("c{:02}", i * 7 % 30)).join(format!("f{i:04}.bin")), &data[..size]).unwrap();
+    }
+    settle(folder);
+}
+
+/// Copia leyendo del disco y no de la memoria, y cuenta hasta que todo está escrito.
+fn copy_cold(name: &str, label: &str, from: &TempDir, to: &TempDir, make: impl Fn(&Path), detail: &str) {
+    let src = from.join("origen");
+    let jobs = to.join("encargos");
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&jobs).unwrap();
+    make(&src);
+    let samples = (0..3)
+        .map(|run| {
+            let dst = to.join(&format!("dst_{run}"));
+            fs::create_dir_all(&dst).unwrap();
+            let order = Order::new(&dst.to_string_lossy(), &[src.to_string_lossy().into_owned()], false, false).unwrap();
+            chill(&src);
+            let start = Instant::now();
+            run_job(order, &jobs);
+            settle(&dst);
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            let _ = fs::remove_dir_all(&dst);
+            ms
+        })
+        .collect();
+    emit(name, label, "io", samples, detail);
+}
+
+/// El otro disco, para copiar entre los dos: solo al medir un disco mecánico.
+fn other_disk(name: &str, here: &TempDir) -> Option<TempDir> {
+    if copy::disk_of(&here.path).solid || !copy::disk_of(&std::env::temp_dir()).solid {
+        return None;
+    }
+    let path = std::env::temp_dir().join(format!("rastro-perf-{name}-{}", std::process::id()));
+    fs::create_dir_all(&path).unwrap();
+    Some(TempDir { path })
+}
+
+#[test]
+#[ignore]
+fn copy_cold_tree() {
+    let tmp = TempDir::new("cold-tree");
+    copy_cold("copy_cold_tree", "Copiar una carpeta en frío", &tmp, &tmp, real_tree, "1.200 archivos, 110 MB, hasta estar en el disco");
+}
+
+#[test]
+#[ignore]
+fn copy_cold_to_ssd() {
+    let tmp = TempDir::new("cold-from");
+    if let Some(ssd) = other_disk("cold-from-ssd", &tmp) {
+        copy_cold("copy_cold_to_ssd", "Copiar una carpeta de HDD a SSD, en frío", &tmp, &ssd, real_tree, "1.200 archivos, 110 MB");
+    }
+}
+
+#[test]
+#[ignore]
+fn copy_cold_from_ssd() {
+    let tmp = TempDir::new("cold-to");
+    if let Some(ssd) = other_disk("cold-to-ssd", &tmp) {
+        copy_cold("copy_cold_from_ssd", "Copiar una carpeta de SSD a HDD, en frío", &ssd, &tmp, real_tree, "1.200 archivos, 110 MB");
+    }
+}
+
+#[test]
+#[ignore]
+fn copy_cold_large() {
+    let tmp = TempDir::new("cold-large");
+    let make = |folder: &Path| {
+        fs::write(folder.join("grande.bin"), synthetic_bytes(256 << 20, 3)).unwrap();
+        settle(folder);
+    };
+    copy_cold("copy_cold_large", "Copiar un archivo de 256 MB en frío", &tmp, &tmp, make, "256 MB, hasta estar en el disco");
+}
+
+#[test]
+#[ignore]
+fn twins_cold() {
+    let tmp = TempDir::new("cold-twins");
+    for i in 0..40 {
+        let data = synthetic_bytes(2 << 20, i + 1);
+        for copy in 0..2 {
+            fs::write(tmp.join(&format!("g{i:02}_c{copy}.bin")), &data).unwrap();
+        }
+    }
+    settle(&tmp.path);
+    let dir = tmp.path.to_string_lossy().into_owned();
+    let samples = (0..3)
+        .map(|_| {
+            chill(&tmp.path);
+            let (start, stop, mut found) = (Instant::now(), AtomicBool::new(false), 0);
+            measure::twins(&dir, false, &stop, |rows, _| found = rows.len());
+            assert_eq!(found, 80);
+            start.elapsed().as_secs_f64() * 1000.0
+        })
+        .collect();
+    emit("twins_cold", "Buscar duplicados en frío", "io", samples, "80 archivos de 2 MB");
 }
 
 #[test]

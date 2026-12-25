@@ -1,6 +1,7 @@
 //! Qué ocupa espacio y qué está repetido. Solo lee: borrar es cosa de la persona.
 
 use std::{
+    cmp::Reverse,
     collections::HashMap,
     fs,
     io::Read,
@@ -13,14 +14,14 @@ use std::{
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use rayon::prelude::*;
-use windows_sys::Win32::{Security::Cryptography::*, Storage::FileSystem::*, UI::Shell::*};
+use windows_sys::Win32::{Security::Cryptography::*, Storage::FileSystem::*, System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN}, UI::Shell::*};
 
 use crate::{
-    copy::{disk_of, long, plain},
+    copy::{disk_of, jobs_folder, long, place, plain},
     folder::Row,
     style::{short_size, thousands},
     window::known_folder,
@@ -33,7 +34,59 @@ const FIRST_PIECE: usize = 64 << 10;
 const WORTH_KEEPING: u64 = 1 << 20;
 
 /// Lo que miden las carpetas ya recorridas: entrar en ellas es inmediato.
-pub type Known = Mutex<HashMap<String, u64>>;
+pub type Known = Mutex<HashMap<String, Weighed>>;
+
+#[derive(Clone, Copy)]
+pub struct Weighed {
+    pub size: u64,
+    /// Nada: es de otro día. Se enseña, pero se vuelve a medir.
+    at: Option<Instant>,
+}
+
+impl Weighed {
+    fn now(size: u64) -> Weighed {
+        Weighed { size, at: Some(Instant::now()) }
+    }
+
+    fn fresh(&self) -> bool {
+        self.at.is_some_and(|at| at.elapsed() < STILL_GOOD)
+    }
+}
+
+/// Lo medido vale un rato: lo que cambie dentro de una carpeta no avisa.
+const STILL_GOOD: Duration = Duration::from_secs(300);
+/// En un disco mecánico no se empieza hasta que la persona se queda en la carpeta.
+const SETTLED: Duration = Duration::from_millis(1500);
+/// Las que se recuerdan de un día para otro, empezando por las más grandes.
+const REMEMBERED: usize = 20_000;
+
+/// Junto a las copias, para que se vaya con ellas al desinstalar.
+pub fn memory() -> Option<PathBuf> {
+    Some(jobs_folder()?.parent()?.join("Tamaños.txt"))
+}
+
+pub fn remember(known: &Known, from: &Path) {
+    let text = fs::read_to_string(from).unwrap_or_default();
+    let mut known = known.lock().unwrap();
+    for (size, path) in text.lines().filter_map(|l| l.split_once('\t')) {
+        if let Ok(size) = size.parse() {
+            known.entry(path.to_owned()).or_insert(Weighed { size, at: None });
+        }
+    }
+}
+
+fn write_down(known: &Known, to: &Path) {
+    let mut all: Vec<(String, u64)> = known.lock().unwrap().iter().map(|(path, w)| (path.clone(), w.size)).collect();
+    all.sort_unstable_by_key(|(_, size)| Reverse(*size));
+    all.truncate(REMEMBERED);
+    let text: String = all.iter().map(|(path, size)| format!("{size}\t{path}\n")).collect();
+    // Con otro nombre primero: otra ventana puede estar leyéndolo.
+    let part = to.with_extension(format!("{}", std::process::id()));
+    let _ = to.parent().map(fs::create_dir_all);
+    if fs::write(&part, text).and_then(|()| fs::rename(&part, to)).is_err() {
+        let _ = fs::remove_file(&part);
+    }
+}
 
 fn hands(folder: &Path) -> rayon::ThreadPool {
     let count = if disk_of(folder).solid { 8 } else { 3 };
@@ -77,7 +130,7 @@ impl Scale<'_> {
         running.fetch_add(here, Relaxed);
         let total = here + inside.par_iter().map(|f| self.weigh(f, running)).sum::<u64>();
         if total >= WORTH_KEEPING && !self.stop.load(Relaxed) {
-            self.known.lock().unwrap().insert(plain(folder).to_lowercase(), total);
+            self.known.lock().unwrap().insert(plain(folder).to_lowercase(), Weighed::now(total));
         }
         total
     }
@@ -95,8 +148,8 @@ pub fn sizes(rows: &mut [Row], again: bool, known: &Known, stop: &AtomicBool, mu
     let mut left = Vec::new();
     for (i, row) in rows.iter().enumerate().filter(|(_, r)| r.dir) {
         match known.lock().unwrap().get(&row.path().to_lowercase()) {
-            Some(size) => running[i].store(*size, Relaxed),
-            None => left.push((i, long(&row.path()))),
+            Some(Weighed { size, at: Some(_) }) => running[i].store(*size, Relaxed),
+            _ => left.push((i, long(&row.path()))),
         }
     }
     let share = |rows: &mut [Row]| {
@@ -141,6 +194,91 @@ pub fn sizes(rows: &mut [Row], again: bool, known: &Known, stop: &AtomicBool, mu
         n => tf!(". {n} carpetas no se pudieron medir: Windows no da permiso", ". {n} folders couldn't be measured: Windows denies access", n = thousands(n)),
     };
     tell(rows, tf!("Ocupa {size} en total{closed}", "{size} in total{closed}", size = short_size(total), closed = closed));
+}
+
+/// Mide en segundo plano el tamaño de las carpetas de una vista normal, sin bloquear la navegación.
+pub fn folder_sizes(dirs: &mut [Row], known: &Known, memory: Option<&Path>, stop: &AtomicBool, mut tell: impl FnMut(&[Row])) {
+    let mut pending = Vec::new();
+    let mut ready = Vec::new();
+    for (i, row) in dirs.iter_mut().enumerate() {
+        let had = known.lock().unwrap().get(&row.path().to_lowercase()).copied();
+        if let Some(had) = had {
+            row.size = Some(had.size);
+            ready.push(row.clone());
+        }
+        if !had.is_some_and(|w| w.fresh()) {
+            pending.push((i, long(&row.path())));
+        }
+    }
+    if !ready.is_empty() && !stop.load(Relaxed) {
+        tell(&ready);
+    }
+    let Some((_, first)) = pending.first() else { return };
+    let solid = disk_of(first).solid;
+    if !solid {
+        let start = Instant::now();
+        while start.elapsed() < SETTLED {
+            if stop.load(Relaxed) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let mut hands = rayon::ThreadPoolBuilder::new().num_threads(if solid { 4 } else { 1 });
+    if !solid {
+        // Windows atiende antes a cualquier otro que use el disco: abrir carpetas, ver fotos o una copia.
+        hands = hands.start_handler(|_| {
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
+        });
+    }
+    let pool = hands.build().unwrap();
+    let running: Vec<AtomicU64> = dirs.iter().map(|_| AtomicU64::new(0)).collect();
+    let done: Vec<AtomicBool> = dirs.iter().map(|_| AtomicBool::new(false)).collect();
+    // El de antes sigue a la vista hasta tener el nuevo entero.
+    let had: Vec<bool> = dirs.iter().map(|r| r.size.is_some()).collect();
+    let scale = Scale { stop, known, files: AtomicUsize::new(0), closed: AtomicUsize::new(0) };
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let mut sent: Vec<Option<u64>> = dirs.iter().map(|r| r.size).collect();
+    let mut flush = |dirs: &mut [Row]| {
+        let mut changed = Vec::new();
+        for (i, row) in dirs.iter_mut().enumerate() {
+            let val = running[i].load(Relaxed);
+            if (done[i].load(Relaxed) || val > 0 && !had[i]) && sent[i] != Some(val) {
+                row.size = Some(val);
+                sent[i] = Some(val);
+                changed.push(row.clone());
+            }
+        }
+        if !changed.is_empty() && !stop.load(Relaxed) {
+            tell(&changed);
+        }
+    };
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            pool.install(|| {
+                pending.par_iter().filter(|(_, path)| !fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink())).for_each(|(i, path)| {
+                    let total = scale.weigh(path, &running[*i]);
+                    if !stop.load(Relaxed) {
+                        known.lock().unwrap().insert(plain(path).to_lowercase(), Weighed::now(total));
+                        done[*i].store(true, Relaxed);
+                    }
+                });
+            });
+            drop(done_tx);
+        });
+        while matches!(done_rx.recv_timeout(Duration::from_millis(250)), Err(mpsc::RecvTimeoutError::Timeout)) {
+            if stop.load(Relaxed) {
+                return;
+            }
+            flush(dirs);
+        }
+    });
+    if !stop.load(Relaxed) {
+        flush(dirs);
+        if let Some(memory) = memory {
+            write_down(known, memory);
+        }
+    }
 }
 
 struct Candidate {
@@ -210,10 +348,24 @@ fn print_of(path: &Path, whole: bool, stop: &AtomicBool, read: &AtomicU64) -> Op
 
 /// Separa cada grupo por lo que diga `key` y se queda con los que siguen acompañados.
 fn split<K: std::hash::Hash + Eq + Send>(groups: Vec<Vec<Candidate>>, key: impl Fn(&Candidate) -> Option<K> + Sync) -> Vec<Vec<Candidate>> {
+    split_known(groups, |_, _, c| key(c))
+}
+
+/// Lo mismo leyendo los archivos en el orden en que están en el disco: el cabezal no va y viene.
+fn split_in_order<K: std::hash::Hash + Eq + Send + Copy + Sync>(groups: Vec<Vec<Candidate>>, key: impl Fn(&Candidate) -> Option<K>) -> Vec<Vec<Candidate>> {
+    let mut order: Vec<(usize, usize)> = groups.iter().enumerate().flat_map(|(g, all)| (0..all.len()).map(move |i| (g, i))).collect();
+    order.sort_by_cached_key(|(g, i)| place(&groups[*g][*i].path));
+    let mut keys: Vec<Vec<Option<K>>> = groups.iter().map(|g| vec![None; g.len()]).collect();
+    order.into_iter().for_each(|(g, i)| keys[g][i] = key(&groups[g][i]));
+    split_known(groups, |g, i, _| keys[g][i])
+}
+
+fn split_known<K: std::hash::Hash + Eq + Send>(groups: Vec<Vec<Candidate>>, key: impl Fn(usize, usize, &Candidate) -> Option<K> + Sync) -> Vec<Vec<Candidate>> {
     groups
         .into_par_iter()
-        .flat_map_iter(|group| {
-            let keys: Vec<_> = group.par_iter().map(&key).collect();
+        .enumerate()
+        .flat_map_iter(|(g, group)| {
+            let keys: Vec<_> = group.par_iter().enumerate().map(|(i, c)| key(g, i, c)).collect();
             let mut parts: HashMap<K, Vec<Candidate>> = HashMap::new();
             for (key, one) in keys.into_iter().zip(group) {
                 if let Some(key) = key {
@@ -241,11 +393,14 @@ pub fn twins(folder: &str, hidden: bool, stop: &AtomicBool, mut tell: impl FnMut
                 avoid.retain(|a| !inside.starts_with(&format!("{a}\\")));
                 gather(&root, hidden, &avoid, stop, &seen, &found);
                 let groups = split(vec![found.into_inner().unwrap()], |c| Some(c.size));
-                let groups = split(groups, |c| print_of(&c.path, false, stop, &AtomicU64::new(0)));
+                let solid = disk_of(&root).solid;
+                let first = |c: &Candidate| print_of(&c.path, false, stop, &AtomicU64::new(0));
+                let groups = if solid { split(groups, first) } else { split_in_order(groups, first) };
                 goal.store(groups.iter().flatten().map(|c| c.size).sum::<u64>().max(1), Relaxed);
                 // Si cabe entero en el primer trozo, ya se ha visto todo.
                 let (small, big): (Vec<_>, Vec<_>) = groups.into_iter().partition(|g| g[0].size <= FIRST_PIECE as u64);
-                let mut groups = split(big, |c| print_of(&c.path, true, stop, &read));
+                let whole = |c: &Candidate| print_of(&c.path, true, stop, &read);
+                let mut groups = if solid { split(big, whole) } else { split_in_order(big, whole) };
                 groups.extend(small);
                 // Dos nombres del mismo archivo no gastan el doble.
                 groups.iter_mut().for_each(|g| {
@@ -273,7 +428,7 @@ pub fn twins(folder: &str, hidden: bool, stop: &AtomicBool, mut tell: impl FnMut
     }
     let mut groups = groups;
     let spare = |g: &Vec<Candidate>| g[0].size * (g.len() as u64 - 1);
-    groups.sort_by_key(|g| std::cmp::Reverse(spare(g)));
+    groups.sort_by_key(|g| Reverse(spare(g)));
     let total: u64 = groups.iter().map(spare).sum();
     let count = groups.len();
     let mut rows = Vec::new();
@@ -305,6 +460,31 @@ pub fn twins(folder: &str, hidden: bool, stop: &AtomicBool, mut tell: impl FnMut
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn yesterdays_sizes_are_shown_and_measured_again() {
+        let root = std::env::temp_dir().join(format!("rastro-ayer-{}", std::process::id()));
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::write(root.join(r"a\uno.bin"), vec![1; 5000]).unwrap();
+        let path = root.join("a").to_string_lossy().to_lowercase();
+        let (known, file, stop) = (Known::default(), root.join("t.txt"), AtomicBool::new(false));
+        known.lock().unwrap().insert(path.clone(), Weighed::now(77));
+        write_down(&known, &file);
+        let known = Known::default();
+        remember(&known, &file);
+        assert!(known.lock().unwrap()[&path].size == 77 && !known.lock().unwrap()[&path].fresh());
+
+        let read = || crate::folder::read(&root.to_string_lossy(), true).unwrap().into_iter().filter(|r| r.dir).collect::<Vec<_>>();
+        let mut told = Vec::new();
+        folder_sizes(&mut read(), &known, None, &stop, |rows| told.push(rows[0].size.unwrap()));
+        assert_eq!(told, [77, 5000]);
+        // Recién medida: no se vuelve a mirar.
+        fs::write(root.join(r"a\dos.bin"), vec![1; 10]).unwrap();
+        told.clear();
+        folder_sizes(&mut read(), &known, None, &stop, |rows| told.push(rows[0].size.unwrap()));
+        assert_eq!(told, [5000]);
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn weighs_folders_and_finds_twins() {

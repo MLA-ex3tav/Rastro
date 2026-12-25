@@ -17,9 +17,10 @@ todos los discos NTFS; tampoco salen de tu equipo.
   (`HKCU\Software\Rastro`). Recordar las pestañas se puede apagar en «Ajustes».
 - **Copias y traslados**, con las rutas de los archivos, en `%LOCALAPPDATA%\Rastro\Copias`, para poder seguirlos o
   deshacerlos.
+- **Lo que ocupan tus carpetas**, con sus rutas, en `%LOCALAPPDATA%\Rastro\Tamaños.txt`, para enseñarlo sin esperar.
 - **La lista de lo que no se pudo copiar**, si pides verla, en la carpeta temporal de Windows.
 
-Al desinstalar se borran los ajustes, el registro de copias y esa lista. En versiones anteriores a la 0.4.2, el registro y la
+Al desinstalar se borran los ajustes, el registro de copias, los tamaños y esa lista. En versiones anteriores a la 0.4.2, el registro y la
 lista pueden quedar: puedes borrarlos a mano.
 
 ## Conexión a Internet

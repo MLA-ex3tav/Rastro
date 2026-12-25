@@ -317,7 +317,28 @@ impl Work {
                 Face { title, detail, bar: None, buttons }
             }
             Phase::Halted(reason) => Face { title, detail: reason, bar: Some((part, true)), buttons: vec![(Act::Retry, t!("Reintentar", "Try again"))] },
-            Phase::Copying if job.paused() => Face { title, detail: tf!("En pausa · {percent}", "Paused · {percent}", percent = percent), bar: Some((part, true)), buttons: vec![(Act::Go, t!("Reanudar", "Resume"))] },
+            Phase::Copying if job.paused() => {
+                let detail = if job.counting.load(Relaxed) {
+                    t!("En pausa", "Paused").into()
+                } else {
+                    tf!("En pausa · {percent}", "Paused · {percent}", percent = percent)
+                };
+                Face { title, detail, bar: Some((if job.counting.load(Relaxed) { 0.0 } else { part }, true)), buttons: vec![(Act::Go, t!("Reanudar", "Resume"))] }
+            }
+            Phase::Copying if job.counting.load(Relaxed) => {
+                let samples = self.samples.borrow();
+                let mut detail = String::from(t!("Contando y copiando…", "Counting and copying…"));
+                if let (Some(first), Some(last)) = (samples.front(), samples.back())
+                    && last.0 - first.0 >= Duration::from_secs(1)
+                {
+                    let speed = (last.1.saturating_sub(first.1)) as f64 / (last.0 - first.0).as_secs_f64();
+                    detail += &format!(" · {}/s", short_size(speed as u64));
+                }
+                if done > 0 {
+                    detail += &tf!(" · {done} archivos", " · {done} files", done = thousands(done));
+                }
+                Face { title, detail, bar: Some((0.0, false)), buttons: vec![(Act::Pause, t!("Pausar", "Pause"))] }
+            }
             Phase::Copying => {
                 let samples = self.samples.borrow();
                 let mut detail = percent;

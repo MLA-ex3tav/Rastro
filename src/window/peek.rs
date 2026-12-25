@@ -34,6 +34,13 @@ impl Ui {
     pub fn peek(&self) {
         let opened = self.auto.borrow().clone();
         if let Some(place) = opened {
+            // Con algo puesto, el panel sigue al ir a otra carpeta; al elegir allí un archivo, pasa a ser de esa.
+            if self.preview.plays() {
+                if place != self.now() && self.chosen_file().is_some() {
+                    *self.auto.borrow_mut() = Some(self.now());
+                }
+                return;
+            }
             if place != self.now() || self.selected().is_empty() {
                 self.auto.take();
                 self.layout();

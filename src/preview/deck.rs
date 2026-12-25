@@ -5,6 +5,8 @@ use crate::settings;
 
 /// Alto de los mandos.
 pub const DECK: i32 = 78;
+/// Alto de la franja de arriba, donde está la X.
+pub const HEAD: i32 = 40;
 const TIMER: usize = 1;
 const RATES: [f32; 5] = [1.0, 1.25, 1.5, 2.0, 0.5];
 const BACK: f64 = 10.0;
@@ -22,6 +24,7 @@ pub enum Part {
     Speed,
     Repeat,
     Large,
+    Close,
 }
 use Part::*;
 
@@ -46,6 +49,8 @@ pub struct Deck {
     glyphs: Cell<HFONT>,
     /// Para el de reproducir, que va sin fondo y más grande.
     large: Cell<HFONT>,
+    /// Para la X.
+    small: Cell<HFONT>,
 }
 
 impl Deck {
@@ -64,6 +69,7 @@ impl Deck {
             last: Cell::default(),
             glyphs: Cell::new(null_mut()),
             large: Cell::new(null_mut()),
+            small: Cell::new(null_mut()),
         }
     }
 }
@@ -78,7 +84,9 @@ fn places(area: &RECT, px: impl Fn(i32) -> i32) -> Vec<(Part, RECT)> {
     let (middle, small, big) = (area.right / 2, px(32), px(36));
     let play = square(middle - big / 2, big);
     let speaker = square(px(10), small);
-    let mut out = vec![(Line, line), (Play, play), (Speaker, speaker)];
+    // Arriba a la derecha, fuera de la imagen: el vídeo la taparía.
+    let close = RECT { left: area.right - px(6) - small, top: px(4), right: area.right - px(6), bottom: px(4) + small };
+    let mut out = vec![(Line, line), (Play, play), (Speaker, speaker), (Close, close)];
     let (back, forward) = (square(play.left - px(8) - small, small), square(play.right + px(8), small));
     let (mut left, mut right) = (play.left, play.right);
     if back.left > speaker.right + px(4) {
@@ -137,7 +145,7 @@ impl View {
     }
 
     pub fn deck_look(&self) {
-        for (font, height) in [(&self.deck.glyphs, 16), (&self.deck.large, 26)] {
+        for (font, height) in [(&self.deck.glyphs, 16), (&self.deck.large, 26), (&self.deck.small, 11)] {
             let new = style::font(self.window, self.px(height), &["Segoe Fluent Icons", "Segoe MDL2 Assets"]);
             unsafe { DeleteObject(font.replace(new)) };
         }
@@ -152,6 +160,18 @@ impl View {
     /// Repinta solo los mandos: la imagen de encima no cambia.
     fn repaint_deck(&self) {
         self.repaint_from(self.area().bottom - self.px(DECK));
+    }
+
+    /// Lo que cambia al pasar por un mando o pulsarlo. La X va aparte: está en la otra punta.
+    fn repaint_parts(&self, parts: [Option<Part>; 2]) {
+        self.repaint_deck();
+        if parts.contains(&Some(Close)) {
+            let area = RECT { bottom: self.px(HEAD), ..self.area() };
+            unsafe {
+                InvalidateRect(self.window, &area, 0);
+                UpdateWindow(self.window);
+            }
+        }
     }
 
     /// Por dónde va y cuánto dura, contando a dónde se ha pedido ir.
@@ -190,6 +210,7 @@ impl View {
                 self.deck.going.set(false);
                 self.tune();
                 self.holds.store(true, Ordering::SeqCst);
+                self.plays.store(true, Ordering::SeqCst);
                 unsafe { SetTimer(self.window, TIMER, 100, None) };
                 self.layout();
             }
@@ -272,6 +293,12 @@ impl View {
                 unsafe { PostMessageW(self.parent, WM_VIEW, 1, 0) };
                 return;
             }
+            Close => {
+                self.deck.hot.set(None);
+                self.deck.down.set(None);
+                unsafe { PostMessageW(self.parent, WM_VIEW, 2, 0) };
+                return;
+            }
             Line | Level => return,
         }
     }
@@ -287,7 +314,7 @@ impl View {
         }
         if part != Picture {
             self.deck.down.set(Some(part));
-            self.repaint_deck();
+            self.repaint_parts([Some(part), None]);
         }
         self.act(part);
     }
@@ -318,23 +345,26 @@ impl View {
             return self.deck_drag(x);
         }
         let part = Some(self.part_at(x, y)).filter(|p| *p != Picture);
-        if self.deck.hot.replace(part) != part {
-            self.repaint_deck();
+        let before = self.deck.hot.replace(part);
+        if before != part {
+            self.repaint_parts([before, part]);
             let mut track = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.window, dwHoverTime: 0 };
             unsafe { TrackMouseEvent(&mut track) };
         }
     }
 
     pub fn deck_up(&self) {
-        if self.deck.down.take().is_some() {
-            self.repaint_deck();
+        let down = self.deck.down.take();
+        if down.is_some() {
+            self.repaint_parts([down, None]);
         }
     }
 
     pub fn deck_leave(&self) {
         self.deck_up();
-        if self.deck.hot.take().is_some() {
-            self.repaint_deck();
+        let hot = self.deck.hot.take();
+        if hot.is_some() {
+            self.repaint_parts([hot, None]);
         }
     }
 
@@ -426,6 +456,7 @@ impl View {
             Repeat if deck.repeat.get() => t!("No repetir", "Don't repeat").into(),
             Repeat => t!("Repetir", "Repeat").into(),
             Large => t!("Ver en grande o en el panel (F)", "Large view or panel (F)").into(),
+            Close => t!("Cerrar el reproductor", "Close the player").into(),
         })
     }
 
@@ -477,6 +508,7 @@ impl View {
                 Speaker => "\u{E995}",
                 Repeat => "\u{E8EE}",
                 Large => "\u{E740}",
+                Close => "\u{E8BB}",
                 Speed | Picture => "",
             };
             if hot {
@@ -492,7 +524,7 @@ impl View {
             if part == Speed {
                 draw(dc, self.font.get(), color, &speed(RATES[deck.rate.get()]), area, DT_CENTER);
             } else {
-                draw(dc, deck.glyphs.get(), color, glyph, area, DT_CENTER);
+                draw(dc, if part == Close { deck.small.get() } else { deck.glyphs.get() }, color, glyph, area, DT_CENTER);
             }
         }
     }
@@ -520,7 +552,7 @@ mod tests {
             }
         }
         let wide = places(&RECT { left: 0, top: 0, right: 420, bottom: 500 }, |units| units);
-        assert_eq!(wide.len(), 9);
+        assert_eq!(wide.len(), 10);
     }
 
     #[test]

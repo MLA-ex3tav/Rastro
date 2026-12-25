@@ -37,7 +37,7 @@ use crate::{
     folder::wide,
     shell,
     style::text_of,
-    copier, copy,
+    copier, copy, measure,
     window::{CLASS, known_folder},
 };
 
@@ -441,6 +441,7 @@ pub fn uninstall() {
     if let Some(folder) = copy::jobs_folder() {
         copy::pending(&folder).iter().for_each(|order| order.abandon(&folder));
         copy::forget_all(&folder);
+        let _ = measure::memory().map(fs::remove_file);
         let _ = folder.parent().map(fs::remove_dir);
     }
     for list in [copier::FAILED_LISTS.0, copier::FAILED_LISTS.1] {

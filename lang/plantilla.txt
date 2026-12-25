@@ -205,6 +205,10 @@ tr:
 en: Close
 tr:
 
+# es: Cerrar el reproductor
+en: Close the player
+tr:
+
 # es: Comparando el contenido… {percent} %
 en: Comparing contents… {percent}%
 tr:
@@ -343,6 +347,10 @@ tr:
 
 # es: No se pudo desmontar la imagen: cierra los archivos abiertos desde ella
 en: Couldn't unmount the image: close any files opened from it
+tr:
+
+# es: Contando y copiando…
+en: Counting and copying…
 tr:
 
 # es: Crear imagen ISO
@@ -971,6 +979,10 @@ tr:
 
 # es: Pausar (Espacio)
 en: Pause (Space)
+tr:
+
+# es: En pausa
+en: Paused
 tr:
 
 # es: En pausa · {percent}

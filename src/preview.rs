@@ -55,7 +55,7 @@ use crate::{
 
 mod deck;
 
-/// Aviso a la ventana principal: 0 cerrar la vista grande, 1 cambiar entre panel y vista grande.
+/// Aviso a la ventana principal: 0 cerrar la vista grande, 1 cambiar entre panel y vista grande, 2 cerrar el reproductor.
 pub const WM_VIEW: u32 = WM_APP + 3;
 const WM_COMMANDS: u32 = WM_APP;
 const WM_FIT: u32 = WM_APP + 1;
@@ -134,12 +134,14 @@ pub struct Preview {
     send: Sender<Command>,
     /// Un visor tiene abierto el archivo: hay que soltarlo antes de borrarlo o moverlo.
     pub holds: Arc<AtomicBool>,
+    /// Hay un vídeo o una canción puestos, aunque estén en pausa.
+    plays: Arc<AtomicBool>,
 }
 
 impl Preview {
     pub fn new() -> Preview {
         let (send, commands) = channel();
-        Preview { window: Cell::new(null_mut()), waiting: Cell::new(Some(commands)), send, holds: Arc::default() }
+        Preview { window: Cell::new(null_mut()), waiting: Cell::new(Some(commands)), send, holds: Arc::default(), plays: Arc::default() }
     }
 
     /// Nula hasta que arranca.
@@ -151,8 +153,8 @@ impl Preview {
     pub fn start(&self, parent: HWND, theme: Theme, dpi: u32) -> bool {
         let Some(commands) = self.waiting.take() else { return false };
         let (ready, window) = channel();
-        let (parent, again, held) = (parent as isize, self.send.clone(), self.holds.clone());
-        thread::spawn(move || run(parent, theme, dpi, again, commands, held, ready));
+        let (parent, again, held, plays) = (parent as isize, self.send.clone(), self.holds.clone(), self.plays.clone());
+        thread::spawn(move || run(parent, theme, dpi, again, commands, [held, plays], ready));
         // Crear una ventana hija avisa a la madre: hay que atenderla mientras se espera.
         let window = loop {
             match window.recv_timeout(Duration::from_millis(1)) {
@@ -179,11 +181,18 @@ impl Preview {
         }
     }
 
+    pub fn plays(&self) -> bool {
+        self.plays.load(Ordering::SeqCst)
+    }
+
     pub fn show(&self, row: Row, next: Option<Row>) {
+        // Desde ya: el vídeo se va, aunque siga hasta que llegue lo nuevo.
+        self.plays.store(false, Ordering::SeqCst);
         self.tell(Command::Show(Box::new(row), next.map(Box::new)));
     }
 
     pub fn clear(&self, note: &'static str) {
+        self.plays.store(false, Ordering::SeqCst);
         self.tell(Command::Clear(note));
     }
 
@@ -201,6 +210,7 @@ struct View {
     loader: Sender<Job>,
     again: Sender<Command>,
     holds: Arc<AtomicBool>,
+    plays: Arc<AtomicBool>,
     content: RefCell<Content>,
     name: RefCell<String>,
     path: RefCell<String>,
@@ -222,7 +232,7 @@ struct View {
 
 thread_local!(static VIEW: OnceCell<&'static View> = const { OnceCell::new() });
 
-fn run(parent: isize, theme: Theme, dpi: u32, send: Sender<Command>, commands: Receiver<Command>, holds: Arc<AtomicBool>, ready: Sender<isize>) {
+fn run(parent: isize, theme: Theme, dpi: u32, send: Sender<Command>, commands: Receiver<Command>, [holds, plays]: [Arc<AtomicBool>; 2], ready: Sender<isize>) {
     shell::start();
     unsafe {
         BufferedPaintInit();
@@ -253,6 +263,7 @@ fn run(parent: isize, theme: Theme, dpi: u32, send: Sender<Command>, commands: R
             loader,
             again: send,
             holds,
+            plays,
             content: RefCell::new(Content::Empty),
             name: RefCell::default(),
             path: RefCell::default(),
@@ -570,9 +581,10 @@ impl View {
         }
         if let Content::Media(_, Some(player)) = &*self.content.borrow() {
             // Con la forma justa del vídeo: al cambiar de tamaño, Windows estira lo que haya hasta llenar el hueco.
-            let (room, tall) = ((w - gap).max(1) as f64, (h - self.px(deck::DECK)).max(1) as f64);
+            let head = self.px(deck::HEAD);
+            let (room, tall) = ((w - gap).max(1) as f64, (area.bottom - head - self.px(deck::DECK)).max(1) as f64);
             let (wide, high) = player.shape().map_or((room, tall), |(x, y)| { let scale = (room / x).min(tall / y); (x * scale, y * scale) });
-            let (left, top) = (gap + ((room - wide) / 2.0) as i32, gap + ((tall - high) / 2.0) as i32);
+            let (left, top) = (gap + ((room - wide) / 2.0) as i32, head + ((tall - high) / 2.0) as i32);
             unsafe { SetWindowPos(self.host, null_mut(), left, top, wide as i32, high as i32, SWP_NOZORDER | SWP_NOACTIVATE) };
             player.refresh();
         }
@@ -597,6 +609,7 @@ impl View {
         if player.is_some() {
             drop(player);
             self.holds.store(false, Ordering::SeqCst);
+            self.plays.store(false, Ordering::SeqCst);
             unsafe {
                 KillTimer(self.window, 1);
                 ShowWindow(self.host, SW_HIDE);
@@ -610,6 +623,7 @@ impl View {
             let _ = unsafe { handler.Unload() };
         }
         self.holds.store(false, Ordering::SeqCst);
+        self.plays.store(false, Ordering::SeqCst);
         unsafe { KillTimer(self.window, 1) };
         self.deck_reset();
         self.zoom.set(1.0);
@@ -943,9 +957,9 @@ impl View {
             }
             Content::Media(picture, _) => {
                 if let Some(picture) = picture {
-                    let (w, h) = ((area.right - self.px(20)).max(1) as f64, (area.bottom - self.px(deck::DECK + 10)).max(1) as f64);
+                    let (w, h) = ((area.right - self.px(20)).max(1) as f64, (area.bottom - self.px(deck::DECK + deck::HEAD)).max(1) as f64);
                     let scale = (w / picture.width as f64).min(h / picture.height as f64).min(1.0);
-                    let (left, top) = ((area.right as f64 - picture.width as f64 * scale) / 2.0, self.px(10) as f64 + (h - picture.height as f64 * scale) / 2.0);
+                    let (left, top) = ((area.right as f64 - picture.width as f64 * scale) / 2.0, self.px(deck::HEAD) as f64 + (h - picture.height as f64 * scale) / 2.0);
                     picture.stretch(dc, left, top, scale);
                 }
                 self.paint_deck(dc);

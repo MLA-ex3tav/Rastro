@@ -274,6 +274,15 @@ enum Edge {
 /// Ruta, fecha y tamaño: si algo cambia, se vuelve a leer.
 type Viewed = (String, Option<u64>, Option<u64>);
 
+/// Lo que tarda un visor en soltar su archivo.
+const LET_GO: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Una ruta es una de esas, o está dentro de una.
+fn within(path: &str, folders: &[String]) -> bool {
+    let path = path.to_lowercase();
+    folders.iter().any(|f| path.strip_prefix(f.to_lowercase().trim_end_matches('\\')).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\')))
+}
+
 /// Una lista de archivos con todo lo suyo. Hay dos: la segunda solo se ve al partir la ventana.
 struct Pane {
     list: HWND,
@@ -298,6 +307,8 @@ struct Pane {
     watch: RefCell<Option<Watch>>,
     watched: Cell<u64>,
     next_watch: RefCell<Option<Watch>>,
+    /// Medición en segundo plano del tamaño de las carpetas visibles.
+    size_watch: RefCell<Option<Watch>>,
 }
 
 const SORTS: [(Key, bool); KINDS] = [(Key::Name, false), (Key::Relevance, false), (Key::Name, false), (Key::Weight, true), (Key::Group, false)];
@@ -324,6 +335,7 @@ impl Pane {
             watch: RefCell::default(),
             watched: Cell::new(0),
             next_watch: RefCell::default(),
+            size_watch: RefCell::default(),
         }
     }
 }
@@ -804,6 +816,7 @@ impl Ui {
         self.watched.set(0);
         self.watch.take();
         self.next_watch.take();
+        self.size_watch.take();
         self.heading.take();
         self.loading.set(false);
         self.dirty.set(false);
@@ -1830,9 +1843,17 @@ impl Ui {
             *self.watch.borrow_mut() = self.next_watch.take();
             self.watched.set(turn);
         }
+        self.size_watch.take();
+        let pending_dirs: Vec<Row> = match &place {
+            Place::Folder(p) if !p.starts_with(r"\\") => rows.iter().filter(|r| r.dir).cloned().collect(),
+            _ => Vec::new(),
+        };
         let count = rows.len();
         *self.rows.borrow_mut() = rows;
         self.total.set(total);
+        if !pending_dirs.is_empty() {
+            *self.size_watch.borrow_mut() = Some(self.app.folder_sizes(turn, pending_dirs));
+        }
         unsafe {
             if !same {
                 self.set_columns(kind);
@@ -2212,8 +2233,10 @@ impl Ui {
             }
             DELETE | DELETE_FOREVER => {
                 // Las rutas se fijan ahora, aunque haya que esperar a que el visor suelte el archivo.
-                *self.deleting.borrow_mut() = Some((self.chosen_paths(), command == DELETE_FOREVER));
-                if self.release_viewed() {
+                let paths = self.chosen_paths();
+                let held = self.release_for(&paths);
+                *self.deleting.borrow_mut() = Some((paths, command == DELETE_FOREVER));
+                if held {
                     unsafe { SetTimer(self.window, TIMER_DELETE, 300, None) };
                 } else {
                     self.delete_now();
@@ -2300,9 +2323,16 @@ impl Ui {
                 if let [path] = self.chosen_paths().as_slice() {
                     let (app, path) = (self.app, path.clone());
                     self.say(t!("Desmontando imagen…", "Unmounting image…"));
-                    thread::spawn(move || match mount::unmount(&path) {
-                        Ok(()) => app.send(Event::Mounted { drive: None, note: t!("Imagen desmontada", "Image unmounted").into() }),
-                        Err(problem) => app.send(Event::Opened { problem: Some(problem) }),
+                    // El vídeo que se ve puede ser de dentro de la imagen.
+                    let held = self.release_viewed();
+                    thread::spawn(move || {
+                        if held {
+                            thread::sleep(LET_GO);
+                        }
+                        match mount::unmount(&path) {
+                            Ok(()) => app.send(Event::Mounted { drive: None, note: t!("Imagen desmontada", "Image unmounted").into() }),
+                            Err(problem) => app.send(Event::Opened { problem: Some(problem) }),
+                        }
                     });
                 }
             }
@@ -2398,20 +2428,26 @@ impl Ui {
     fn transfer(&self, folder: String, paths: Vec<String>, cut: bool, then: impl FnOnce() + Send + 'static) {
         let (app, window, fast) = (self.app, self.window as isize, settings::fast_copy());
         let what = if cut { t!("mover", "move") } else { t!("copiar", "copy") };
+        let held = cut && self.release_for(&paths);
         // Fuera de la ventana: el disco puede estar dormido.
-        undo::apart(move || match if fast { copier::take(&folder, &paths, cut) } else { Ok(None) } {
-            Ok(Some(id)) => {
-                then();
-                app.send(Event::Did(Some(Undo { what, deed: Deed::Job(id) })));
+        undo::apart(move || {
+            if held {
+                thread::sleep(LET_GO);
             }
-            Ok(None) => {
-                let (done, steps) = undo::transfer(window, &folder, &paths, cut);
-                if done {
+            match if fast { copier::take(&folder, &paths, cut) } else { Ok(None) } {
+                Ok(Some(id)) => {
                     then();
+                    app.send(Event::Did(Some(Undo { what, deed: Deed::Job(id) })));
                 }
-                app.send(Event::Did(Undo::of(what, steps)));
+                Ok(None) => {
+                    let (done, steps) = undo::transfer(window, &folder, &paths, cut);
+                    if done {
+                        then();
+                    }
+                    app.send(Event::Did(Undo::of(what, steps)));
+                }
+                Err(problem) => app.send(Event::Opened { problem: Some(problem) }),
             }
-            Err(problem) => app.send(Event::Opened { problem: Some(problem) }),
         });
     }
 
@@ -2431,8 +2467,7 @@ impl Ui {
         self.say(&tf!("Deshaciendo {what}…", "Undoing {what}…", what = what));
         undo::apart(move || {
             if held {
-                // Que el visor suelte el archivo.
-                thread::sleep(std::time::Duration::from_millis(300));
+                thread::sleep(LET_GO);
             }
             let nothing = || tf!("No se puede deshacer {what}: ya no está donde se dejó", "Can't undo {what}: it's no longer where it was left", what = what);
             let steps = match &deed {
@@ -2526,7 +2561,7 @@ impl Ui {
 
     fn rename_many(&self) {
         let rows = self.chosen();
-        self.release_viewed();
+        self.release_for(&rows.iter().map(Row::path).collect::<Vec<_>>());
         if rows.iter().any(|r| r.folder.is_empty()) || rows.is_empty() {
             return;
         }
@@ -2544,6 +2579,16 @@ impl Ui {
         undo::apart(move || app.send(Event::Did(Undo::of(t!("eliminar", "delete"), undo::recycle(window, &paths).1))));
     }
 
+    /// El archivo que se está viendo es uno de esos, o está dentro de uno.
+    fn viewed_in(&self, paths: &[String]) -> bool {
+        self.viewed.borrow().as_ref().is_some_and(|v| within(&v.0, paths))
+    }
+
+    /// Suelta el archivo si un visor lo tiene abierto y se va a tocar. Lo que suena sigue si lo que se toca es otra cosa.
+    fn release_for(&self, paths: &[String]) -> bool {
+        (!self.preview.plays() || self.viewed_in(paths)) && self.release_viewed()
+    }
+
     /// Suelta el archivo si un visor lo tiene abierto. Devuelve si hay que darle un momento.
     fn release_viewed(&self) -> bool {
         let held = self.preview.holds.load(std::sync::atomic::Ordering::SeqCst);
@@ -2554,6 +2599,28 @@ impl Ui {
         held
     }
 
+    /// El único elegido, si es un archivo.
+    fn chosen_file(&self) -> Option<Row> {
+        match self.selected().as_slice() {
+            [one] => self.rows.borrow().get(*one).filter(|r| !r.dir).cloned(),
+            _ => None,
+        }
+    }
+
+    /// La X del reproductor: se para y se recoge. El panel que se dejó abierto a propósito se queda.
+    fn close_player(&self) {
+        // Si siguiera elegido, volvería a salir solo; así basta con elegirlo otra vez.
+        if self.chosen_file().is_some() {
+            self.set_state(usize::MAX, 0, LVIS_SELECTED);
+        }
+        self.preview.clear("");
+        *self.viewed.borrow_mut() = None;
+        self.large.set(false);
+        self.auto.take();
+        self.layout();
+        self.view_chosen();
+    }
+
     /// Lleva a la vista previa lo elegido, si está abierta y ha cambiado.
     fn view_chosen(&self) {
         if self.editing() || self.deleting.borrow().is_some() || self.sweeping() {
@@ -2561,6 +2628,10 @@ impl Ui {
         }
         self.peek();
         if !(self.panel_open() || self.large.get()) {
+            return;
+        }
+        // Lo que está puesto sigue hasta que se elija otro archivo: ni otra carpeta ni quedarse sin nada elegido lo quitan.
+        if self.preview.plays() && self.chosen_file().is_none_or(|r| self.viewed.borrow().as_ref().is_some_and(|v| v.0 == r.path())) {
             return;
         }
         let row = match self.selected().as_slice() {
@@ -2591,7 +2662,7 @@ impl Ui {
     }
 
     fn show_large(&self, on: bool) {
-        if on && self.selected().len() != 1 {
+        if on && !self.preview.plays() && self.selected().len() != 1 {
             let Some(row) = self.focused() else { return };
             self.pick(row);
         }
@@ -2688,7 +2759,8 @@ impl Ui {
     fn start_rename(&self) {
         let row = self.focused().filter(|i| self.selected().contains(i)).or_else(|| self.selected().first().copied());
         if let Some(row) = row {
-            self.release_viewed();
+            let path = self.rows.borrow().get(row).map(Row::path);
+            self.release_for(path.as_slice());
             unsafe {
                 SetFocus(self.list);
                 SendMessageW(self.list, LVM_EDITLABELW, row, 0);
@@ -2769,8 +2841,12 @@ impl Ui {
             if rows.is_empty() {
                 return self.background_menu(point);
             }
-            self.release_viewed();
             let paths: Vec<String> = rows.iter().map(Row::path).collect();
+            // El menú sobre el vídeo que se está viendo no lo para: eliminar y cambiar el nombre ya lo sueltan. Con Mayús, elimina Windows.
+            let same = matches!(paths.as_slice(), [one] if self.viewed.borrow().as_ref().is_some_and(|v| v.0 == *one));
+            if shift || !same || !self.preview.plays() {
+                self.release_for(&paths);
+            }
             let mine: &[&str] = if self.now() == Place::Computer { &["open", OWN_VERB] } else if shift { &["rename", "open", OWN_VERB] } else { &["rename", "open", "delete", OWN_VERB] };
             let one_folder = matches!(rows.as_slice(), [one] if one.dir);
             let one_image = matches!(rows.as_slice(), [one] if !one.dir && mount::is_mountable(&one.extension()));
@@ -3235,7 +3311,7 @@ impl Ui {
             Key::Folder => row.folder.clone(),
             Key::Modified => row.modified.map(style::date).unwrap_or_default(),
             Key::Kind => self.kind(row).1,
-            Key::Size if row.label.is_empty() => row.size.map(style::kilobytes).unwrap_or_default(),
+            Key::Size if row.label.is_empty() && !row.dir => row.size.map(style::kilobytes).unwrap_or_default(),
             Key::Size => row.size.map(style::short_size).unwrap_or_default(),
             Key::Free => row.free.map(style::short_size).unwrap_or_default(),
             Key::Weight => row.size.map(style::short_size).unwrap_or_default(),
@@ -3608,7 +3684,11 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             WM_STEM => ui.select_stem(),
             WM_VIEW => {
                 SetFocus(ui.list);
-                ui.show_large(wparam == 1 && !ui.large.get());
+                if wparam == 2 {
+                    ui.close_player();
+                } else {
+                    ui.show_large(wparam == 1 && !ui.large.get());
+                }
             }
             WM_TIMER => {
                 KillTimer(window, wparam);
@@ -3950,5 +4030,12 @@ mod tests {
         assert_eq!(read_session(&write_session(&visits, 1)), (visits, 1));
         assert_eq!(read_session("basura\n1|0|9|a|b\n1|2"), (vec![visit("a", "b", false, 0)], 0));
         assert!(read_session("").0.is_empty());
+    }
+
+    #[test]
+    fn knows_what_is_inside_a_folder() {
+        let is = |folder: &str| within(r"E:\Vídeos\Uno.mp4", &[folder.to_owned()]);
+        assert!(is(r"e:\vídeos\uno.mp4") && is(r"E:\VÍDEOS") && is(r"E:\"));
+        assert!(!is(r"E:\Víd") && !is(r"E:\Vídeos\Uno.mp4.txt") && !is(r"D:\") && !within(r"E:\a", &[]));
     }
 }

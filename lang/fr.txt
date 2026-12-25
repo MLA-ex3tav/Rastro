@@ -205,6 +205,10 @@ tr: Choisir où extraire
 en: Close
 tr: Fermer
 
+# es: Cerrar el reproductor
+en: Close the player
+tr: Fermer le lecteur
+
 # es: Comparando el contenido… {percent} %
 en: Comparing contents… {percent}%
 tr: Comparaison du contenu… {percent} %
@@ -344,6 +348,10 @@ tr: Impossible de lancer la copie
 # es: No se pudo desmontar la imagen: cierra los archivos abiertos desde ella
 en: Couldn't unmount the image: close any files opened from it
 tr: Impossible de démonter l'image : fermez les fichiers ouverts depuis celle-ci
+
+# es: Contando y copiando…
+en: Counting and copying…
+tr:
 
 # es: Crear imagen ISO
 en: Create ISO image
@@ -972,6 +980,10 @@ tr: Suspendre
 # es: Pausar (Espacio)
 en: Pause (Space)
 tr: Pause (Espace)
+
+# es: En pausa
+en: Paused
+tr:
 
 # es: En pausa · {percent}
 en: Paused · {percent}
