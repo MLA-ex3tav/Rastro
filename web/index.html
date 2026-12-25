@@ -7,9 +7,9 @@
 <meta name="description" content="Explora dos carpetas a la vez, busca por nombre y revisa archivos con Espacio. Compara los tiempos de apertura con el Explorador de Windows.">
 <link rel="icon" href="logo.png">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Onest:wght@400;500;600&display=swap">
-<link rel="stylesheet" href="site.css?v=bench-1">
-<script defer src="benchmark.js"></script>
-<script defer src="site.js?v=bench-1"></script>
+<link rel="stylesheet" href="site.css?v=bench-2">
+<script defer src="benchmark.js?v=bench-2"></script>
+<script defer src="site.js?v=bench-2"></script>
 </head>
 <body>
 <header><nav class="wrap">
@@ -33,25 +33,14 @@
 <a class="preview" href="captura.png" aria-label="Ampliar captura de Rastro"><img src="captura.png" width="1164" height="631" alt="Carpeta de fotos con miniaturas y vista previa de un paisaje en Rastro"></a>
 </section>
 <section class="surface" id="pruebas"><div class="wrap block">
-<h2>¿Cuánto tarda en abrir una carpeta?</h2>
-<div id="paths" role="group" aria-label="Carpeta de prueba"></div>
-<div class="comparison">
+<h2>Tiempo de apertura</h2>
 <div id="chart">
-<div class="row"><span>Explorador</span><div class="track"><i></i></div><b></b></div>
-<div class="row"><span>Rastro <small id="tested"></small></span><div class="track"><i></i></div><b></b></div>
+<div class="row"><span>Windows</span><div class="track"><i></i></div><b></b></div>
+<div class="row"><span>Rastro <small></small></span><div class="track"><i></i></div><b></b></div>
+<div class="row"><span>Rastro <small></small></span><div class="track"><i></i></div><b></b></div>
 </div>
-<div class="result"><div aria-live="polite"><strong id="saving"></strong><small id="change"></small></div><button id="play">Reproducir en tiempo real</button></div>
-</div>
-<details><summary>Mediciones del <span id="testDate"></span> y tiempos de cada intento</summary>
-<p>Mediana de cinco aperturas por programa en el mismo equipo. Alternamos el orden y medimos desde el lanzamiento hasta el último cambio visible en la zona central de la lista, tras comprobar que se mantuvo estable durante 1,2 segundos. Esa pausa se excluye del tiempo. El porcentaje compara con la prueba anterior de Rastro. La carga del equipo y la caché pueden variar entre pruebas.</p>
-<div id="samples"></div></details>
-<noscript>Activa JavaScript para comparar las carpetas y reproducir los tiempos.</noscript>
+<noscript>Activa JavaScript para ver el gráfico.</noscript>
 </div></section>
-<section class="wrap block split">
-<h2>Buscar por nombre</h2>
-<div><div class="times"><div>Primera búsqueda<strong>≈ 5 s</strong></div><div>Con índice<strong>≈ 50 ms</strong></div></div>
-<small>Prueba anterior con Rastro 0.3.1 en el mismo PC. La primera búsqueda se midió una vez. Sin medición equivalente del Explorador.</small></div>
-</section>
 <section class="wrap block split">
 <h2>Revisa archivos sin salir de la carpeta</h2>
 <dl>

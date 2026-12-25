@@ -1,57 +1,30 @@
 const get = id => document.getElementById(id);
 const median = values => [...values].sort((a,b) => a-b)[Math.floor(values.length/2)];
-const rows = [...document.querySelectorAll('.row')];
+const mean = values => Math.round(values.reduce((a,b) => a+b,0)/values.length);
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
-const scale = Math.max(...benchmark.runs.flatMap(([,a,b]) => [median(a),median(b)]));
-get('tested').textContent = 'v' + benchmark.version;
-get('testDate').textContent = new Intl.DateTimeFormat('es-CL', {dateStyle:'long'})
-  .format(new Date(benchmark.date + 'T12:00:00'));
-let selected = 1;
 
-function show(index, replay = false) {
-  selected = index;
-  const [path, explorer, rastro] = benchmark.runs[index];
-  const times = [median(explorer),median(rastro)];
-  Array.from(get('paths').children).forEach((button,i) => {
-    button.setAttribute('aria-pressed', String(i === index));
-  });
-  rows.forEach((row,i) => {
-    const bar = row.querySelector('i');
-    bar.getAnimations().forEach(animation => animation.cancel());
-    const end = 'scaleX(' + times[i]/scale + ')';
-    const start = replay ? 'scaleX(0)' : bar.style.transform;
-    bar.style.transform = end;
-    row.querySelector('b').textContent = times[i] + ' ms';
-    if (start && (replay || !reduced.matches)) {
-      bar.animate([{transform:start},{transform:end}], {
-        duration:replay ? times[i] : 240, easing:replay ? 'linear' : 'ease-out'
-      });
-    }
-  });
-  const diff = times[0] - times[1];
-  get('saving').textContent = diff === 0 ? 'Mismo tiempo de apertura'
-    : Math.abs(diff) + ' ms ' + (diff > 0 ? 'menos' : 'más') + ' con Rastro';
-  const prior = benchmark.previous;
-  const old = prior?.times[path];
-  let trend = '';
-  if (old > 0) {
-    const delta = times[1] - old;
-    const percent = (Math.abs(delta) * 100 / old).toLocaleString('es-CL', {maximumFractionDigits: 1});
-    const comparison = delta === 0 ? 'Sin cambios' : percent + ' % ' + (delta < 0 ? 'menos' : 'más') + ' de espera';
-    const label = prior.version === benchmark.version ? 'la prueba anterior' : 'Rastro ' + prior.version;
-    trend = comparison + ' frente a ' + label + ' (' + old + ' ms)';
-  }
-  get('change').textContent = trend;
-  get('samples').textContent = path + ' · milisegundos\nExplorador  ' + explorer.join(' · ') + '\nRastro      ' + rastro.join(' · ');
-}
-benchmark.runs.forEach(([path],i) => {
-  const button = document.createElement('button');
-  button.textContent = path;
-  button.onclick = () => show(i);
-  get('paths').append(button);
+// Un solo tiempo por programa: la media de lo que tarda en cada prueba.
+const {runs, version, previous} = benchmark;
+const bars = [
+  ['', mean(runs.map(([,windows]) => median(windows)))],
+  [previous.version, mean(runs.map(([path]) => previous.times[path]))],
+  [version, mean(runs.map(([,,rastro]) => median(rastro)))]
+];
+const scale = Math.max(...bars.map(([,time]) => time));
+document.querySelectorAll('.row').forEach((row,i) => {
+  const [name,time] = bars[i];
+  const bar = row.querySelector('i');
+  if (name) row.querySelector('small').textContent = name;
+  row.querySelector('b').textContent = time + ' ms';
+  bar.style.transform = 'scaleX(' + time/scale + ')';
 });
-show(selected);
-get('play').onclick = () => show(selected,true);
+// Al llegar al gráfico, cada barra tarda lo mismo que lo medido.
+if (!reduced.matches) new IntersectionObserver((entries,observer) => {
+  if (!entries.some(entry => entry.isIntersecting)) return;
+  observer.disconnect();
+  document.querySelectorAll('.row i').forEach((bar,i) =>
+    bar.animate([{transform:'scaleX(0)'},{transform:bar.style.transform}], {duration:bars[i][1]}));
+}, {threshold:.6}).observe(get('chart'));
 
 document.addEventListener('keydown', event => {
   if (event.code === 'Space' && !event.repeat && !reduced.matches && event.target === document.body) {
