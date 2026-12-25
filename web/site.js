@@ -3,28 +3,45 @@ const median = values => [...values].sort((a,b) => a-b)[Math.floor(values.length
 const mean = values => Math.round(values.reduce((a,b) => a+b,0)/values.length);
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 
-// Un solo tiempo por programa: la media de lo que tarda en cada prueba.
 const {runs, version, previous} = benchmark;
-const bars = [
-  ['', mean(runs.map(([,windows]) => median(windows)))],
-  [previous.version, mean(runs.map(([path]) => previous.times[path]))],
-  [version, mean(runs.map(([,,rastro]) => median(rastro)))]
+const charts = [
+  // Un solo tiempo por programa: la media de lo que tarda en cada prueba.
+  ['Abrir una ventana', previous.version, version, [
+    mean(runs.map(([,windows]) => median(windows))),
+    mean(runs.map(([path]) => previous.times[path])),
+    mean(runs.map(([,,rastro]) => median(rastro)))
+  ]],
+  ...measured.tasks.map(([name,...samples]) => [name, measured.previous, measured.version, samples.map(median)])
 ];
-const scale = Math.max(...bars.map(([,time]) => time));
-document.querySelectorAll('.row').forEach((row,i) => {
-  const [name,time] = bars[i];
-  const bar = row.querySelector('i');
-  if (name) row.querySelector('small').textContent = name;
-  row.querySelector('b').textContent = time + ' ms';
-  bar.style.transform = 'scaleX(' + time/scale + ')';
+const human = ms => ms < 1000 ? Math.round(ms) + ' ms'
+  : (ms/1000).toLocaleString('es-CL', {minimumFractionDigits:1, maximumFractionDigits:1}) + ' s';
+const make = (tag, text = '', ...inside) => {
+  const node = document.createElement(tag);
+  node.append(text, ...inside);
+  return node;
+};
+// Al llegar a un gráfico, cada barra tarda lo mismo que lo medido.
+const watcher = new IntersectionObserver(entries => entries.filter(entry => entry.isIntersecting).forEach(({target}) => {
+  watcher.unobserve(target);
+  target.querySelectorAll('i').forEach(bar =>
+    bar.animate([{transform:'scaleX(0)'},{transform:bar.style.transform}], {duration:+bar.dataset.ms}));
+}), {threshold:.6});
+charts.forEach(([title,before,now,times]) => {
+  const chart = make('div', '', make('h3', title));
+  times.forEach((time,i) => {
+    const bar = make('i');
+    bar.dataset.ms = time;
+    bar.style.transform = 'scaleX(' + time/Math.max(...times) + ')';
+    const name = i ? make('span', 'Rastro ', make('small', i === 1 ? before : now)) : make('span', 'Windows');
+    const track = make('div', '', bar);
+    track.className = 'track';
+    const row = make('div', '', name, make('b', human(time)), track);
+    row.className = 'row';
+    chart.append(row);
+  });
+  get('charts').append(chart);
+  if (!reduced.matches) watcher.observe(chart);
 });
-// Al llegar al gráfico, cada barra tarda lo mismo que lo medido.
-if (!reduced.matches) new IntersectionObserver((entries,observer) => {
-  if (!entries.some(entry => entry.isIntersecting)) return;
-  observer.disconnect();
-  document.querySelectorAll('.row i').forEach((bar,i) =>
-    bar.animate([{transform:'scaleX(0)'},{transform:bar.style.transform}], {duration:bars[i][1]}));
-}, {threshold:.6}).observe(get('chart'));
 
 document.addEventListener('keydown', event => {
   if (event.code === 'Space' && !event.repeat && !reduced.matches && event.target === document.body) {

@@ -7,9 +7,10 @@
 <meta name="description" content="Explora dos carpetas a la vez, busca por nombre y revisa archivos con Espacio. Compara los tiempos de apertura con el Explorador de Windows.">
 <link rel="icon" href="logo.png">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Onest:wght@400;500;600&display=swap">
-<link rel="stylesheet" href="site.css?v=bench-2">
-<script defer src="benchmark.js?v=bench-2"></script>
-<script defer src="site.js?v=bench-2"></script>
+<link rel="stylesheet" href="site.css?v=bench-3">
+<script defer src="benchmark.js?v=bench-3"></script>
+<script defer src="tasks.js?v=bench-3"></script>
+<script defer src="site.js?v=bench-3"></script>
 </head>
 <body>
 <header><nav class="wrap">
@@ -33,13 +34,9 @@
 <a class="preview" href="captura.png" aria-label="Ampliar captura de Rastro"><img src="captura.png" width="1164" height="631" alt="Carpeta de fotos con miniaturas y vista previa de un paisaje en Rastro"></a>
 </section>
 <section class="surface" id="pruebas"><div class="wrap block">
-<h2>Tiempo de apertura</h2>
-<div id="chart">
-<div class="row"><span>Windows</span><div class="track"><i></i></div><b></b></div>
-<div class="row"><span>Rastro <small></small></span><div class="track"><i></i></div><b></b></div>
-<div class="row"><span>Rastro <small></small></span><div class="track"><i></i></div><b></b></div>
-</div>
-<noscript>Activa JavaScript para ver el gráfico.</noscript>
+<h2>Rastro frente a Windows</h2>
+<div id="charts"></div>
+<noscript>Activa JavaScript para ver los gráficos.</noscript>
 </div></section>
 <section class="wrap block split">
 <h2>Revisa archivos sin salir de la carpeta</h2>
