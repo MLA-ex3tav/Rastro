@@ -276,9 +276,10 @@ pub fn uninstall() {
     // Las copias a medias ya no las va a seguir nadie.
     if let Some(folder) = copy::jobs_folder() {
         copy::pending(&folder).iter().for_each(|order| order.abandon(&folder));
-        let _ = fs::remove_dir(&folder);
+        copy::forget_all(&folder);
         let _ = folder.parent().map(fs::remove_dir);
     }
+    let _ = fs::remove_file(std::env::temp_dir().join(copier::FAILED_LIST));
     for folder in [&FOLDERID_Programs, &FOLDERID_Desktop] {
         if let Some(link) = shortcut(folder) {
             let _ = fs::remove_file(link);

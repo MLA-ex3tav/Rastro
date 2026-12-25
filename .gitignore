@@ -2,3 +2,6 @@
 /perf/history.jsonl
 /perf/latest.json
 /perf/latest-report.md
+
+# Puede contener claves: no subir nunca.
+mlagit.env.json

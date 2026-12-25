@@ -38,6 +38,8 @@ use crate::{
 };
 
 pub const CLASS: &str = "RastroCopias";
+/// Donde se deja la lista de lo que no salió, en la carpeta temporal.
+pub const FAILED_LIST: &str = "Rastro - lo que no salió.txt";
 /// Hay encargos nuevos en la carpeta.
 const WM_LOOK: u32 = WM_APP;
 /// Una copia ha cambiado de estado.
@@ -536,7 +538,7 @@ impl Copier {
     /// Lo que no salió, en un texto que se abre con el programa de siempre.
     fn list(&self, job: &Job) {
         let text: String = job.failures.lock().unwrap().iter().map(|(path, reason)| format!("{path}\r\n    {reason}\r\n")).collect();
-        let path = std::env::temp_dir().join("Rastro - lo que no salió.txt");
+        let path = std::env::temp_dir().join(FAILED_LIST);
         if std::fs::write(&path, format!("\u{FEFF}{text}")).is_ok() {
             unsafe { ShellExecuteW(self.window, w!("open"), wide(&path.to_string_lossy()).as_ptr(), null(), null(), SW_SHOWNORMAL) };
         }

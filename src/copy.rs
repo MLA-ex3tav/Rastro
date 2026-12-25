@@ -290,6 +290,16 @@ pub fn trace(folder: &Path, id: &str) -> Trace {
     Trace::Done(text.lines().filter_map(step).collect())
 }
 
+/// Al desinstalar: fuera el registro de lo copiado. Solo archivos de los nuestros, y la carpeta si queda vacía.
+pub fn forget_all(folder: &Path) {
+    for file in fs::read_dir(folder).into_iter().flatten().flatten().map(|f| f.path()) {
+        if file.extension().is_some_and(|e| ["copia", "diario", "hecho", "nuevo"].iter().any(|k| e == *k)) {
+            let _ = fs::remove_file(file);
+        }
+    }
+    let _ = fs::remove_dir(folder);
+}
+
 /// Los encargos pendientes, del más antiguo al más nuevo.
 pub fn pending(folder: &Path) -> Vec<Order> {
     let mut found: Vec<PathBuf> = fs::read_dir(folder).into_iter().flatten().flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "copia")).collect();
@@ -1591,6 +1601,20 @@ mod tests {
             assert!(there("de\\c\\2.txt") && there("de\\c\\sub\\1.txt") && there("de\\c\\vacía"));
         }
         fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn forgetting_all_takes_only_our_records() {
+        let folder = std::env::temp_dir().join(format!("rastro-olvidar-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        for name in ["1.copia", "1.diario", "2.hecho", "3.nuevo", "ajeno.txt"] {
+            fs::write(folder.join(name), "x").unwrap();
+        }
+        forget_all(&folder);
+        assert_eq!(fs::read_dir(&folder).unwrap().flatten().map(|f| f.file_name()).collect::<Vec<_>>(), ["ajeno.txt"]);
+        fs::remove_file(folder.join("ajeno.txt")).unwrap();
+        forget_all(&folder);
+        assert!(!folder.exists());
     }
 
     #[test]
