@@ -45,7 +45,7 @@ jobs:
           }
           $exe = "$env:LOCALAPPDATA\Programs\Rastro\rastro.exe"
           if ((Get-Item $exe).VersionInfo.ProductVersion -notlike "$version*") { throw 'No es esa versión' }
-          winget list --id MLA-ex3tav.Rastro --accept-source-agreements --disable-interactivity || winget list Rastro
+          winget list Rastro --accept-source-agreements --disable-interactivity
           winget uninstall --manifest $dir --silent --disable-interactivity
           for ($i = 0; (Test-Path $exe) -and $i -lt 40; $i++) { Start-Sleep 1 }
           if (Test-Path $exe) { throw 'No se ha quitado' }
