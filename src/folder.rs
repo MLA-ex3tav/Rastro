@@ -31,9 +31,18 @@ pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
+/// La papelera como la llama Windows. Aquí hace de ruta: en pestañas, historial y panel lateral.
+pub const BIN: &str = "shell:RecycleBinFolder";
+
+pub fn is_bin(path: &str) -> bool {
+    path.eq_ignore_ascii_case(BIN)
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub enum Place {
     Computer,
+    /// Lo borrado, de todos los discos.
+    Bin,
     Folder(String),
     /// Resultados dentro de una carpeta; vacía significa todo el equipo.
     Search { folder: String, query: String },
@@ -53,6 +62,7 @@ impl Place {
     pub fn folder(&self) -> &str {
         match self {
             Place::Computer => "",
+            Place::Bin => BIN,
             Place::Folder(path) => path,
             Place::Search { folder, .. } => folder,
             Place::Sizes(folder) | Place::Twins(folder) => folder,
@@ -60,12 +70,17 @@ impl Place {
     }
 
     pub fn of(folder: &str) -> Place {
-        if folder.is_empty() { Place::Computer } else { Place::Folder(folder.to_owned()) }
+        match folder {
+            "" => Place::Computer,
+            path if is_bin(path) => Place::Bin,
+            path => Place::Folder(path.to_owned()),
+        }
     }
 
     pub fn title(&self) -> String {
         match self {
             Place::Computer => t!("Este equipo", "This PC").into(),
+            Place::Bin => t!("Papelera", "Recycle Bin").into(),
             Place::Folder(path) => crumbs(path).pop().unwrap().0,
             Place::Search { query, .. } => tf!("{query}: resultados", "{query}: results", query = query),
             Place::Sizes(folder) => tf!("Espacio en {folder}", "Space in {folder}", folder = crumbs(folder).pop().unwrap().0),
@@ -78,6 +93,9 @@ impl Place {
         if folder.is_empty() {
             return None;
         }
+        if is_bin(folder) {
+            return Some(if matches!(self, Place::Bin) { Place::Computer } else { Place::Bin });
+        }
         // Desde un informe se sube dentro del informe.
         if let (Place::Sizes(_), Some(parent)) = (self, Path::new(folder).parent()) {
             return Some(Place::Sizes(parent.to_string_lossy().into_owned()));
@@ -89,7 +107,9 @@ impl Place {
 /// Tramos de la ruta con la carpeta a la que lleva cada uno.
 pub fn crumbs(folder: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    if !folder.is_empty() {
+    if is_bin(folder) {
+        out.push((Place::Bin.title(), BIN.to_owned()));
+    } else if !folder.is_empty() {
         for step in Path::new(folder).ancestors() {
             let name = step.file_name().map_or_else(|| step.to_string_lossy().trim_end_matches('\\').to_owned(), |n| n.to_string_lossy().into_owned());
             out.push((name, step.to_string_lossy().into_owned()));
@@ -112,6 +132,8 @@ pub struct Row {
     pub hidden: bool,
     /// Nombre visible, solo en los discos.
     pub label: String,
+    /// Solo en la papelera: la carpeta en la que estaba. Allí `label` es el nombre que tenía.
+    pub was: Option<Box<str>>,
     /// Espacio libre en los discos; en los informes, las milésimas del total o el número de grupo.
     pub free: Option<u64>,
     /// Posición original: así se devuelve el orden de relevancia y se casan los datos tardíos.
@@ -125,6 +147,16 @@ impl Row {
 
     pub fn shown(&self) -> &str {
         if self.label.is_empty() { &self.name } else { &self.label }
+    }
+
+    /// El nombre por el que se ordena: en la papelera, el que tenía.
+    fn sorted(&self) -> &str {
+        if self.was.is_some() { &self.label } else { &self.name }
+    }
+
+    /// La carpeta que se enseña: en la papelera, donde estaba.
+    pub fn place(&self) -> &str {
+        self.was.as_deref().unwrap_or(&self.folder)
     }
 
     pub fn extension(&self) -> String {
@@ -335,14 +367,14 @@ fn natural_str(a: &str, a_wide: &[u16], b: &str, b_wide: &[u16]) -> Ordering {
 
 /// Carpetas primero, como el Explorador; al invertir, después.
 pub fn sort(rows: &mut Vec<Row>, key: Key, descending: bool) {
-    let any_non_ascii = rows.iter().any(|r| !r.name.is_ascii() || (key == Key::Folder && !r.folder.is_ascii()));
+    let any_non_ascii = rows.iter().any(|r| !r.sorted().is_ascii() || (key == Key::Folder && !r.place().is_ascii()));
     if !any_non_ascii && !matches!(key, Key::Kind) {
         rows.par_sort_unstable_by(|a, b| {
             if key == Key::Relevance {
                 return a.seq.cmp(&b.seq);
             }
             let by_key = match key {
-                Key::Folder => natural_ascii(a.folder.as_bytes(), b.folder.as_bytes()),
+                Key::Folder => natural_ascii(a.place().as_bytes(), b.place().as_bytes()),
                 Key::Modified => a.modified.cmp(&b.modified),
                 Key::Size | Key::Weight | Key::Share => a.size.cmp(&b.size),
                 Key::Free => a.free.cmp(&b.free),
@@ -350,7 +382,7 @@ pub fn sort(rows: &mut Vec<Row>, key: Key, descending: bool) {
                 _ => Ordering::Equal,
             };
             let dirs = if matches!(key, Key::Weight | Key::Share) { Ordering::Equal } else { b.dir.cmp(&a.dir) };
-            let order = dirs.then(by_key).then_with(|| natural_ascii(a.name.as_bytes(), b.name.as_bytes())).then(a.seq.cmp(&b.seq));
+            let order = dirs.then(by_key).then_with(|| natural_ascii(a.sorted().as_bytes(), b.sorted().as_bytes())).then(a.seq.cmp(&b.seq));
             if descending { order.reverse() } else { order }
         });
         return;
@@ -358,13 +390,13 @@ pub fn sort(rows: &mut Vec<Row>, key: Key, descending: bool) {
     let mut keyed: Vec<_> = std::mem::take(rows)
         .into_par_iter()
         .map(|row| {
-            let name = if row.name.is_ascii() { Vec::new() } else { wide(&row.name) };
+            let name = if row.sorted().is_ascii() { Vec::new() } else { wide(row.sorted()) };
             let extra_str = match key {
                 Key::Kind => row.extension(),
                 _ => String::new(),
             };
             let extra = match key {
-                Key::Folder if !row.folder.is_ascii() => wide(&row.folder),
+                Key::Folder if !row.place().is_ascii() => wide(row.place()),
                 Key::Kind if !extra_str.is_ascii() => wide(&extra_str),
                 _ => Vec::new(),
             };
@@ -376,7 +408,7 @@ pub fn sort(rows: &mut Vec<Row>, key: Key, descending: bool) {
             return a.seq.cmp(&b.seq);
         }
         let by_key = match key {
-            Key::Folder => natural_str(&a.folder, extra_a, &b.folder, extra_b),
+            Key::Folder => natural_str(a.place(), extra_a, b.place(), extra_b),
             Key::Kind => natural_str(extra_sa, extra_a, extra_sb, extra_b),
             Key::Modified => a.modified.cmp(&b.modified),
             Key::Size | Key::Weight | Key::Share => a.size.cmp(&b.size),
@@ -385,7 +417,7 @@ pub fn sort(rows: &mut Vec<Row>, key: Key, descending: bool) {
             _ => Ordering::Equal,
         };
         let dirs = if matches!(key, Key::Weight | Key::Share) { Ordering::Equal } else { b.dir.cmp(&a.dir) };
-        let order = dirs.then(by_key).then_with(|| natural_str(&a.name, name_a, &b.name, name_b)).then(a.seq.cmp(&b.seq));
+        let order = dirs.then(by_key).then_with(|| natural_str(a.sorted(), name_a, b.sorted(), name_b)).then(a.seq.cmp(&b.seq));
         if descending { order.reverse() } else { order }
     });
     rows.extend(keyed.into_iter().map(|k| k.3));
@@ -522,6 +554,9 @@ impl History {
 /// Quita comillas y resuelve variables como `%USERPROFILE%`.
 pub fn typed_path(text: &str) -> String {
     let text = text.trim().trim_matches('"');
+    if is_bin(text) || text.eq_ignore_ascii_case("::{645FF040-5081-101B-9F08-00AA002F954E}") || text.to_lowercase() == t!("Papelera", "Recycle Bin").to_lowercase() {
+        return BIN.to_owned();
+    }
     let source = wide(text);
     let len = unsafe { windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW(source.as_ptr(), null_mut(), 0) };
     let mut out = vec![0u16; len as usize + 1];

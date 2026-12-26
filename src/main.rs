@@ -4,6 +4,7 @@
 mod lang;
 mod app;
 mod archive;
+mod canvas;
 mod chores;
 mod copier;
 mod copy;
@@ -13,6 +14,7 @@ mod drop;
 mod feed;
 mod filter;
 mod folder;
+mod grid;
 mod guard;
 mod index;
 mod measure;
@@ -23,6 +25,7 @@ mod picker;
 mod picture;
 mod office;
 mod preview;
+mod progress;
 mod install;
 mod raster;
 mod reader;
@@ -31,6 +34,7 @@ mod settings;
 mod setup;
 mod shell;
 mod style;
+mod syntax;
 mod trash;
 mod undo;
 mod update;
@@ -126,7 +130,10 @@ fn open_from_args(words: &[&str]) {
         if lower == "::{20d04fe0-3aea-1069-a2d8-08002b30309d}" || lower == "shell:mycomputerfolder" {
             return window::run(Some(""), None, false);
         }
-        // Panel de control, Papelera, Red u otras carpetas virtuales: las abre Windows para no romper nada.
+        if folder::is_bin(raw) || lower == "::{645ff040-5081-101b-9f08-00aa002f954e}" {
+            return window::run(Some(folder::BIN), None, false);
+        }
+        // Panel de control, Red u otras carpetas virtuales: las abre Windows para no romper nada.
         if raw.starts_with("::") || lower.starts_with("shell:") {
             let _ = std::process::Command::new("explorer.exe").arg(raw).spawn();
             return;

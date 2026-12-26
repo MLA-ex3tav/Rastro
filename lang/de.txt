@@ -45,6 +45,10 @@ tr: . {n} Ordner konnten nicht gemessen werden: Windows verweigert den Zugriff
 en: 1 item
 tr: 1 Element
 
+# es: 1 línea
+en: 1 line
+tr: 1 Zeile
+
 # es: queda 1 min
 en: 1 min left
 tr: noch 1 Min.
@@ -485,6 +489,10 @@ tr: Ausschneiden (Strg+X)
 en: Date
 tr: Datum
 
+# es: Fecha de eliminación
+en: Date deleted
+tr: Gelöscht am
+
 # es: Fecha de modificación
 en: Date modified
 tr: Änderungsdatum
@@ -505,6 +513,10 @@ tr: Löschen\tEntf
 en: Delete (Del)
 tr: Löschen (Entf)
 
+# es: Eliminar para siempre\tSupr
+en: Delete forever\tDel
+tr: Endgültig löschen\tEntf
+
 # es: ¿Eliminar {n} elementos para siempre? No se puede deshacer.
 en: Delete {n} items forever? This can't be undone.
 tr: {n} Elemente endgültig löschen? Das kann nicht rückgängig gemacht werden.
@@ -512,6 +524,10 @@ tr: {n} Elemente endgültig löschen? Das kann nicht rückgängig gemacht werden
 # es: ¿Eliminar «{name}» para siempre? No se puede deshacer.
 en: Delete “{name}” forever? This can't be undone.
 tr: „{name}“ endgültig löschen? Das kann nicht rückgängig gemacht werden.
+
+# es: Elimina para siempre todo lo que hay en la papelera
+en: Deletes everything in the Recycle Bin forever
+tr: Löscht alles im Papierkorb endgültig
 
 # es: Eliminando
 en: Deleting
@@ -576,6 +592,10 @@ tr: Auswerfen
 # es: Vaciar la papelera…
 en: Empty Recycle Bin…
 tr: Papierkorb leeren…
+
+# es: Vaciar papelera
+en: Empty bin
+tr: Papierkorb leeren
 
 # es: Carpeta vacía
 en: Empty folder
@@ -696,6 +716,10 @@ tr: Allgemein
 # es: Preparando la búsqueda…
 en: Getting search ready…
 tr: Suche wird vorbereitet…
+
+# es: Ir a la carpeta en la que estaba
+en: Go to the folder it was in
+tr: Zum ursprünglichen Ordner
 
 # es: Caché gráfica
 en: Graphics cache
@@ -1001,6 +1025,14 @@ tr: Abbild wird eingebunden…
 en: Move to the other side
 tr: Auf die andere Seite verschieben
 
+# es: ¿Mover {what} a la papelera?
+en: Move {what} to the Recycle Bin?
+tr: {what} in den Papierkorb verschieben?
+
+# es: Moviendo a la papelera
+en: Moving to the Recycle Bin
+tr: Wird in den Papierkorb verschoben
+
 # es: Moviendo {what} a «{target}»
 en: Moving {what} to “{target}”
 tr: {what} wird nach „{target}“ verschoben
@@ -1089,6 +1121,10 @@ tr: Nicht genug Speicher zum Anzeigen
 en: Not enough room: the destination drive needs {size} more
 tr: Nicht genug Platz: Auf dem Ziellaufwerk fehlen {size}
 
+# es: No se ha eliminado todo
+en: Not everything was deleted
+tr: Es wurde nicht alles gelöscht
+
 # es: Ahora no
 en: Not now
 tr: Nicht jetzt
@@ -1108,6 +1144,10 @@ tr: Es konnte nichts gelöscht werden: wird verwendet
 # es: No hay nada elegido
 en: Nothing is selected
 tr: Nichts ausgewählt
+
+# es: No se ha restaurado nada
+en: Nothing was restored
+tr: Es wurde nichts wiederhergestellt
 
 # es: noviembre
 en: November
@@ -1221,6 +1261,10 @@ tr: „{name}“ wird geöffnet…
 en: Opening “{name}”… The drive is slow to respond; you can keep using Rastro meanwhile
 tr: „{name}“ wird geöffnet… Das Laufwerk antwortet langsam; Sie können Rastro weiter nutzen
 
+# es: Dónde estaba
+en: Original location
+tr: Ursprünglicher Ort
+
 # es: Otros
 en: Other
 tr: Sonstiges
@@ -1324,6 +1368,10 @@ tr: Eigenschaften
 # es: Propiedades\tAlt+Entrar
 en: Properties\tAlt+Enter
 tr: Eigenschaften\tAlt+Eingabe
+
+# es: Devuelve lo elegido a la carpeta en la que estaba
+en: Puts what you selected back in the folder it was in
+tr: Legt die Auswahl in ihren ursprünglichen Ordner zurück
 
 # es: Rastro - lo que no salió.txt
 en: Rastro - what went wrong.txt
@@ -1461,9 +1509,17 @@ tr: Ersetzen durch
 en: Reserved or no permission to see it
 tr: Reserviert oder ohne Leseberechtigung
 
+# es: Restaurar
+en: Restore
+tr: Wiederherstellen
+
 # es: Restaurar las pestañas de la sesión anterior
 en: Restore tabs from the previous session
 tr: Tabs der letzten Sitzung wiederherstellen
+
+# es: Restaurado donde estaba
+en: Restored to where it was
+tr: Am ursprünglichen Ort wiederhergestellt
 
 # es: Resultados
 en: Results
@@ -1525,6 +1581,10 @@ tr: Speicherbelegung anzeigen
 en: Select a file to see it
 tr: Datei auswählen, um sie anzuzeigen
 
+# es: Seleccionar todo\tCtrl+A
+en: Select all\tCtrl+A
+tr: Alles auswählen\tStrg+A
+
 # es: Elegir las copias
 en: Select the copies
 tr: Kopien auswählen
@@ -1532,6 +1592,10 @@ tr: Kopien auswählen
 # es: septiembre
 en: September
 tr: September
+
+# es: Serie {n}
+en: Series {n}
+tr: Reihe {n}
 
 # es: Ajustes
 en: Settings
@@ -1564,6 +1628,10 @@ tr: Überspringen
 # es: Diapositiva {i}
 en: Slide {i}
 tr: Folie {i}
+
+# es: En su carpeta ya hay algo con el mismo nombre: {what}.\n\n¿Restaurar con otro nombre?
+en: Something with the same name is already in its folder: {what}.\n\nRestore with another name?
+tr: Im Ordner gibt es bereits etwas mit demselben Namen: {what}.\n\nUnter einem anderen Namen wiederherstellen?
 
 # es: Espacio en {folder}
 en: Space in {folder}
@@ -1616,6 +1684,10 @@ tr: Dieser Name ist nicht zulässig
 # es: La papelera está vacía
 en: The Recycle Bin is empty
 tr: Der Papierkorb ist leer
+
+# es: La papelera está vacía.
+en: The Recycle Bin is empty.
+tr: Der Papierkorb ist leer.
 
 # es: La papelera se quedó a medio vaciar
 en: The Recycle Bin was only partly emptied
@@ -1772,6 +1844,10 @@ tr: Donnerstag
 # es: Para abrirlo, cópialo antes a otra carpeta
 en: To open it, copy it to another folder first
 tr: Kopieren Sie es zum Öffnen zuerst in einen anderen Ordner
+
+# es: Para sacarlo de la papelera, usa «Restaurar»
+en: To take it out of the Recycle Bin, use “Restore”
+tr: Um es aus dem Papierkorb zu holen, verwenden Sie „Wiederherstellen“
 
 # es: Hoy
 en: Today
@@ -1944,6 +2020,10 @@ tr: Version {version} ist verfügbar
 # es: Vídeos
 en: Videos
 tr: Videos
+
+# es: Ver\tEspacio
+en: View\tSpace
+tr: Ansehen\tLeertaste
 
 # es: Ver la lista
 en: View list
@@ -2229,6 +2309,10 @@ tr: programme
 en: rename
 tr: Umbenennen
 
+# es: restaurar
+en: restore
+tr: wiederherstellen
+
 # es: resultado
 en: result
 tr: Ergebnis
@@ -2317,9 +2401,17 @@ tr: {files} Dateien kopiert. {missed} Elemente ließen sich nicht lesen oder sin
 en: {files} files in {seconds} s
 tr: {files} Dateien in {seconds} s
 
+# es: {free} disponibles de {all}
+en: {free} free of {all}
+tr: {free} frei von {all}
+
 # es: quedan {hours} h {minutes} min
 en: {hours} h {minutes} min left
 tr: noch {hours} Std. {minutes} Min.
+
+# es: {lines} líneas
+en: {lines} lines
+tr: {lines} Zeilen
 
 # es: {many} elementos
 en: {many} items
@@ -2349,6 +2441,18 @@ tr: {n} Duplikatgruppen: {size} können freigegeben werden. Rechtsklick › „K
 en: {n} items
 tr: {n} Elemente
 
+# es: {n} elementos comprobados
+en: {n} items checked
+tr: {n} Elemente geprüft
+
+# es: {n} elementos encontrados
+en: {n} items found
+tr: {n} Elemente gefunden
+
+# es: {n} elementos restaurados donde estaban
+en: {n} items restored to where they were
+tr: {n} Elemente am ursprünglichen Ort wiederhergestellt
+
 # es: {n} elementos no se comprimieron bien
 en: {n} items weren't compressed properly
 tr: {n} Elemente wurden nicht richtig komprimiert
@@ -2372,6 +2476,10 @@ tr: {n} Namen werden geändert
 # es: {n} programas
 en: {n} programs
 tr: {n} Programme
+
+# es: {n} restaurados; {lost} no han podido volver
+en: {n} restored; {lost} couldn't go back
+tr: {n} wiederhergestellt; {lost} nicht möglich
 
 # es: {n} diapositivas
 en: {n} slides
@@ -2429,9 +2537,21 @@ tr: {total} Dateien
 en: {total} sheets
 tr: {total} Blätter
 
+# es: {what} no cabe en la papelera de ese disco, o está desactivada.\n\n¿Eliminar para siempre? No se puede deshacer.
+en: {what} won't fit in that drive's Recycle Bin, or it's turned off.\n\nDelete forever? This can't be undone.
+tr: {what} passt nicht in den Papierkorb dieses Laufwerks, oder er ist deaktiviert.\n\nEndgültig löschen? Das kann nicht rückgängig gemacht werden.
+
 # es: Ya existe «{name}»
 en: “{name}” already exists
 tr: „{name}“ ist bereits vorhanden
+
+# es: No se puede eliminar «{name}» porque otro programa lo está usando.\n\nCiérralo y pulsa Reintentar.
+en: “{name}” can't be deleted because another program is using it.\n\nClose it and press Retry.
+tr: „{name}“ kann nicht gelöscht werden, weil ein anderes Programm die Datei verwendet.\n\nSchließen Sie es und wählen Sie „Wiederholen“.
+
+# es: No se puede eliminar «{name}» porque está abierto en:\n\n{who}\n\nCiérralo y pulsa Reintentar.
+en: “{name}” can't be deleted because it's open in:\n\n{who}\n\nClose it and press Retry.
+tr: „{name}“ kann nicht gelöscht werden, weil die Datei geöffnet ist in:\n\n{who}\n\nSchließen Sie das Programm und wählen Sie „Wiederholen“.
 
 # es: No se puede entrar en «{name}» ni como administrador
 en: “{name}” can't be opened, even as an administrator

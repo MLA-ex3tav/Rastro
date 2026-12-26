@@ -2,7 +2,7 @@
 //! así puede devolverla. Para siempre, repartido entre varios hilos. Lo que se salga de lo normal lo hace Windows.
 
 use std::{
-    ffi::c_void,
+    ffi::{OsString, c_void},
     fs, io,
     os::windows::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
@@ -10,21 +10,11 @@ use std::{
     sync::{
         Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
-        mpsc,
     },
-    thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use rayon::prelude::*;
-use windows::{
-    Win32::{
-        Foundation::HWND,
-        System::Com::{CLSCTX_ALL, CoCreateInstance},
-        UI::Shell::{IProgressDialog, PROGDLG_AUTOTIME, PROGDLG_NORMAL},
-    },
-    core::{GUID, HSTRING},
-};
 use windows_sys::{Win32::{
     Foundation::CloseHandle,
     Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser},
@@ -32,15 +22,17 @@ use windows_sys::{Win32::{
     System::{
         LibraryLoader::{GetModuleHandleW, GetProcAddress},
         Registry::*,
+        RestartManager::*,
         Threading::{GetCurrentProcess, OpenProcessToken},
     },
-    UI::Shell::{SHCNE_DELETE, SHCNE_RMDIR, SHCNF_PATHW, SHChangeNotify},
+    UI::Shell::{SHCNE_CREATE, SHCNE_DELETE, SHCNE_MKDIR, SHCNE_RMDIR, SHCNF_PATHW, SHChangeNotify},
 }, w};
 
 use crate::{
     copy::{self, disk_of, long, plain},
-    folder::wide,
+    folder::{Row, wide},
     measure::elsewhere,
+    progress::watched,
     style::{short_size, text_of, thousands},
     undo::{Step, recycles},
 };
@@ -49,11 +41,10 @@ const POLICIES: &str = r"Software\Microsoft\Windows\CurrentVersion\Policies\Expl
 const BINS: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume";
 /// Segundos entre 1601, donde empiezan las fechas de Windows, y 1970.
 const EPOCH: u64 = 11_644_473_600;
-/// Lo que se haga antes de esto no necesita ventana.
-pub const PATIENCE: Duration = Duration::from_millis(700);
-
-/// `CLSID_ProgressDialog`.
-const DIALOG: GUID = GUID::from_u128(0xF8383852_FCD3_11D1_A6B9_006097DF5BD4);
+/// Lo que contesta Windows cuando otro programa lo tiene abierto.
+const IN_USE: [i32; 2] = [32, 33];
+/// Hay algo dentro.
+const NOT_EMPTY: i32 = 145;
 
 /// Que el icono del escritorio diga si está llena. La función existe, pero no en las bibliotecas de compilar.
 fn update_icon() {
@@ -98,14 +89,23 @@ fn bin_of(root: &str) -> Option<PathBuf> {
     Some(long(&format!(r"{root}$Recycle.Bin\{}", person()?))).filter(|bin| bin.is_dir())
 }
 
-/// Lo que cabe en la papelera de un disco. Nada si está apagada o no se sabe.
-fn room_in(root: &str) -> Option<u64> {
+/// En ese disco se eligió borrar sin pasar por la papelera.
+fn off(root: &str) -> bool {
+    bin_key(root).is_some_and(|key| number(HKEY_CURRENT_USER, &key, "NukeOnDelete") == Some(1))
+}
+
+fn bin_key(root: &str) -> Option<String> {
     let mut volume = [0u16; 64];
     if unsafe { GetVolumeNameForVolumeMountPointW(wide(root).as_ptr(), volume.as_mut_ptr(), 64) } == 0 {
         return None;
     }
     let volume = text_of(&volume);
-    let key = format!(r"{BINS}\{}", &volume[volume.find('{')?..=volume.find('}')?]);
+    Some(format!(r"{BINS}\{}", &volume[volume.find('{')?..=volume.find('}')?]))
+}
+
+/// Lo que cabe en la papelera de un disco. Nada si está apagada o no se sabe.
+fn room_in(root: &str) -> Option<u64> {
+    let key = bin_key(root)?;
     if number(HKEY_CURRENT_USER, &key, "NukeOnDelete") != Some(0) {
         return None;
     }
@@ -129,8 +129,19 @@ fn card(was: &str, size: u64, when: u64) -> Vec<u8> {
     out
 }
 
+fn number_at(card: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(card.get(at..at + 8)?.try_into().unwrap()))
+}
+
 fn size_in(card: &[u8]) -> u64 {
-    card.get(8..16).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()))
+    number_at(card, 8).unwrap_or(0)
+}
+
+/// Dónde estaba y cuándo se borró. Hasta Windows 8 la ruta ocupaba siempre lo mismo y no decía su largo.
+fn origin_in(card: &[u8]) -> Option<(String, u64)> {
+    let path = card.get(if number_at(card, 0)? >= 2 { 28 } else { 24 }..)?;
+    let units: Vec<u16> = path.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).take_while(|u| *u != 0).collect();
+    (!units.is_empty()).then(|| (String::from_utf16_lossy(&units), number_at(card, 16).unwrap_or(0)))
 }
 
 fn now() -> u64 {
@@ -153,16 +164,25 @@ fn taken(bin: &Path) -> u64 {
     entries(bin, "$R").par_iter().filter_map(|thing| fs::read(card_of(thing)?).ok()).map(|b| size_in(&b)).sum()
 }
 
+/// Una mirada que se puede dejar a medias.
+#[derive(Default)]
+struct Look {
+    stop: AtomicBool,
+    seen: AtomicUsize,
+    now: Mutex<String>,
+}
+
 /// Lo que mide, o nada si dentro hay algo que solo está en la nube: Windows avisa antes de quitarlo.
-fn weigh(path: &Path, meta: &fs::Metadata) -> Option<u64> {
-    if elsewhere(meta.file_attributes()) {
+fn weigh(path: &Path, meta: &fs::Metadata, look: &Look) -> Option<u64> {
+    look.seen.fetch_add(1, Relaxed);
+    if elsewhere(meta.file_attributes()) || look.stop.load(Relaxed) {
         return None;
     }
     if meta.is_symlink() || !meta.is_dir() {
         return Some(meta.file_size());
     }
     let inside: Vec<_> = fs::read_dir(path).ok()?.flatten().collect();
-    inside.par_iter().map(|item| weigh(&item.path(), &item.metadata().ok()?)).sum()
+    inside.par_iter().map(|item| weigh(&item.path(), &item.metadata().ok()?, look)).sum()
 }
 
 /// Seis letras y números que no estén cogidos, como los de Windows.
@@ -179,22 +199,120 @@ fn free_name(bin: &Path, tail: &str, seed: &mut u64) -> (PathBuf, PathBuf) {
 }
 
 fn tell_windows(path: &str, dir: bool) {
-    let path = wide(path);
-    unsafe { SHChangeNotify(if dir { SHCNE_RMDIR } else { SHCNE_DELETE } as i32, SHCNF_PATHW, path.as_ptr().cast::<c_void>(), null()) };
+    notify(path, if dir { SHCNE_RMDIR } else { SHCNE_DELETE });
 }
 
-/// Manda a la papelera lo que pueda de golpe. Devuelve cómo deshacerlo y lo que le queda a Windows.
-pub fn recycle(paths: &[String]) -> (Vec<Step>, Vec<String>) {
-    let (mut steps, mut left) = (Vec::new(), Vec::new());
-    if managed() {
-        return (steps, paths.to_vec());
+fn notify(path: &str, what: u32) {
+    let path = wide(path);
+    unsafe { SHChangeNotify(what as i32, SHCNF_PATHW, path.as_ptr().cast::<c_void>(), null()) };
+}
+
+/// Lo que ha pasado al mandar cosas a la papelera.
+#[derive(Default)]
+pub struct Binned {
+    /// Cómo deshacerlo.
+    pub steps: Vec<Step>,
+    /// No caben, o en ese disco no se usa la papelera.
+    pub big: Vec<String>,
+    /// Las tiene abiertas otro programa: lo elegido, y qué archivo de dentro es.
+    pub busy: Vec<(String, String)>,
+    /// Le tocan a Windows.
+    pub left: Vec<String>,
+    pub stopped: bool,
+}
+
+enum Why {
+    Big,
+    Busy(String),
+    Windows,
+    Stopped,
+}
+
+/// Un archivo de dentro que otro programa no deja tocar. Mira un par de segundos como mucho.
+fn busy_inside(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (limit, mut folders) = (Instant::now() + Duration::from_secs(2), vec![path.to_owned()]);
+    while let Some(folder) = folders.pop() {
+        for item in fs::read_dir(folder).ok()?.flatten() {
+            if Instant::now() > limit {
+                return None;
+            }
+            if item.file_type().is_ok_and(|t| t.is_dir()) {
+                folders.push(item.path());
+            } else if fs::OpenOptions::new().access_mode(DELETE).open(item.path()).is_err_and(|e| e.raw_os_error().is_some_and(|c| IN_USE.contains(&c))) {
+                return Some(item.path());
+            }
+        }
     }
+    None
+}
+
+/// Los programas que tienen abiertos esos archivos, por su nombre.
+pub fn who_has(files: &[String]) -> Vec<String> {
+    let (mut session, mut key) = (0, [0u16; CCH_RM_SESSION_KEY as usize + 1]);
+    let names: Vec<Vec<u16>> = files.iter().take(20).map(|f| wide(f)).collect();
+    let names: Vec<_> = names.iter().map(|n| n.as_ptr()).collect();
+    let mut out = Vec::new();
+    unsafe {
+        if RmStartSession(&mut session, 0, key.as_mut_ptr()) != 0 {
+            return out;
+        }
+        if RmRegisterResources(session, names.len() as u32, names.as_ptr(), 0, null(), 0, null()) == 0 {
+            let mut found: [RM_PROCESS_INFO; 10] = std::mem::zeroed();
+            let (mut needed, mut count, mut why) = (0, found.len() as u32, 0);
+            if RmGetList(session, &mut needed, &mut count, found.as_mut_ptr(), &mut why) == 0 {
+                for program in &found[..count as usize] {
+                    let name = text_of(&program.strAppName);
+                    if !name.is_empty() && !out.contains(&name) {
+                        out.push(name);
+                    }
+                }
+            }
+        }
+        RmEndSession(session);
+    }
+    out
+}
+
+/// Manda a la papelera lo que pueda de golpe. Devuelve cómo deshacerlo y lo que no ha podido ir.
+#[cfg(test)]
+pub fn recycle(paths: &[String]) -> (Vec<Step>, Vec<String>) {
+    let done = recycle_all(0, paths);
+    (done.steps, [done.big, done.busy.into_iter().map(|b| b.0).collect(), done.left].concat())
+}
+
+/// A la papelera, con ventana si tarda: antes hay que saber cuánto mide y si cabe.
+pub fn recycle_all(window: isize, paths: &[String]) -> Binned {
+    if managed() {
+        return Binned { left: paths.to_vec(), ..Binned::default() };
+    }
+    let look = Look::default();
+    let tell = || (tf!("{n} elementos comprobados", "{n} items checked", n = thousands(look.seen.load(Relaxed))), look.now.lock().unwrap().clone(), 0, 0);
+    watched(window, t!("Moviendo a la papelera", "Moving to the Recycle Bin"), &look.stop, tell, || put_away(paths, &look))
+}
+
+fn put_away(paths: &[String], look: &Look) -> Binned {
+    let mut out = Binned::default();
     // Lo elegido viene de una carpeta, así que casi siempre es un solo disco.
     let mut bins: Vec<(String, Option<(PathBuf, u64)>)> = Vec::new();
     let mut seed = now() ^ (std::process::id() as u64) << 32;
     for path in paths {
+        *look.now.lock().unwrap() = path.clone();
         let done = (|| {
-            let root = format!("{}\\", path.get(..2).filter(|_| recycles(path))?).to_uppercase();
+            const ASK: Why = Why::Windows;
+            let root = format!("{}\\", path.get(..2).filter(|_| recycles(path)).ok_or(ASK)?).to_uppercase();
+            let from = long(path);
+            let meta = from.symlink_metadata().map_err(|_| ASK)?;
+            let marks = meta.file_attributes();
+            // Las carpetas especiales de Windows llevan alguna de estas marcas, y él sabe qué avisar.
+            let special = marks & (FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_REPARSE_POINT) != 0 || marks & FILE_ATTRIBUTE_READONLY != 0 && from.join("desktop.ini").exists();
+            let inside_bin = path.get(3..).is_some_and(|p| p.to_lowercase().starts_with("$recycle.bin"));
+            if special || inside_bin || path.len() < 4 || path.encode_utf16().count() >= 259 || copy::volume_of(from.parent().ok_or(ASK)?) != root.to_lowercase() {
+                return Err(ASK);
+            }
+            if off(&root) {
+                return Err(Why::Big);
+            }
             let bin = match bins.iter().position(|b| b.0 == root) {
                 Some(at) => at,
                 None => {
@@ -203,38 +321,73 @@ pub fn recycle(paths: &[String]) -> (Vec<Step>, Vec<String>) {
                     bins.len() - 1
                 }
             };
-            let (bin, room) = bins[bin].1.as_mut()?;
-            let from = long(path);
-            let meta = from.symlink_metadata().ok()?;
-            // Las carpetas especiales de Windows llevan alguna de estas marcas, y él sabe qué avisar.
-            let special = meta.file_attributes() & (FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-            let inside_bin = path.get(3..).is_some_and(|p| p.to_lowercase().starts_with("$recycle.bin"));
-            if special || inside_bin || path.len() < 4 || path.encode_utf16().count() >= 259 || copy::volume_of(from.parent()?) != root.to_lowercase() {
-                return None;
+            let (bin, room) = bins[bin].1.as_mut().ok_or(ASK)?;
+            let size = weigh(&from, &meta, look);
+            if look.stop.load(Relaxed) {
+                return Err(Why::Stopped);
             }
-            // Si no cabe, Windows tira lo más antiguo o pregunta.
-            let size = weigh(&from, &meta).filter(|size| *size <= *room)?;
+            let size = size.ok_or(ASK)?;
+            if size > *room {
+                return Err(Why::Big);
+            }
             let tail = from.extension().map_or(String::new(), |e| format!(".{}", e.to_string_lossy()));
             let (card_file, thing) = free_name(bin, &tail, &mut seed);
             // Primero la ficha: si se corta en medio, sobra una ficha y no se pierde nada.
             let moved = fs::write(&card_file, card(path, size, now())).and_then(|()| copy::rename(&from, &thing, false));
-            if moved.is_err() {
+            if let Err(error) = moved {
                 let _ = fs::remove_file(&card_file);
-                return None;
+                return Err(match error.raw_os_error() {
+                    Some(code) if IN_USE.contains(&code) && !meta.is_dir() => Why::Busy(path.clone()),
+                    // De una carpeta solo dice que no se puede: puede ser algo abierto dentro, o falta de permiso.
+                    _ if meta.is_dir() => busy_inside(&from).map_or(ASK, |file| Why::Busy(plain(&file))),
+                    _ => ASK,
+                });
             }
             *room -= size;
             tell_windows(path, meta.is_dir());
-            Some(Step::Binned { now: plain(&thing), was: path.clone() })
+            Ok(Step::Binned { now: plain(&thing), was: path.clone() })
         })();
         match done {
-            Some(step) => steps.push(step),
-            None => left.push(path.clone()),
+            Ok(step) => out.steps.push(step),
+            Err(Why::Big) => out.big.push(path.clone()),
+            Err(Why::Busy(file)) => out.busy.push((path.clone(), file)),
+            Err(Why::Windows) => out.left.push(path.clone()),
+            Err(Why::Stopped) => {
+                out.stopped = true;
+                break;
+            }
         }
     }
-    if !steps.is_empty() {
+    if !out.steps.is_empty() {
         update_icon();
     }
-    (steps, left)
+    out
+}
+
+/// Lo que hay en la papelera, de todos los discos. En cada fila, `name` es como se llama allí y `label` como se llamaba.
+pub fn list() -> Vec<Row> {
+    let things: Vec<(PathBuf, fs::DirEntry)> = folders().into_iter().flat_map(|bin| fs::read_dir(&bin).into_iter().flatten().flatten().map(move |f| (bin.clone(), f))).collect();
+    let row = |(bin, file): &(PathBuf, fs::DirEntry)| {
+        let name = file.file_name().to_str().filter(|n| n.starts_with("$R"))?.to_owned();
+        let meta = file.metadata().ok()?;
+        let card = fs::read(card_of(&file.path())?).ok();
+        let (was, when) = card.as_deref().and_then(origin_in).unzip();
+        let (above, label) = match was.as_deref().and_then(|w| w.rsplit_once('\\')) {
+            Some((above, label)) => (if above.len() == 2 { format!("{above}\\") } else { above.to_owned() }, label.to_owned()),
+            // Se perdió su ficha: se ve, pero nadie sabe dónde estaba.
+            None => (String::new(), name.clone()),
+        };
+        let size = card.as_deref().map(size_in).or((!meta.is_dir()).then(|| meta.len()));
+        Some(Row { name, label, was: Some(above.into()), folder: format!("{}\\", plain(bin)), dir: meta.is_dir(), size, modified: when, ..Row::default() })
+    };
+    let mut rows: Vec<Row> = things.par_iter().filter_map(row).collect();
+    rows.iter_mut().enumerate().for_each(|(i, r)| r.seq = i as u32);
+    rows
+}
+
+/// Las carpetas donde Windows guarda lo borrado, una por disco.
+pub fn folders() -> Vec<PathBuf> {
+    bins(None)
 }
 
 /// Devuelve algo a su sitio. No si allí ya hay otra cosa.
@@ -245,18 +398,43 @@ pub fn restore(now: &str, was: &str) -> io::Result<()> {
     }
     copy::rename(&from, &to, false)?;
     forget(now);
+    notify(was, if to.is_dir() { SHCNE_MKDIR } else { SHCNE_CREATE });
     Ok(())
 }
 
 /// Quita la ficha de lo que ya no está en la papelera.
 pub fn forget(now: &str) {
-    let thing = long(now);
-    if thing.symlink_metadata().is_err()
-        && let Some(card) = card_of(&thing)
-    {
-        let _ = fs::remove_file(card);
+    forget_all(&[now.to_owned()]);
+}
+
+pub fn forget_all(things: &[String]) {
+    let gone = things.iter().map(|now| long(now)).filter(|thing| thing.symlink_metadata().is_err()).filter_map(|thing| card_of(&thing));
+    if gone.map(|card| fs::remove_file(card).is_ok()).fold(false, |a, b| a | b) {
         update_icon();
     }
+}
+
+/// Quita de la papelera lo que haya dejado una prueba, y nada más: es la de la persona.
+#[cfg(test)]
+pub fn tidy(folder: &Path) {
+    let folder = plain(folder).to_lowercase();
+    assert!(folder.contains("\\rastro-"));
+    for row in list() {
+        let from = row.was.as_deref().unwrap_or_default().to_lowercase();
+        if from == folder || from.starts_with(&format!("{folder}\\")) {
+            wipe(0, &[long(&row.path())]);
+            forget(&row.path());
+        }
+    }
+}
+
+/// Algo que se va a borrar, con lo que dijo su carpeta al leerla: así cada una se lee una sola vez.
+struct Item {
+    name: OsString,
+    marks: u32,
+    /// Se entra en ella. Un enlace a otra carpeta no lo es: aquí nunca se sale de lo elegido.
+    folder: bool,
+    inside: Vec<Item>,
 }
 
 #[derive(Default)]
@@ -265,113 +443,114 @@ struct Wipe {
     all: AtomicUsize,
     done: AtomicUsize,
     now: Mutex<String>,
+    /// Lo que otro programa tiene abierto. Con unos pocos basta.
+    busy: Mutex<Vec<String>>,
 }
 
 impl Wipe {
-    fn count(&self, path: &Path, dir: bool) {
-        self.all.fetch_add(1, Relaxed);
-        if dir && !self.stop.load(Relaxed) {
-            let inside: Vec<_> = fs::read_dir(path).into_iter().flatten().flatten().collect();
-            // Un enlace a otra carpeta no es una carpeta: aquí nunca se sale de lo elegido.
-            inside.par_iter().for_each(|item| self.count(&item.path(), item.file_type().is_ok_and(|t| t.is_dir())));
+    fn look(&self, path: &Path) -> Vec<Item> {
+        if self.stop.load(Relaxed) {
+            return vec![];
         }
+        let one = |file: fs::DirEntry| {
+            let meta = file.metadata().ok()?;
+            Some(Item { name: file.file_name(), marks: meta.file_attributes(), folder: meta.is_dir(), inside: vec![] })
+        };
+        let mut items: Vec<Item> = fs::read_dir(path).into_iter().flatten().flatten().filter_map(one).collect();
+        self.all.fetch_add(items.len(), Relaxed);
+        items.par_iter_mut().filter(|i| i.folder).for_each(|item| item.inside = self.look(&path.join(&item.name)));
+        items
+    }
+
+    fn top(&self, path: &Path) -> Option<Item> {
+        let meta = path.symlink_metadata().ok()?;
+        self.all.fetch_add(1, Relaxed);
+        Some(Item { name: OsString::new(), marks: meta.file_attributes(), folder: meta.is_dir(), inside: if meta.is_dir() { self.look(path) } else { vec![] } })
+    }
+
+    fn inside(&self, path: &Path, items: &[Item]) -> bool {
+        items.par_iter().map(|item| self.erase(&path.join(&item.name), item)).reduce(|| true, |a, b| a & b)
     }
 
     /// Dice si ya no está.
-    fn erase(&self, path: &Path) -> bool {
+    fn erase(&self, path: &Path, item: &Item) -> bool {
         if self.stop.load(Relaxed) {
             return false;
         }
-        let meta = match path.symlink_metadata() {
-            Ok(meta) => meta,
-            Err(error) => return error.kind() == io::ErrorKind::NotFound,
-        };
-        let folder = meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0;
-        if meta.is_dir() {
+        if item.folder {
             if let Ok(mut now) = self.now.try_lock() {
                 *now = plain(path);
             }
-            let inside: Vec<_> = fs::read_dir(path).into_iter().flatten().flatten().collect();
-            if !inside.par_iter().map(|item| self.erase(&item.path())).reduce(|| true, |a, b| a & b) {
+            if !self.inside(path, &item.inside) {
                 return false;
             }
         }
-        let remove = || if folder { fs::remove_dir(path) } else { fs::remove_file(path) };
-        let gone = match remove() {
-            Err(_) if meta.file_attributes() & FILE_ATTRIBUTE_READONLY != 0 => {
-                let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-                unsafe { SetFileAttributesW(name.as_ptr(), meta.file_attributes() & !FILE_ATTRIBUTE_READONLY) };
-                let again = remove();
-                if again.is_err() {
-                    // Como estaba.
-                    unsafe { SetFileAttributesW(name.as_ptr(), meta.file_attributes()) };
-                }
-                again
+        let remove = || if item.marks & FILE_ATTRIBUTE_DIRECTORY != 0 { fs::remove_dir(path) } else { fs::remove_file(path) };
+        let mut gone = remove();
+        // Mientras tanto ha llegado algo más.
+        if item.folder && gone.as_ref().is_err_and(|e| e.raw_os_error() == Some(NOT_EMPTY)) && self.inside(path, &self.look(path)) {
+            gone = remove();
+        }
+        if gone.is_err() && item.marks & FILE_ATTRIBUTE_READONLY != 0 {
+            let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+            unsafe { SetFileAttributesW(name.as_ptr(), item.marks & !FILE_ATTRIBUTE_READONLY) };
+            gone = remove();
+            if gone.is_err() {
+                // Como estaba.
+                unsafe { SetFileAttributesW(name.as_ptr(), item.marks) };
             }
-            done => done,
-        };
+        }
         self.done.fetch_add(1, Relaxed);
-        gone.is_ok() || gone.is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        let Err(error) = gone else { return true };
+        if error.raw_os_error().is_some_and(|code| IN_USE.contains(&code)) {
+            let mut busy = self.busy.lock().unwrap();
+            if busy.len() < 20 {
+                busy.push(plain(path));
+            }
+        }
+        error.kind() == io::ErrorKind::NotFound
     }
 }
 
-/// La ventana de avance de Windows, solo si tarda.
-pub fn show(window: isize, title: &str) -> Option<IProgressDialog> {
-    unsafe {
-        let dialog: IProgressDialog = CoCreateInstance(&DIALOG, None, CLSCTX_ALL).ok()?;
-        dialog.SetTitle(&HSTRING::from(title)).ok()?;
-        dialog.StartProgressDialog(Some(HWND(window as _)), None, PROGDLG_NORMAL | PROGDLG_AUTOTIME, None).ok()?;
-        Some(dialog)
-    }
-}
-
-/// Pone por dónde va. Devuelve `false` si la persona lo ha cancelado.
-pub fn progress(dialog: &IProgressDialog, count: &str, now: &str, done: u64, all: u64) -> bool {
-    unsafe {
-        let _ = dialog.SetLine(1, &HSTRING::from(count), false, None);
-        let _ = dialog.SetLine(2, &HSTRING::from(now), true, None);
-        let _ = dialog.SetProgress64(done, all.max(1));
-        !dialog.HasUserCancelled().as_bool()
-    }
-}
-
-pub fn hide(dialog: &IProgressDialog) {
-    let _ = unsafe { dialog.StopProgressDialog() };
+/// Cómo ha acabado un borrado para siempre.
+#[derive(Default)]
+pub struct Wiped {
+    /// De lo elegido, lo que sigue ahí.
+    pub left: Vec<PathBuf>,
+    /// Los archivos de dentro que tiene abiertos otro programa.
+    pub busy: Vec<String>,
+    /// La persona lo paró.
+    pub stopped: bool,
 }
 
 /// Borra para siempre. Quien llama ya ha preguntado. Devuelve lo que no se dejó, o nada si la persona lo paró.
 pub fn wipe(window: isize, paths: &[PathBuf]) -> Option<Vec<PathBuf>> {
-    let Some(first) = paths.first() else { return Some(vec![]) };
+    let done = wipe_all(window, paths);
+    (!done.stopped).then_some(done.left)
+}
+
+pub fn wipe_all(window: isize, paths: &[PathBuf]) -> Wiped {
+    let Some(first) = paths.first() else { return Wiped::default() };
     let work = Wipe::default();
-    let hands = if disk_of(first).solid { 8 } else { 4 };
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(hands).build().unwrap();
-    let (over_tx, over_rx) = mpsc::channel::<()>();
-    let left = thread::scope(|scope| {
-        let hand = scope.spawn(|| {
-            let _over = over_tx;
-            pool.install(|| {
-                paths.par_iter().for_each(|p| work.count(p, p.symlink_metadata().is_ok_and(|m| m.is_dir())));
-                paths.par_iter().filter(|p| !work.erase(p)).cloned().collect::<Vec<_>>()
-            })
-        });
-        let (start, mut dialog, mut tried) = (Instant::now(), None, false);
-        while matches!(over_rx.recv_timeout(Duration::from_millis(100)), Err(mpsc::RecvTimeoutError::Timeout)) {
-            if !tried && start.elapsed() > PATIENCE {
-                (dialog, tried) = (show(window, t!("Eliminando", "Deleting")), true);
-            }
-            let Some(dialog) = &dialog else { continue };
-            let (done, all) = (work.done.load(Relaxed), work.all.load(Relaxed));
-            let count = tf!("{done} de {all} elementos", "{done} of {all} items", done = thousands(done), all = thousands(all));
-            if !progress(dialog, &count, &work.now.lock().unwrap(), done as u64, all as u64) {
-                work.stop.store(true, Relaxed);
-            }
+    let ready = AtomicBool::new(false);
+    let tell = || {
+        let (done, all) = (work.done.load(Relaxed), work.all.load(Relaxed));
+        if !ready.load(Relaxed) {
+            return (tf!("{n} elementos encontrados", "{n} items found", n = thousands(all)), String::new(), 0, 0);
         }
-        if let Some(dialog) = dialog {
-            hide(&dialog);
-        }
-        hand.join().unwrap()
+        (tf!("{done} de {all} elementos", "{done} of {all} items", done = thousands(done.min(all)), all = thousands(all)), work.now.lock().unwrap().clone(), done as u64, all.max(1) as u64)
+    };
+    let left = watched(window, t!("Eliminando", "Deleting"), &work.stop, tell, || {
+        let hands = if disk_of(first).solid { 8 } else { 4 };
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(hands).build().unwrap();
+        pool.install(|| {
+            let items: Vec<(&PathBuf, Option<Item>)> = paths.par_iter().map(|p| (p, work.top(p))).collect();
+            ready.store(true, Relaxed);
+            items.par_iter().filter(|(path, item)| item.as_ref().is_some_and(|item| !work.erase(path, item))).map(|(path, _)| (*path).clone()).collect::<Vec<_>>()
+        })
     });
-    (!work.stop.load(Relaxed)).then_some(left)
+    // Si se canceló cuando ya no quedaba nada, está todo borrado.
+    Wiped { stopped: work.stop.load(Relaxed) && !left.is_empty(), left, busy: work.busy.into_inner().unwrap() }
 }
 
 /// Avisa a las demás ventanas de lo que ya no está.
@@ -452,6 +631,12 @@ mod tests {
         ];
         assert_eq!(card(r"D:\.fabric", 0x043B_BCE6, 0x01DD_3CDB_8066_FB80), real);
         assert_eq!(size_in(&real), 0x043B_BCE6);
+        assert_eq!(origin_in(&real), Some((r"D:\.fabric".into(), 0x01DD_3CDB_8066_FB80)));
+        // La de antes: sin el largo, y con la ruta rellena de ceros.
+        let mut old = [&1u64.to_le_bytes()[..], &real[8..24], &real[28..]].concat();
+        old.resize(544, 0);
+        assert_eq!(origin_in(&old), Some((r"D:\.fabric".into(), 0x01DD_3CDB_8066_FB80)));
+        assert!(origin_in(&real[..20]).is_none() && origin_in(b"").is_none());
         assert_eq!(card_of(Path::new(r"C:\x\$RAB12CD.txt")), Some(PathBuf::from(r"C:\x\$IAB12CD.txt")));
         assert_eq!(card_of(Path::new(r"C:\x\otro.txt")), None);
     }
@@ -510,6 +695,9 @@ mod tests {
         let was = plain(&zone.join("cosas.de"));
         let (steps, _) = recycle(std::slice::from_ref(&was));
         if let [Step::Binned { now, .. }] = steps.as_slice() {
+            // Se ve en la papelera con su nombre y su sitio de antes.
+            let row = list().into_iter().find(|r| r.path().eq_ignore_ascii_case(now)).unwrap();
+            assert!(row.shown() == "cosas.de" && row.dir && row.size == Some(10) && row.was.as_deref() == Some(plain(&zone).as_str()));
             // Mientras tanto ha aparecido otra con su nombre: no se pisa.
             fs::create_dir(zone.join("cosas.de")).unwrap();
             assert!(restore(now, &was).is_err() && long(now).is_dir());
@@ -520,10 +708,8 @@ mod tests {
         }
         // Lo especial es cosa de Windows.
         fs::write(zone.join("fijo.txt"), "x").unwrap();
-        let mut rights = fs::metadata(zone.join("fijo.txt")).unwrap().permissions();
-        rights.set_readonly(true);
-        fs::set_permissions(zone.join("fijo.txt"), rights).unwrap();
         let fixed = plain(&zone.join("fijo.txt"));
+        unsafe { SetFileAttributesW(wide(&fixed).as_ptr(), FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_READONLY) };
         assert_eq!(recycle(&[fixed.clone(), "C:\\".into()]), (vec![], vec![fixed, "C:\\".into()]));
         assert_eq!(wipe(0, std::slice::from_ref(&zone)), Some(vec![]));
         assert!(!zone.exists());
@@ -541,6 +727,12 @@ mod tests {
         // Con uno abierto, se queda ese y se dice; lo de alrededor sí se va.
         let open = fs::OpenOptions::new().read(true).share_mode(0).open(zone.join(r"cosas.de\dentro\b.txt")).unwrap();
         assert_eq!(wipe(0, &[zone.join("cosas.de")]), Some(vec![zone.join("cosas.de")]));
+        // Se sabe cuál es y quién lo tiene, también cuando iba a la papelera: entonces no se mueve nada.
+        let mine = [plain(&zone.join("cosas.de"))];
+        assert_eq!(wipe_all(0, &[zone.join("cosas.de")]).busy, [plain(&zone.join(r"cosas.de\dentro\b.txt"))]);
+        assert_eq!(who_has(&[plain(&zone.join(r"cosas.de\dentro\b.txt"))]).len(), 1);
+        let sent = recycle_all(0, &mine);
+        assert!(sent.steps.is_empty() && (sent.busy.len() == 1 || !sent.left.is_empty()), "{:?}", sent.busy);
         assert!(zone.join(r"cosas.de\dentro\b.txt").exists() && !zone.join(r"cosas.de\a ñ.txt").exists());
         drop(open);
         assert_eq!(wipe(0, &[zone.join("cosas.de")]), Some(vec![]));

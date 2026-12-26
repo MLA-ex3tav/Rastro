@@ -394,9 +394,30 @@ mod tests {
             }
             let Some(d) = crate::office::open(&path.to_string_lossy(), &extension) else { continue };
             println!("{name}: {} páginas, {} elementos, {} imágenes, {}, {:?}", d.pages.len(), d.pages.iter().map(|p| p.items.len()).sum::<usize>(), d.images.len(), d.summary, time.elapsed());
-            let images: Vec<_> = d.images.iter().map(crate::style::Bitmap::new).collect();
+            let painter = crate::canvas::Painter::new();
+            for (index, levels) in crate::picture::Raw::open_all(&d.images, &(0..d.images.len()).collect::<Vec<_>>()) {
+                painter.set_image(index, &levels);
+            }
+            println!("  con imágenes: {:?}", time.elapsed());
             for (i, page) in d.pages.iter().enumerate().take(6) {
-                save(format!("{name}-{i}"), &crate::document::snapshot(page, &images, 1.0));
+                let (w, h) = (page.width as i32, (page.height as i32).min(4000));
+                for turn in 0..2 {
+                    let time = std::time::Instant::now();
+                    let picture = crate::document::snapshot(w, h, |dc, clip| painter.draw(dc, clip, |c| { c.clear(0xFF_FFFF); c.page(page, 0.0, 0.0, 1.0) }));
+                    if i == 0 {
+                        println!("  pintar{}: {:?}", if turn > 0 { " otra vez" } else { "" }, time.elapsed());
+                    }
+                    save(format!("{name}-{i}"), &picture);
+                }
+            }
+            for (i, grid) in d.grids.iter().enumerate().take(6) {
+                let fonts = crate::grid::Fonts::default();
+                for (part, scroll) in [(0.0, 0.0), (120.0, 300.0)].into_iter().enumerate() {
+                    let time = std::time::Instant::now();
+                    let picture = crate::document::snapshot(1100, 700, |dc, clip| grid.paint(dc, clip, 1.0, scroll, &crate::style::theme(), &fonts, &painter, Some((3, 1))));
+                    println!("  hoja {i}: {:?}", time.elapsed());
+                    save(format!("{name}-{i}-{part}"), &picture);
+                }
             }
         }
     }

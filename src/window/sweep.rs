@@ -55,7 +55,7 @@ fn first(count: usize, past: impl Fn(usize) -> bool) -> usize {
 impl Ui {
     /// Donde está dibujada una fila o una miniatura.
     fn row_area(&self, row: usize) -> RECT {
-        let thumbs = self.as_thumbs.get();
+        let thumbs = self.view.get() == View::Thumbs;
         let mut area = RECT { left: if thumbs { LVIR_ICON } else { LVIR_BOUNDS } as i32, ..unsafe { zeroed() } };
         unsafe { SendMessageW(self.list, LVM_GETITEMRECT, row, &mut area as *mut _ as isize) };
         if thumbs {
@@ -75,7 +75,7 @@ impl Ui {
 
     /// A la derecha del nombre, o en otra columna.
     fn beside_name(&self, row: usize, x: i32) -> bool {
-        if self.as_thumbs.get() {
+        if self.view.get() != View::List {
             return false;
         }
         let Some(name) = self.rows.borrow().get(row).map(|r| wide(r.shown())) else { return true };
@@ -160,7 +160,7 @@ impl Ui {
             return HashSet::new();
         }
         let touches = |r: RECT| r.left < area.right && r.right > area.left;
-        if !self.as_thumbs.get() {
+        if self.view.get() == View::List {
             return if touches(self.row_area(start)) { (start..end).collect() } else { HashSet::new() };
         }
         // Todas las filas de miniaturas tienen las mismas columnas.
@@ -208,7 +208,7 @@ impl Ui {
     /// Alto de los títulos de las columnas, si se ven.
     fn head(&self) -> i32 {
         let mut head: RECT = unsafe { zeroed() };
-        if !self.as_thumbs.get() {
+        if self.view.get() == View::List {
             unsafe { GetClientRect(self.header, &mut head) };
         }
         head.bottom
@@ -220,7 +220,7 @@ impl Ui {
         let mut seen: RECT = unsafe { zeroed() };
         unsafe { GetClientRect(self.list, &mut seen) };
         let past = if now.y >= seen.bottom { now.y - seen.bottom + 1 } else { (now.y - self.head()).min(0) };
-        let row = if self.as_thumbs.get() || self.rows.borrow().is_empty() { self.px(12) } else { let r = self.row_area(0); r.bottom - r.top };
+        let row = if self.view.get() != View::List || self.rows.borrow().is_empty() { self.px(12) } else { let r = self.row_area(0); r.bottom - r.top };
         let steps = 1 + past.abs() / self.px(30).max(1);
         if past != 0 {
             let before = self.origin().y;

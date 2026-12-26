@@ -30,6 +30,7 @@ use crate::{
     index::{Group, Index},
     measure,
     picture::{self, Picture},
+    trash,
     undo::Undo,
     update::News,
     wire::Message,
@@ -216,6 +217,12 @@ impl App {
     /// Llega ya en orden: con muchísimos archivos, ordenarlos en la ventana se notaría.
     pub fn list(&'static self, turn: u64, (key, down): (folder::Key, bool), place: Place, step: Move, choose: Option<String>) {
         thread::spawn(move || {
+            if place == Place::Bin {
+                let mut rows = trash::list();
+                folder::sort(&mut rows, key, down);
+                let total = rows.len();
+                return self.send(Event::Listed { turn, listing: Listing { place, step, choose, rows: Ok(rows), total } });
+            }
             let Place::Folder(path) = &place else {
                 let mut step = step;
                 return folder::drives(|rows| {
@@ -243,6 +250,22 @@ impl App {
             }
             let total = rows.as_ref().map_or(0, Vec::len);
             self.send(Event::Listed { turn, listing: Listing { place, step, choose, rows, total } });
+        });
+    }
+
+    /// Busca entre lo borrado, por el nombre que tenía. El índice no lo conoce.
+    pub fn search_bin(&'static self, turn: u64, step: Move, query: String) {
+        thread::spawn(move || {
+            let filter = Filter::parse(&query);
+            let fold = |text: &str| { let mut out = Vec::new(); crate::index::fold(text, &mut out); out };
+            let words: Vec<Vec<u8>> = filter.words.split_whitespace().map(fold).collect();
+            let mut rows = trash::list();
+            rows.retain(|row| {
+                let name = fold(&row.label);
+                words.iter().all(|w| memchr::memmem::find(&name, w).is_some()) && filter.accepts(&name, row.dir) && filter.fits(row.size, row.modified)
+            });
+            let total = rows.len();
+            self.send(Event::Listed { turn, listing: Listing { place: Place::Search { folder: folder::BIN.into(), query }, step, choose: None, rows: Ok(rows), total } });
         });
     }
 
@@ -310,9 +333,22 @@ impl App {
         });
     }
 
+    /// Las papeleras de todos los discos.
+    pub fn watch_bin(&'static self, turn: u64) -> Watch {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        thread::spawn(move || trash::folders().iter().for_each(|bin| self.watch_with(turn, &copy::plain(bin), stopped.clone())));
+        Watch(stop)
+    }
+
     pub fn watch(&'static self, turn: u64, path: &str) -> Watch {
         let stop = Arc::new(AtomicBool::new(false));
-        let (stopped, path) = (stop.clone(), wide(path));
+        self.watch_with(turn, path, stop.clone());
+        Watch(stop)
+    }
+
+    fn watch_with(&'static self, turn: u64, path: &str, stopped: Arc<AtomicBool>) {
+        let path = wide(path);
         thread::spawn(move || {
             let filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE;
             let handle: HANDLE = unsafe { FindFirstChangeNotificationW(path.as_ptr(), 0, filter) };
@@ -347,7 +383,6 @@ impl App {
                 self.send(Event::Changed { turn });
             }
         });
-        Watch(stop)
     }
 
     pub fn branch(&'static self, item: isize, path: String) {

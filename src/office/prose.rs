@@ -36,11 +36,11 @@ impl Book {
     fn add(&mut self, p: &Paragraph, new_page: bool) {
         if !self.full() {
             let lines = lines_of(&self.m, p, WIDTH);
-            self.flow.add(Block::Lines { lines, before: p.before, after: p.after, page_before: new_page, fill: p.fill });
+            self.flow.add(Block::Lines { lines, before: p.before, after: p.after, page_before: new_page, fill: p.fill, floats: Vec::new() });
         }
     }
 
-    fn finish(self, images: Vec<crate::picture::Picture>, unit: [&str; 2]) -> Option<Document> {
+    fn finish(self, images: Vec<crate::picture::Raw>, unit: [&str; 2]) -> Option<Document> {
         let full = self.full();
         let pages = self.flow.pages;
         if pages.iter().all(|p| p.items.is_empty()) {
@@ -51,7 +51,7 @@ impl Book {
             1 => format!("1 {}", unit[0]),
             n => format!("{n} {}", unit[1]),
         };
-        Some(Document { pages, images, summary, natural: false })
+        Some(Document { pages, images, summary, grids: Vec::new() })
     }
 }
 
@@ -603,7 +603,7 @@ mod tests {
         assert_eq!(all[0], ("Hola".into(), 30.0, true));
         assert_eq!(all[2], ("dos".into(), SIZE, true));
         let words: Vec<&str> = all.iter().map(|t| t.0.as_str()).collect();
-        assert_eq!(words[3..], ["1.", "x", "2.", "y", "let", "a;", "a", "b", "c", "d", "☑", "z"]);
+        assert_eq!(words[3..], ["1.", "x", "2.", "y", "let a;", "a", "b", "c", "d", "☑", "z"]);
         assert!(markdown("").is_none());
     }
 

@@ -264,7 +264,7 @@ unsafe fn open(folder: PathBuf, pending: bool) -> Vec<String> {
 
 const STYLE: u32 = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
 
-fn time_left(seconds: f64) -> String {
+pub fn time_left(seconds: f64) -> String {
     let seconds = seconds.ceil() as u64;
     match seconds {
         0..5 => t!("quedan unos segundos", "a few seconds left").into(),

@@ -45,6 +45,10 @@ tr:
 en: 1 item
 tr:
 
+# es: 1 línea
+en: 1 line
+tr:
+
 # es: queda 1 min
 en: 1 min left
 tr:
@@ -485,6 +489,10 @@ tr:
 en: Date
 tr:
 
+# es: Fecha de eliminación
+en: Date deleted
+tr:
+
 # es: Fecha de modificación
 en: Date modified
 tr:
@@ -505,12 +513,20 @@ tr:
 en: Delete (Del)
 tr:
 
+# es: Eliminar para siempre\tSupr
+en: Delete forever\tDel
+tr:
+
 # es: ¿Eliminar {n} elementos para siempre? No se puede deshacer.
 en: Delete {n} items forever? This can't be undone.
 tr:
 
 # es: ¿Eliminar «{name}» para siempre? No se puede deshacer.
 en: Delete “{name}” forever? This can't be undone.
+tr:
+
+# es: Elimina para siempre todo lo que hay en la papelera
+en: Deletes everything in the Recycle Bin forever
 tr:
 
 # es: Eliminando
@@ -575,6 +591,10 @@ tr:
 
 # es: Vaciar la papelera…
 en: Empty Recycle Bin…
+tr:
+
+# es: Vaciar papelera
+en: Empty bin
 tr:
 
 # es: Carpeta vacía
@@ -695,6 +715,10 @@ tr:
 
 # es: Preparando la búsqueda…
 en: Getting search ready…
+tr:
+
+# es: Ir a la carpeta en la que estaba
+en: Go to the folder it was in
 tr:
 
 # es: Caché gráfica
@@ -1001,6 +1025,14 @@ tr:
 en: Move to the other side
 tr:
 
+# es: ¿Mover {what} a la papelera?
+en: Move {what} to the Recycle Bin?
+tr:
+
+# es: Moviendo a la papelera
+en: Moving to the Recycle Bin
+tr:
+
 # es: Moviendo {what} a «{target}»
 en: Moving {what} to “{target}”
 tr:
@@ -1089,6 +1121,10 @@ tr:
 en: Not enough room: the destination drive needs {size} more
 tr:
 
+# es: No se ha eliminado todo
+en: Not everything was deleted
+tr:
+
 # es: Ahora no
 en: Not now
 tr:
@@ -1107,6 +1143,10 @@ tr:
 
 # es: No hay nada elegido
 en: Nothing is selected
+tr:
+
+# es: No se ha restaurado nada
+en: Nothing was restored
 tr:
 
 # es: noviembre
@@ -1221,6 +1261,10 @@ tr:
 en: Opening “{name}”… The drive is slow to respond; you can keep using Rastro meanwhile
 tr:
 
+# es: Dónde estaba
+en: Original location
+tr:
+
 # es: Otros
 en: Other
 tr:
@@ -1323,6 +1367,10 @@ tr:
 
 # es: Propiedades\tAlt+Entrar
 en: Properties\tAlt+Enter
+tr:
+
+# es: Devuelve lo elegido a la carpeta en la que estaba
+en: Puts what you selected back in the folder it was in
 tr:
 
 # es: Rastro - lo que no salió.txt
@@ -1461,8 +1509,16 @@ tr:
 en: Reserved or no permission to see it
 tr:
 
+# es: Restaurar
+en: Restore
+tr:
+
 # es: Restaurar las pestañas de la sesión anterior
 en: Restore tabs from the previous session
+tr:
+
+# es: Restaurado donde estaba
+en: Restored to where it was
 tr:
 
 # es: Resultados
@@ -1525,12 +1581,20 @@ tr:
 en: Select a file to see it
 tr:
 
+# es: Seleccionar todo\tCtrl+A
+en: Select all\tCtrl+A
+tr:
+
 # es: Elegir las copias
 en: Select the copies
 tr:
 
 # es: septiembre
 en: September
+tr:
+
+# es: Serie {n}
+en: Series {n}
 tr:
 
 # es: Ajustes
@@ -1563,6 +1627,10 @@ tr:
 
 # es: Diapositiva {i}
 en: Slide {i}
+tr:
+
+# es: En su carpeta ya hay algo con el mismo nombre: {what}.\n\n¿Restaurar con otro nombre?
+en: Something with the same name is already in its folder: {what}.\n\nRestore with another name?
 tr:
 
 # es: Espacio en {folder}
@@ -1615,6 +1683,10 @@ tr:
 
 # es: La papelera está vacía
 en: The Recycle Bin is empty
+tr:
+
+# es: La papelera está vacía.
+en: The Recycle Bin is empty.
 tr:
 
 # es: La papelera se quedó a medio vaciar
@@ -1771,6 +1843,10 @@ tr:
 
 # es: Para abrirlo, cópialo antes a otra carpeta
 en: To open it, copy it to another folder first
+tr:
+
+# es: Para sacarlo de la papelera, usa «Restaurar»
+en: To take it out of the Recycle Bin, use “Restore”
 tr:
 
 # es: Hoy
@@ -1943,6 +2019,10 @@ tr:
 
 # es: Vídeos
 en: Videos
+tr:
+
+# es: Ver\tEspacio
+en: View\tSpace
 tr:
 
 # es: Ver la lista
@@ -2229,6 +2309,10 @@ tr:
 en: rename
 tr:
 
+# es: restaurar
+en: restore
+tr:
+
 # es: resultado
 en: result
 tr:
@@ -2317,8 +2401,16 @@ tr:
 en: {files} files in {seconds} s
 tr:
 
+# es: {free} disponibles de {all}
+en: {free} free of {all}
+tr:
+
 # es: quedan {hours} h {minutes} min
 en: {hours} h {minutes} min left
+tr:
+
+# es: {lines} líneas
+en: {lines} lines
 tr:
 
 # es: {many} elementos
@@ -2349,6 +2441,18 @@ tr:
 en: {n} items
 tr:
 
+# es: {n} elementos comprobados
+en: {n} items checked
+tr:
+
+# es: {n} elementos encontrados
+en: {n} items found
+tr:
+
+# es: {n} elementos restaurados donde estaban
+en: {n} items restored to where they were
+tr:
+
 # es: {n} elementos no se comprimieron bien
 en: {n} items weren't compressed properly
 tr:
@@ -2371,6 +2475,10 @@ tr:
 
 # es: {n} programas
 en: {n} programs
+tr:
+
+# es: {n} restaurados; {lost} no han podido volver
+en: {n} restored; {lost} couldn't go back
 tr:
 
 # es: {n} diapositivas
@@ -2429,8 +2537,20 @@ tr:
 en: {total} sheets
 tr:
 
+# es: {what} no cabe en la papelera de ese disco, o está desactivada.\n\n¿Eliminar para siempre? No se puede deshacer.
+en: {what} won't fit in that drive's Recycle Bin, or it's turned off.\n\nDelete forever? This can't be undone.
+tr:
+
 # es: Ya existe «{name}»
 en: “{name}” already exists
+tr:
+
+# es: No se puede eliminar «{name}» porque otro programa lo está usando.\n\nCiérralo y pulsa Reintentar.
+en: “{name}” can't be deleted because another program is using it.\n\nClose it and press Retry.
+tr:
+
+# es: No se puede eliminar «{name}» porque está abierto en:\n\n{who}\n\nCiérralo y pulsa Reintentar.
+en: “{name}” can't be deleted because it's open in:\n\n{who}\n\nClose it and press Retry.
 tr:
 
 # es: No se puede entrar en «{name}» ni como administrador
