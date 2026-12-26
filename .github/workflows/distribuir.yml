@@ -28,6 +28,9 @@ jobs:
           winget validate --manifest $dir
           if ($LASTEXITCODE -notin 0, -1978335192) { throw 'La ficha no vale' }
           $PSNativeCommandUseErrorActionPreference = $true
+          # Con una ficha suelta winget trata el instalador como bajado de Internet y sale SmartScreen, que espera un clic.
+          # Desde su catálogo lo marca como de confianza; aquí, en una máquina de usar y tirar, se apaga.
+          reg add HKLM\SOFTWARE\Policies\Microsoft\Windows\System /v EnableSmartScreen /t REG_DWORD /d 0 /f
           $run = Start-Process winget "install --manifest $dir --accept-package-agreements --accept-source-agreements --disable-interactivity --verbose-logs" -PassThru -NoNewWindow
           if (!$run.WaitForExit(90000)) {
             Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'rastro|winget' } | Format-List Name, ProcessId, ParentProcessId, CommandLine
