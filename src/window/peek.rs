@@ -24,7 +24,7 @@ impl Ui {
 
     fn worth_seeing(&self) -> bool {
         // La carpeta de la que se acaba de salir queda elegida sola: subir no abre el panel.
-        let chosen = |r: &Row| if r.dir { r.label.is_empty() && self.arrived.borrow().as_ref() != Some(&r.path()) } else { preview::viewable(&r.extension()) };
+        let chosen = |r: &Row| if r.dir { !r.folder.is_empty() && self.arrived.borrow().as_ref() != Some(&r.path()) } else { preview::viewable(&r.extension()) };
         matches!(self.selected().as_slice(), [one] if self.rows.borrow().get(*one).is_some_and(chosen))
     }
 

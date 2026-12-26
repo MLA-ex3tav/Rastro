@@ -2141,6 +2141,7 @@ mod tests {
             assert!(there("a\\c\\mio.txt") && there("a\\s.txt") && !there("a\\c\\2.txt") && !there("a\\c\\sub") && !there("a\\c\\vacía"));
             assert!(there("de\\c\\2.txt") && there("de\\c\\sub\\1.txt") && there("de\\c\\vacía"));
         }
+        crate::trash::tidy(&fs::canonicalize(&folder).unwrap());
         fs::remove_dir_all(folder).unwrap();
     }
 

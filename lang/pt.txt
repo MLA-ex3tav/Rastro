@@ -45,6 +45,10 @@ tr: . Não foi possível medir {n} pastas: o Windows nega o acesso
 en: 1 item
 tr: 1 item
 
+# es: 1 línea
+en: 1 line
+tr: 1 linha
+
 # es: queda 1 min
 en: 1 min left
 tr: falta 1 min
@@ -112,6 +116,10 @@ tr: Adicionar “Abrir no Rastro” ao menu do botão direito
 # es: Al reiniciar Rastro
 en: After restarting
 tr: Ao reiniciar
+
+# es: Todas las canciones suenan igual de altas. Pulsa para quitarlo
+en: All songs play equally loud. Click to turn it off
+tr: Todas as músicas tocam no mesmo volume. Clique para desativar
 
 # es: Por orden alfabético
 en: Alphabetical order
@@ -485,6 +493,10 @@ tr: Recortar (Ctrl+X)
 en: Date
 tr: Data
 
+# es: Fecha de eliminación
+en: Date deleted
+tr: Data de exclusão
+
 # es: Fecha de modificación
 en: Date modified
 tr: Data de modificação
@@ -505,6 +517,10 @@ tr: Excluir\tDel
 en: Delete (Del)
 tr: Excluir (Del)
 
+# es: Eliminar para siempre\tSupr
+en: Delete forever\tDel
+tr: Excluir para sempre\tDel
+
 # es: ¿Eliminar {n} elementos para siempre? No se puede deshacer.
 en: Delete {n} items forever? This can't be undone.
 tr: Excluir {n} itens para sempre? Isso não pode ser desfeito.
@@ -512,6 +528,10 @@ tr: Excluir {n} itens para sempre? Isso não pode ser desfeito.
 # es: ¿Eliminar «{name}» para siempre? No se puede deshacer.
 en: Delete “{name}” forever? This can't be undone.
 tr: Excluir “{name}” para sempre? Isso não pode ser desfeito.
+
+# es: Elimina para siempre todo lo que hay en la papelera
+en: Deletes everything in the Recycle Bin forever
+tr: Exclui para sempre tudo o que está na Lixeira
 
 # es: Eliminando
 en: Deleting
@@ -576,6 +596,10 @@ tr: Ejetar
 # es: Vaciar la papelera…
 en: Empty Recycle Bin…
 tr: Esvaziar Lixeira…
+
+# es: Vaciar papelera
+en: Empty bin
+tr: Esvaziar Lixeira
 
 # es: Carpeta vacía
 en: Empty folder
@@ -696,6 +720,10 @@ tr: Geral
 # es: Preparando la búsqueda…
 en: Getting search ready…
 tr: Preparando a pesquisa…
+
+# es: Ir a la carpeta en la que estaba
+en: Go to the folder it was in
+tr: Ir para a pasta onde estava
 
 # es: Caché gráfica
 en: Graphics cache
@@ -957,6 +985,10 @@ tr: Procurando duplicados… {files} arquivos
 en: Looking for programs…
 tr: Procurando programas…
 
+# es: Que todas las canciones suenen igual de altas
+en: Make all songs play equally loud
+tr: Tocar todas as músicas no mesmo volume
+
 # es: marzo
 en: March
 tr: março
@@ -1000,6 +1032,14 @@ tr: Montando imagem…
 # es: Mover al otro lado
 en: Move to the other side
 tr: Mover para o outro lado
+
+# es: ¿Mover {what} a la papelera?
+en: Move {what} to the Recycle Bin?
+tr: Mover {what} para a Lixeira?
+
+# es: Moviendo a la papelera
+en: Moving to the Recycle Bin
+tr: Movendo para a Lixeira
 
 # es: Moviendo {what} a «{target}»
 en: Moving {what} to “{target}”
@@ -1053,6 +1093,10 @@ tr: Nova guia (Ctrl+T)
 en: Newest first
 tr: Mais recentes primeiro
 
+# es: Canción siguiente (N)
+en: Next song (N)
+tr: Próxima música (N)
+
 # es: Sin nombre
 en: No name
 tr: Sem nome
@@ -1089,6 +1133,10 @@ tr: Memória insuficiente para exibir
 en: Not enough room: the destination drive needs {size} more
 tr: Não há espaço: faltam {size} no disco de destino
 
+# es: No se ha eliminado todo
+en: Not everything was deleted
+tr: Nem tudo foi excluído
+
 # es: Ahora no
 en: Not now
 tr: Agora não
@@ -1108,6 +1156,10 @@ tr: Nada pôde ser apagado: está em uso
 # es: No hay nada elegido
 en: Nothing is selected
 tr: Nada está selecionado
+
+# es: No se ha restaurado nada
+en: Nothing was restored
+tr: Nada foi restaurado
 
 # es: noviembre
 en: November
@@ -1221,6 +1273,10 @@ tr: Abrindo “{name}”…
 en: Opening “{name}”… The drive is slow to respond; you can keep using Rastro meanwhile
 tr: Abrindo “{name}”… O disco está demorando a responder; você pode continuar usando o Rastro
 
+# es: Dónde estaba
+en: Original location
+tr: Local original
+
 # es: Otros
 en: Other
 tr: Outros
@@ -1313,6 +1369,10 @@ tr: Visualização
 en: Preview panel (Alt+P). Space: large view
 tr: Painel de visualização (Alt+P). Espaço: visão ampla
 
+# es: Canción anterior (P)
+en: Previous song (P)
+tr: Música anterior (P)
+
 # es: Programas
 en: Programs
 tr: Programas
@@ -1324,6 +1384,10 @@ tr: Propriedades
 # es: Propiedades\tAlt+Entrar
 en: Properties\tAlt+Enter
 tr: Propriedades\tAlt+Enter
+
+# es: Devuelve lo elegido a la carpeta en la que estaba
+en: Puts what you selected back in the folder it was in
+tr: Devolve o que você selecionou à pasta onde estava
 
 # es: Rastro - lo que no salió.txt
 en: Rastro - what went wrong.txt
@@ -1461,9 +1525,17 @@ tr: Substituir por
 en: Reserved or no permission to see it
 tr: Reservado ou sem permissão para ver
 
+# es: Restaurar
+en: Restore
+tr: Restaurar
+
 # es: Restaurar las pestañas de la sesión anterior
 en: Restore tabs from the previous session
 tr: Restaurar as guias da sessão anterior
+
+# es: Restaurado donde estaba
+en: Restored to where it was
+tr: Restaurado para onde estava
 
 # es: Resultados
 en: Results
@@ -1525,6 +1597,10 @@ tr: Ver o que ocupa espaço
 en: Select a file to see it
 tr: Selecione um arquivo para vê-lo
 
+# es: Seleccionar todo\tCtrl+A
+en: Select all\tCtrl+A
+tr: Selecionar tudo\tCtrl+A
+
 # es: Elegir las copias
 en: Select the copies
 tr: Selecionar as cópias
@@ -1532,6 +1608,10 @@ tr: Selecionar as cópias
 # es: septiembre
 en: September
 tr: setembro
+
+# es: Serie {n}
+en: Series {n}
+tr: Série {n}
 
 # es: Ajustes
 en: Settings
@@ -1564,6 +1644,10 @@ tr: Ignorar
 # es: Diapositiva {i}
 en: Slide {i}
 tr: Slide {i}
+
+# es: En su carpeta ya hay algo con el mismo nombre: {what}.\n\n¿Restaurar con otro nombre?
+en: Something with the same name is already in its folder: {what}.\n\nRestore with another name?
+tr: Já existe algo com o mesmo nome na pasta: {what}.\n\nRestaurar com outro nome?
 
 # es: Espacio en {folder}
 en: Space in {folder}
@@ -1616,6 +1700,10 @@ tr: Esse nome não pode ser usado
 # es: La papelera está vacía
 en: The Recycle Bin is empty
 tr: A Lixeira está vazia
+
+# es: La papelera está vacía.
+en: The Recycle Bin is empty.
+tr: A Lixeira está vazia.
 
 # es: La papelera se quedó a medio vaciar
 en: The Recycle Bin was only partly emptied
@@ -1772,6 +1860,10 @@ tr: quinta-feira
 # es: Para abrirlo, cópialo antes a otra carpeta
 en: To open it, copy it to another folder first
 tr: Para abrir, copie antes para outra pasta
+
+# es: Para sacarlo de la papelera, usa «Restaurar»
+en: To take it out of the Recycle Bin, use “Restore”
+tr: Para tirar da Lixeira, use “Restaurar”
 
 # es: Hoy
 en: Today
@@ -1944,6 +2036,10 @@ tr: A versão {version} está disponível
 # es: Vídeos
 en: Videos
 tr: Vídeos
+
+# es: Ver\tEspacio
+en: View\tSpace
+tr: Ver\tEspaço
 
 # es: Ver la lista
 en: View list
@@ -2229,6 +2325,10 @@ tr: programas
 en: rename
 tr: a mudança de nome
 
+# es: restaurar
+en: restore
+tr: restaurar
+
 # es: resultado
 en: result
 tr: resultado
@@ -2317,9 +2417,17 @@ tr: {files} arquivos copiados. {missed} itens não puderam ser lidos ou são lin
 en: {files} files in {seconds} s
 tr: {files} arquivos em {seconds} s
 
+# es: {free} disponibles de {all}
+en: {free} free of {all}
+tr: {free} livres de {all}
+
 # es: quedan {hours} h {minutes} min
 en: {hours} h {minutes} min left
 tr: faltam {hours} h {minutes} min
+
+# es: {lines} líneas
+en: {lines} lines
+tr: {lines} linhas
 
 # es: {many} elementos
 en: {many} items
@@ -2349,6 +2457,18 @@ tr: {n} grupos de duplicados: {size} podem ser liberados. Botão direito › “
 en: {n} items
 tr: {n} itens
 
+# es: {n} elementos comprobados
+en: {n} items checked
+tr: {n} itens verificados
+
+# es: {n} elementos encontrados
+en: {n} items found
+tr: {n} itens encontrados
+
+# es: {n} elementos restaurados donde estaban
+en: {n} items restored to where they were
+tr: {n} itens restaurados para onde estavam
+
 # es: {n} elementos no se comprimieron bien
 en: {n} items weren't compressed properly
 tr: {n} itens não foram compactados corretamente
@@ -2372,6 +2492,10 @@ tr: {n} nomes vão mudar
 # es: {n} programas
 en: {n} programs
 tr: {n} programas
+
+# es: {n} restaurados; {lost} no han podido volver
+en: {n} restored; {lost} couldn't go back
+tr: {n} restaurados; {lost} não puderam voltar
 
 # es: {n} diapositivas
 en: {n} slides
@@ -2429,9 +2553,21 @@ tr: {total} arquivos
 en: {total} sheets
 tr: {total} planilhas
 
+# es: {what} no cabe en la papelera de ese disco, o está desactivada.\n\n¿Eliminar para siempre? No se puede deshacer.
+en: {what} won't fit in that drive's Recycle Bin, or it's turned off.\n\nDelete forever? This can't be undone.
+tr: {what} não cabe na Lixeira dessa unidade, ou ela está desativada.\n\nExcluir para sempre? Isso não pode ser desfeito.
+
 # es: Ya existe «{name}»
 en: “{name}” already exists
 tr: “{name}” já existe
+
+# es: No se puede eliminar «{name}» porque otro programa lo está usando.\n\nCiérralo y pulsa Reintentar.
+en: “{name}” can't be deleted because another program is using it.\n\nClose it and press Retry.
+tr: Não é possível excluir “{name}” porque outro programa está usando.\n\nFeche-o e clique em Repetir.
+
+# es: No se puede eliminar «{name}» porque está abierto en:\n\n{who}\n\nCiérralo y pulsa Reintentar.
+en: “{name}” can't be deleted because it's open in:\n\n{who}\n\nClose it and press Retry.
+tr: Não é possível excluir “{name}” porque está aberto em:\n\n{who}\n\nFeche-o e clique em Repetir.
 
 # es: No se puede entrar en «{name}» ni como administrador
 en: “{name}” can't be opened, even as an administrator

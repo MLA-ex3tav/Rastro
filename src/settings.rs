@@ -152,6 +152,15 @@ pub fn keep_volume(volume: f64) {
     let _ = install::write_number(SETTINGS, "Volume", (volume * 100.0).round() as u32);
 }
 
+/// Todas las canciones igual de altas. Sí, salvo que se quite.
+pub fn even_songs() -> bool {
+    install::read_number(SETTINGS, "EvenSongs") != Some(0)
+}
+
+pub fn keep_even_songs(on: bool) {
+    let _ = install::write_number(SETTINGS, "EvenSongs", on as u32);
+}
+
 /// Pegar con el motor propio y no con el de Windows.
 pub fn fast_copy() -> bool {
     install::read_number(SETTINGS, "FastCopy") != Some(0)

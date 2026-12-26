@@ -33,7 +33,7 @@ use crate::{
     folder::{self, Row},
     reader::PIPE_PREFIX,
     style::thousands,
-    trash,
+    progress::{self, Progress},
 };
 
 pub const FLAG: &str = "--look";
@@ -455,21 +455,19 @@ fn fetch_with(paths: &[String], folder: &str, tell: &mut dyn FnMut(&str, usize, 
     done
 }
 
-/// Copia a una carpeta normal, con la ventana de avance de Windows si tarda. No sustituye nada.
+/// Copia a una carpeta normal, con la ventana de avance si tarda. No sustituye nada.
 pub fn fetch(window: isize, paths: &[String], folder: &str) -> Fetched {
     let (start, mut dialog, mut tried, mut last) = (Instant::now(), None, false, Instant::now());
     let done = fetch_with(paths, folder, &mut |name, files, read, size| {
-        if !tried && start.elapsed() > trash::PATIENCE {
-            (dialog, tried) = (trash::show(window, t!("Copiando", "Copying")), true);
+        if !tried && start.elapsed() > progress::PATIENCE {
+            (dialog, tried) = (Some(Progress::open(window, t!("Copiando", "Copying"))), true);
         } else if last.elapsed() < Duration::from_millis(100) {
             return true;
         }
         last = Instant::now();
-        dialog.as_ref().is_none_or(|d| trash::progress(d, &tf!("{n} archivos copiados", "{n} files copied", n = thousands(files)), name, read, size))
+        dialog.as_ref().is_none_or(|d| d.tell(tf!("{n} archivos copiados", "{n} files copied", n = thousands(files)), name.to_owned(), read, size))
     });
-    if let Some(dialog) = dialog {
-        trash::hide(&dialog);
-    }
+    drop(dialog);
     done
 }
 

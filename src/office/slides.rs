@@ -1,11 +1,14 @@
 //! PowerPoint: cada diapositiva con sus formas, textos, tablas e imágenes en su sitio.
 //! Lo que una diapositiva no dice lo hereda de su diseño, y este de su patrón.
 
+use std::collections::HashMap;
+
+use rayon::prelude::*;
 use roxmltree::Node;
 
-use super::{DEEP, Links, Package, Palette, deep, emu, get, kid, kids, link, number, parse, walk};
+use super::{DEEP, Links, Package, Palette, chart, deep, emu, get, kid, kids, link, number, paint_of, parse, shapes, walk};
 use crate::{
-    document::{Align, Area, Document, Item, Measure, Page, Paragraph, Piece, Shape, Spacing, Style, lines_of},
+    document::{Align, Area, Document, Draw, Item, Measure, Page, Paint, Paragraph, Piece, Shape, Spacing, Style, lines_of},
     style::rgb,
 };
 
@@ -22,8 +25,51 @@ struct Text {
     bullet_color: Option<u32>,
 }
 
+/// Las piezas del archivo, ya leídas: así las diapositivas se componen a la vez.
+#[derive(Default)]
+struct Stock {
+    parts: HashMap<String, (String, Links)>,
+    pictures: HashMap<String, usize>,
+    palettes: HashMap<String, Palette>,
+}
+
+impl Stock {
+    /// Trae una pieza y lo que usa: imágenes, gráficos y esquemas.
+    fn bring(&mut self, package: &mut Package, part: &str) {
+        if part.is_empty() || self.parts.contains_key(part) {
+            return;
+        }
+        let Some(text) = package.text(part) else { return };
+        let links = package.links(part);
+        for (_, kind, target) in &links.0 {
+            match kind.as_str() {
+                "image" => {
+                    if let Some(index) = package.image(target) {
+                        self.pictures.insert(target.clone(), index);
+                    }
+                }
+                "chart" | "diagramData" | "diagramDrawing" if !self.parts.contains_key(target) => self.bring(package, target),
+                _ => {}
+            }
+        }
+        self.parts.insert(part.to_owned(), (text, links));
+    }
+
+    fn links(&self, part: &str) -> Links {
+        self.parts.get(part).map(|p| p.1.clone()).unwrap_or_default()
+    }
+
+    /// Una imagen con su recorte.
+    fn picture(&self, node: Node, links: &Links) -> Option<(usize, [f32; 4])> {
+        let set = kid(node, "blipFill")?;
+        let index = *self.pictures.get(links.id(link(kid(set, "blip")?, "embed")?)?)?;
+        let cut = kid(set, "srcRect");
+        Some((index, ["l", "t", "r", "b"].map(|side| cut.and_then(|c| number(c, side)).map_or(0.0, |v| (v / 100_000.0).clamp(-1.0, 0.95)))))
+    }
+}
+
 struct Slide<'a> {
-    package: &'a mut Package,
+    stock: &'a Stock,
     links: Links,
     palette: Palette,
     /// Las formas del diseño y del patrón, de donde se hereda.
@@ -37,11 +83,28 @@ struct Slide<'a> {
 
 /// Cómo pasar de las medidas de un grupo a las de la diapositiva.
 #[derive(Clone, Copy)]
-struct Frame {
-    x: f32,
-    y: f32,
-    sx: f32,
-    sy: f32,
+pub(super) struct Frame {
+    pub(super) x: f32,
+    pub(super) y: f32,
+    pub(super) sx: f32,
+    pub(super) sy: f32,
+}
+
+impl Frame {
+    /// El sitio que dice un `xfrm`.
+    pub(super) fn area(&self, set: Node) -> Option<Area> {
+        let side = |n, name| number(n, name).map(emu);
+        let (off, ext) = (kid(set, "off")?, kid(set, "ext")?);
+        Some(Area { x: self.x + side(off, "x")? * self.sx, y: self.y + side(off, "y")? * self.sy, w: side(ext, "cx")? * self.sx, h: side(ext, "cy")? * self.sy })
+    }
+
+    /// Las medidas de dentro de un grupo que ocupa `place`.
+    pub(super) fn inside(set: Node, place: Area) -> Option<Frame> {
+        let pair = |name, a, b| kid(set, name).and_then(|n| Some((emu(number(n, a)?), emu(number(n, b)?))));
+        let (from, size) = (pair("chOff", "x", "y")?, pair("chExt", "cx", "cy")?);
+        let (sx, sy) = (if size.0 > 0.0 { place.w / size.0 } else { 1.0 }, if size.1 > 0.0 { place.h / size.1 } else { 1.0 });
+        Some(Frame { x: place.x - from.0 * sx, y: place.y - from.1 * sy, sx, sy })
+    }
 }
 
 pub fn read(package: &mut Package) -> Option<Document> {
@@ -54,32 +117,48 @@ pub fn read(package: &mut Package) -> Option<Document> {
     let side = |name, or| size.and_then(|s| number(s, name)).map_or(or, emu).clamp(50.0, 6000.0);
     let (width, height) = (side("cx", 1280.0), side("cy", 720.0));
     let slides: Vec<String> = kid(root, "sldIdLst")?.children().filter_map(|s| link(s, "id")).filter_map(|id| links.id(id)).map(str::to_owned).collect();
-    let m = Measure::new();
-    let mut pages = Vec::new();
+    let mut stock = Stock::default();
+    // El diseño de cada diapositiva y el patrón de cada diseño.
+    let mut bases: HashMap<&str, (String, String)> = HashMap::new();
     for slide in slides.iter().take(SLIDES) {
-        let items = one(package, slide, kid(root, "defaultTextStyle"), &m, (width, height)).unwrap_or_default();
-        pages.push(Page { width, height, items });
+        stock.bring(package, slide);
+        let layout = stock.links(slide).kind("slideLayout").unwrap_or_default().to_owned();
+        stock.bring(package, &layout);
+        let master = stock.links(&layout).kind("slideMaster").unwrap_or_default().to_owned();
+        stock.bring(package, &master);
+        if !stock.palettes.contains_key(&master) {
+            let palette = Palette::read(package, stock.links(&master).kind("theme"));
+            stock.palettes.insert(master.clone(), palette);
+        }
+        bases.insert(slide, (layout, master));
     }
+    let known: HashMap<&str, roxmltree::Document> =
+        bases.values().flat_map(|(layout, master)| [layout, master]).filter_map(|part| Some((part.as_str(), parse(&stock.parts.get(part)?.0)?))).collect();
+    let (empty, defaults) = (parse("<x/>")?, kid(root, "defaultTextStyle"));
+    let pages: Vec<Page> = slides
+        .par_iter()
+        .take(SLIDES)
+        .map_init(Measure::new, |m, slide| {
+            let (layout, master) = &bases[slide.as_str()];
+            let of = |part: &String| known.get(part.as_str()).unwrap_or(&empty).root_element();
+            // Una diapositiva rota se queda en blanco; las demás, no.
+            let items = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| one(&stock, slide, (layout, of(layout)), (master, of(master)), defaults, m, (width, height))));
+            Page { width, height, items: items.ok().flatten().unwrap_or_default(), ..Page::default() }
+        })
+        .collect();
     let summary = match slides.len() {
         1 => t!("1 diapositiva", "1 slide").into(),
         n if n > SLIDES => tf!("{n} diapositivas (se ven {SLIDES})", "{n} slides ({SLIDES} shown)", n = n, SLIDES = SLIDES),
         n => tf!("{n} diapositivas", "{n} slides", n = n),
     };
-    Some(Document { pages, images: std::mem::take(&mut package.images), summary, natural: false })
+    Some(Document { pages, images: std::mem::take(&mut package.images), summary, grids: Vec::new() })
 }
 
-fn one(package: &mut Package, part: &str, defaults: Option<Node>, m: &Measure, (width, height): (f32, f32)) -> Option<Vec<Item>> {
-    let text = package.text(part)?;
-    let slide_links = package.links(part);
-    let layout_part = slide_links.kind("slideLayout").unwrap_or_default().to_owned();
-    let layout_text = package.text(&layout_part).unwrap_or_else(|| "<l/>".into());
-    let layout_links = package.links(&layout_part);
-    let master_part = layout_links.kind("slideMaster").unwrap_or_default().to_owned();
-    let master_text = package.text(&master_part).unwrap_or_else(|| "<m/>".into());
-    let master_links = package.links(&master_part);
-    let mut palette = Palette::read(package, master_links.kind("theme"));
-    let (slide, layout, master) = (parse(&text)?, parse(&layout_text)?, parse(&master_text)?);
-    let (slide, layout, master) = (slide.root_element(), layout.root_element(), master.root_element());
+fn one(stock: &Stock, part: &str, (layout_part, layout): (&String, Node), (master_part, master): (&String, Node), defaults: Option<Node>, m: &Measure, (width, height): (f32, f32)) -> Option<Vec<Item>> {
+    let slide = parse(&stock.parts.get(part)?.0)?;
+    let slide = slide.root_element();
+    let (slide_links, layout_links, master_links) = (stock.links(part), stock.links(layout_part), stock.links(master_part));
+    let mut palette = stock.palettes.get(master_part).cloned().unwrap_or_default();
     // El patrón puede cambiar qué color es «texto» y cuál «fondo».
     if let Some(map) = kid(master, "clrMap") {
         let named = |name| get(map, name).and_then(|n| palette.named(n));
@@ -100,9 +179,9 @@ fn one(package: &mut Package, part: &str, defaults: Option<Node>, m: &Measure, (
         if let Some(bg) = walk(root, &["cSld", "bg"]) {
             let area = Area { x: 0.0, y: 0.0, w: width, h: height };
             background = if let Some(set) = kid(bg, "bgPr") {
-                match picture_in(set, links, package) {
-                    Some(index) => Some(Item::Image { area, index }),
-                    None => paint_of(set, &palette).map(|c| Item::Shape { area, shape: Shape::Box, fill: Some(c), line: None }),
+                match stock.picture(set, links) {
+                    Some((index, crop)) => Some(Item::Image { area, index, crop }),
+                    None => paint_of(set, &palette).map(|p| filled(area, p)),
                 }
             } else {
                 kid(bg, "bgRef").and_then(|r| palette.color(r)).map(|c| Item::Shape { area, shape: Shape::Box, fill: Some(c), line: None })
@@ -116,7 +195,7 @@ fn one(package: &mut Package, part: &str, defaults: Option<Node>, m: &Measure, (
     for (root, links, shown, skip) in layers {
         let Some(shapes) = tree(root).filter(|_| shown) else { continue };
         let mut reader = Slide {
-            package, links, palette: palette.clone(),
+            stock, links, palette: palette.clone(),
             above: [tree(layout), tree(master)].into_iter().flatten().collect(),
             styles: kid(master, "txStyles"), defaults, m, items: Vec::new(),
         };
@@ -126,18 +205,35 @@ fn one(package: &mut Package, part: &str, defaults: Option<Node>, m: &Measure, (
     Some(items)
 }
 
-fn picture_in(node: Node, links: &Links, package: &mut Package) -> Option<usize> {
-    let part = walk(node, &["blipFill", "blip"]).and_then(|b| link(b, "embed")).and_then(|id| links.id(id))?.to_owned();
-    package.image(&part)
+/// Un color para lo que no admite degradados: el del medio.
+fn flat_of(node: Node, palette: &Palette) -> Option<u32> {
+    match paint_of(node, palette)? {
+        Paint::Solid(color, _) => Some(color),
+        Paint::Fade(stops, _) => stops.get(stops.len() / 2).map(|s| s.1),
+    }
 }
 
-/// El color de relleno. De un degradado, el del medio.
-fn paint_of(node: Node, palette: &Palette) -> Option<u32> {
-    if let Some(solid) = kid(node, "solidFill") {
-        return palette.color(solid);
+fn filled(area: Area, paint: Paint) -> Item {
+    match paint {
+        Paint::Solid(color, cover) if cover > 0.99 => Item::Shape { area, shape: Shape::Box, fill: Some(color), line: None },
+        paint => Item::Path { area, draws: outline(&area, Shape::Box), fill: Some(paint), line: None },
     }
-    let stops: Vec<Node> = kids(walk(node, &["gradFill", "gsLst"])?, "gs").collect();
-    palette.color(*stops.get(stops.len() / 2)?)
+}
+
+/// El contorno de una forma sencilla, para rellenarlo con un degradado o dejar ver lo de debajo.
+fn outline(a: &Area, shape: Shape) -> Vec<Draw> {
+    if let Shape::Round(part) = shape {
+        let (l, t, r, b, c) = (a.x, a.y, a.x + a.w, a.y + a.h, a.w.min(a.h) * part);
+        let k = c * 0.4477;
+        return vec![
+            Draw::Move(l + c, t), Draw::Line(r - c, t), Draw::Curve([r - k, t, r, t + k, r, t + c]), Draw::Line(r, b - c), Draw::Curve([r, b - k, r - k, b, r - c, b]), Draw::Line(l + c, b),
+            Draw::Curve([l + k, b, l, b - k, l, b - c]), Draw::Line(l, t + c), Draw::Curve([l, t + k, l + k, t, l + c, t]), Draw::Close,
+        ];
+    }
+    if shape == Shape::Oval {
+        return shapes::oval(a.x + a.w / 2.0, a.y + a.h / 2.0, a.w / 2.0, a.h / 2.0);
+    }
+    vec![Draw::Move(a.x, a.y), Draw::Line(a.x + a.w, a.y), Draw::Line(a.x + a.w, a.y + a.h), Draw::Line(a.x, a.y + a.h), Draw::Close]
 }
 
 impl<'a> Slide<'a> {
@@ -152,18 +248,25 @@ impl<'a> Slide<'a> {
             match node.tag_name().name() {
                 "sp" | "cxnSp" => self.shape(node, frame),
                 "pic" => {
-                    if let (Some(area), Some(index)) = (self.area(node, frame), picture_in(node, &self.links, self.package)) {
-                        self.items.push(Item::Image { area, index });
+                    if let (Some(area), Some((index, crop))) = (self.area(node, frame), self.stock.picture(node, &self.links)) {
+                        let (angle, flip) = turn(node);
+                        let mut items = vec![Item::Image { area, index, crop }];
+                        // El borde de la foto, si lo lleva.
+                        if let Some((paint, width, dashed)) = stroke_of(node, &self.palette) {
+                            items.push(Item::Path { area, draws: outline(&area, Shape::Box), fill: None, line: Some((paint, width, dashed)) });
+                        }
+                        self.items.append(&mut turned(items, area, angle, flip));
                     }
                 }
                 "grpSp" => {
-                    let inner = walk(node, &["grpSpPr", "xfrm"]).and_then(|x| {
-                        let pair = |name, a, b| kid(x, name).and_then(|n| Some((emu(number(n, a)?), emu(number(n, b)?))));
-                        let (at, size, from, inside) = (pair("off", "x", "y")?, pair("ext", "cx", "cy")?, pair("chOff", "x", "y")?, pair("chExt", "cx", "cy")?);
-                        let (sx, sy) = (frame.sx * if inside.0 > 0.0 { size.0 / inside.0 } else { 1.0 }, frame.sy * if inside.1 > 0.0 { size.1 / inside.1 } else { 1.0 });
-                        Some(Frame { x: frame.x + at.0 * frame.sx - from.0 * sx, y: frame.y + at.1 * frame.sy - from.1 * sy, sx, sy })
-                    });
+                    let set = walk(node, &["grpSpPr", "xfrm"]);
+                    let area = set.and_then(|x| frame.area(x));
+                    let inner = area.and_then(|a| Frame::inside(set?, a));
+                    let before = std::mem::take(&mut self.items);
                     self.shapes(node, inner.unwrap_or(frame), skip, deep + 1);
+                    let items = std::mem::replace(&mut self.items, before);
+                    let angle = set.and_then(|x| number(x, "rot")).filter(|_| area.is_some()).unwrap_or(0.0) / 60_000.0;
+                    self.items.append(&mut turned(items, area.unwrap_or(Area { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }), angle, (false, false)));
                 }
                 "graphicFrame" => self.graphic(node, frame),
                 "AlternateContent" => {
@@ -203,40 +306,21 @@ impl<'a> Slide<'a> {
 
     fn shape(&mut self, node: Node, frame: Frame) {
         let Some(area) = self.area(node, frame) else { return };
-        let set = kid(node, "spPr");
         let look = kid(node, "style");
-        let line = set.and_then(|s| kid(s, "ln"));
-        let stroke = match line {
-            Some(l) if kid(l, "noFill").is_some() => None,
-            Some(l) => paint_of(l, &self.palette).or_else(|| look.and_then(|s| kid(s, "lnRef")).and_then(|r| self.palette.color(r))),
-            None => look.and_then(|s| kid(s, "lnRef")).filter(|r| get(*r, "idx") != Some("0")).and_then(|r| self.palette.color(r)),
-        };
-        let stroke = stroke.map(|c| (c, line.and_then(|l| number(l, "w")).map_or(1.0, emu).clamp(0.5, 60.0)));
-        let paint = match set {
-            Some(s) if kid(s, "noFill").is_some() => None,
-            Some(s) => paint_of(s, &self.palette).or_else(|| look.and_then(|s| kid(s, "fillRef")).filter(|r| get(*r, "idx") != Some("0")).and_then(|r| self.palette.color(r))),
-            None => None,
-        };
-        let paint = paint.or_else(|| if set.is_some_and(|s| kid(s, "noFill").is_some()) { None } else { self.parents(node).into_iter().find_map(|p| paint_of(kid(p, "spPr")?, &self.palette)) });
-        let kind = set.and_then(|s| kid(s, "prstGeom")).and_then(|g| get(g, "prst")).unwrap_or("rect");
-        let transform = deep_transform(node);
-        let flips = |name| transform.and_then(|t| get(t, name)).is_some_and(|v| v == "1" || v == "true");
-        let shape = match kind {
-            k if k.contains("ellipse") || k == "donut" || k == "chord" || k == "pie" => Shape::Oval,
-            k if k.starts_with("round") || k == "flowChartAlternateProcess" => Shape::Round,
-            "line" => Shape::Line(flips("flipH") != flips("flipV")),
-            k if k.contains("onnector") => Shape::Line(flips("flipH") != flips("flipV")),
-            _ => Shape::Box,
-        };
-        if let Some(index) = set.and_then(|s| picture_in(s, &self.links, self.package)) {
-            self.items.push(Item::Image { area, index });
-        } else if paint.is_some() || stroke.is_some() {
-            self.items.push(Item::Shape { area, shape, fill: paint.filter(|_| !matches!(shape, Shape::Line(_))), line: stroke });
-        }
+        let (angle, _) = turn(node);
+        let above = self.parents(node).into_iter().find_map(|p| paint_of(kid(p, "spPr")?, &self.palette));
+        let picture = kid(node, "spPr").and_then(|s| self.stock.picture(s, &self.links));
+        let mut items = figure(node, area, &self.palette, above, picture);
+        let before = std::mem::take(&mut self.items);
         if let Some(body) = kid(node, "txBody") {
             let color = look.and_then(|s| kid(s, "fontRef")).and_then(|r| self.palette.color(r));
-            self.text(node, body, area, color);
+            // En un esquema, el texto puede ir en otro sitio que la forma.
+            let place = kid(node, "txXfrm").and_then(|x| frame.area(x));
+            self.text(node, body, place.unwrap_or(area), color);
         }
+        items.append(&mut self.items);
+        self.items = before;
+        self.items.append(&mut turned(items, area, angle, (false, false)));
     }
 
     fn text(&mut self, node: Node, body: Node, area: Area, color: Option<u32>) {
@@ -404,21 +488,39 @@ impl<'a> Slide<'a> {
         style.face.strike = get(set, "strike").map_or(style.face.strike, |v| v != "noStrike");
         style.raised = number(set, "baseline").map_or(style.raised, |v| if v > 0.0 { 1 } else if v < 0.0 { -1 } else { 0 });
         text.caps = get(set, "cap").map_or(text.caps, |v| v != "none");
-        style.color = paint_of(set, &self.palette).unwrap_or(style.color);
+        style.color = flat_of(set, &self.palette).unwrap_or(style.color);
         if let Some(name) = kid(set, "latin").and_then(|f| get(f, "typeface")) {
             style.face.family = self.palette.font(name).into();
+        }
+    }
+
+    /// Un esquema de SmartArt: PowerPoint guarda sus formas ya colocadas en otra pieza.
+    fn scheme(&mut self, ids: Node, area: Area) {
+        let stock = self.stock;
+        let data = link(ids, "dm").and_then(|id| self.links.id(id)).and_then(|p| stock.parts.get(p));
+        let id = data.and_then(|d| d.0.split_once("relId=\"")).and_then(|d| d.1.split_once('"')).map(|d| d.0);
+        let part = id.and_then(|id| self.links.id(id)).or_else(|| self.links.kind("diagramDrawing")).and_then(|p| stock.parts.get(p));
+        let xml = part.and_then(|(text, links)| Some((parse(text)?, links.clone())));
+        let Some((xml, links)) = xml else {
+            return self.items.append(&mut chart::placed(None, &self.palette, self.m, area));
+        };
+        if let Some(tree) = kid(xml.root_element(), "spTree") {
+            let own = std::mem::replace(&mut self.links, links);
+            self.shapes(tree, Frame { x: area.x, y: area.y, sx: 1.0, sy: 1.0 }, false, 1);
+            self.links = own;
         }
     }
 
     fn graphic(&mut self, node: Node, frame: Frame) {
         let Some(area) = self.area(node, frame) else { return };
         let Some(table) = deep(node, "tbl") else {
-            // Gráficos y SmartArt: se marca el sitio, que es mejor que un hueco sin explicación.
-            let style = Style { color: rgb(0x808080), ..Style::new("Segoe UI", 16.0) };
-            let text = t!("Gráfico: se ve al abrirlo", "Chart: open the file to see it").to_owned();
-            let x = area.x + (area.w - self.m.width(&style, &text)) / 2.0;
-            self.items.push(Item::Shape { area, shape: Shape::Box, fill: None, line: Some((rgb(0xC0C0C0), 1.0)) });
-            self.items.push(Item::Text { x, y: area.y + area.h / 2.0, style, text });
+            let data = deep(node, "graphicData");
+            if let Some(ids) = data.and_then(|d| kid(d, "relIds")) {
+                return self.scheme(ids, area);
+            }
+            let part = data.and_then(|d| kid(d, "chart")).and_then(|c| link(c, "id")).and_then(|id| self.links.id(id));
+            let text = part.and_then(|p| self.stock.parts.get(p)).map(|p| p.0.as_str());
+            self.items.append(&mut chart::placed(text, &self.palette, self.m, area));
             return;
         };
         let grid: Vec<f32> = kid(table, "tblGrid").map(|g| kids(g, "gridCol").map(|c| number(c, "w").map_or(60.0, emu) * frame.sx).collect()).unwrap_or_default();
@@ -441,7 +543,7 @@ impl<'a> Slide<'a> {
                 }
                 let head = first && at == 0;
                 let set = kid(cell, "tcPr");
-                let own = set.and_then(|s| paint_of(s, &self.palette));
+                let own = set.and_then(|s| flat_of(s, &self.palette));
                 // El estilo de tabla habitual: cabecera de color y filas alternas.
                 let usual = if head { Some(accent) } else if banded { Some(super::from_hsl(h, s, if at % 2 == 1 { 0.88 } else { 0.94 })) } else { None };
                 let fill = if set.is_some_and(|s| kid(s, "noFill").is_some()) { None } else { own.or(usual) };
@@ -463,10 +565,104 @@ impl<'a> Slide<'a> {
     }
 }
 
+/// El dibujo de una forma, sin su texto ni su giro. `above` es el relleno que hereda.
+pub(super) fn figure(node: Node, area: Area, palette: &Palette, above: Option<Paint>, picture: Option<(usize, [f32; 4])>) -> Vec<Item> {
+    let set = kid(node, "spPr");
+    let look = kid(node, "style");
+    let stroke = stroke_of(node, palette);
+    let hollow = set.is_some_and(|s| kid(s, "noFill").is_some());
+    let styled = |name| look.and_then(|s| kid(s, name)).filter(|r| get(*r, "idx") != Some("0")).and_then(|r| palette.shade(r)).map(|(c, a)| Paint::Solid(c, a));
+    let paint = set.filter(|_| !hollow).and_then(|s| paint_of(s, palette).or_else(|| styled("fillRef")));
+    let paint = paint.or_else(|| if hollow { None } else { above });
+    let geometry = set.and_then(|s| kid(s, "prstGeom"));
+    let kind = geometry.and_then(|g| get(g, "prst")).unwrap_or("rect");
+    let adjusts = shapes::adjusts(geometry);
+    let flip = turn(node).1;
+    let straight = kind == "line" || kind.starts_with("straightConnector");
+    let shape = match kind {
+        "ellipse" | "flowChartConnector" => Shape::Oval,
+        "roundRect" | "flowChartAlternateProcess" => Shape::Round(adjusts.get("adj").copied().unwrap_or(16_667.0).clamp(0.0, 50_000.0) / 100_000.0),
+        "flowChartTerminator" => Shape::Round(0.5),
+        _ if straight => Shape::Line(flip.0 != flip.1),
+        _ => Shape::Box,
+    };
+    let own = set.and_then(|s| kid(s, "custGeom")).and_then(|g| shapes::custom(g, &area)).or_else(|| shapes::preset(kind, &adjusts, &area));
+    let mut drawn = Vec::new();
+    if let Some((index, crop)) = picture {
+        drawn.push(Item::Image { area, index, crop });
+    } else if paint.is_some() || stroke.is_some() {
+        let open = straight || kind == "arc" || kind.contains("onnector") && kind != "flowChartConnector" || kind.ends_with("Bracket") || kind.ends_with("Brace");
+        let paint = paint.filter(|_| !open);
+        let plain = own.is_none() && matches!(paint, None | Some(Paint::Solid(_, 0.99..))) && matches!(stroke, None | Some((Paint::Solid(_, 0.99..), _, false)));
+        if plain {
+            let color = |p: &Paint| if let Paint::Solid(c, _) = p { *c } else { 0 };
+            drawn.push(Item::Shape { area, shape, fill: paint.as_ref().map(color), line: stroke.as_ref().map(|s| (color(&s.0), s.1)) });
+        } else {
+            let draws = own.unwrap_or_else(|| match shape {
+                Shape::Line(true) => vec![Draw::Move(area.x, area.y + area.h), Draw::Line(area.x + area.w, area.y)],
+                Shape::Line(false) => vec![Draw::Move(area.x, area.y), Draw::Line(area.x + area.w, area.y + area.h)],
+                shape => outline(&area, shape),
+            });
+            drawn.push(Item::Path { area, draws, fill: paint, line: stroke.clone() });
+        }
+        if open && let Some((paint, width, _)) = &stroke {
+            drawn.extend(tips(node, area, shape, paint, *width));
+        }
+    }
+    // El reflejo es solo del dibujo: el texto se sigue leyendo.
+    let flip = if straight { (false, false) } else { flip };
+    turned(drawn, area, 0.0, flip)
+}
+
+/// La raya del borde: color, grosor y si es discontinua.
+pub(super) fn stroke_of(node: Node, palette: &Palette) -> Option<(Paint, f32, bool)> {
+    let line = kid(node, "spPr").and_then(|s| kid(s, "ln"));
+    let named = kid(node, "style").and_then(|s| kid(s, "lnRef"));
+    let usual = || named.filter(|r| get(*r, "idx") != Some("0")).and_then(|r| palette.shade(r)).map(|(c, a)| Paint::Solid(c, a));
+    let paint = match line {
+        Some(l) if kid(l, "noFill").is_some() => None,
+        Some(l) => paint_of(l, palette).or_else(usual),
+        None => usual(),
+    }?;
+    let dashed = line.and_then(|l| kid(l, "prstDash")).and_then(|d| get(d, "val")).is_some_and(|d| d != "solid");
+    Some((paint, line.and_then(|l| number(l, "w")).map_or(1.0, emu).clamp(0.5, 60.0), dashed))
+}
+
+/// Las puntas de flecha de una línea recta.
+fn tips(node: Node, area: Area, shape: Shape, paint: &Paint, width: f32) -> Vec<Item> {
+    let Shape::Line(rises) = shape else { return Vec::new() };
+    let Some(line) = kid(node, "spPr").and_then(|s| kid(s, "ln")) else { return Vec::new() };
+    let has = |name| kid(line, name).and_then(|e| get(e, "type")).is_some_and(|t| t != "none");
+    let (_, flip) = turn(node);
+    let (left, right) = if rises { ((area.x, area.y + area.h), (area.x + area.w, area.y)) } else { ((area.x, area.y), (area.x + area.w, area.y + area.h)) };
+    // Reflejada a lo ancho, empieza por la derecha.
+    let (start, end) = if flip.0 { (right, left) } else { (left, right) };
+    let tip = |from: (f32, f32), to: (f32, f32)| {
+        let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+        let long = (dx * dx + dy * dy).sqrt().max(0.01);
+        let (ux, uy, size) = (dx / long, dy / long, (width * 3.5).max(6.0));
+        let (bx, by, half) = (to.0 - ux * size, to.1 - uy * size, size * 0.45);
+        let draws = vec![Draw::Move(to.0, to.1), Draw::Line(bx - uy * half, by + ux * half), Draw::Line(bx + uy * half, by - ux * half), Draw::Close];
+        Item::Path { area: Area { x: to.0 - size, y: to.1 - size, w: size * 2.0, h: size * 2.0 }, draws, fill: Some(paint.clone()), line: None }
+    };
+    has("tailEnd").then(|| tip(start, end)).into_iter().chain(has("headEnd").then(|| tip(end, start))).collect()
+}
+
+/// Cuánto gira una forma, en grados, y hacia dónde se refleja.
+pub(super) fn turn(node: Node) -> (f32, (bool, bool)) {
+    let set = deep_transform(node);
+    let flips = |name| set.and_then(|t| get(t, name)).is_some_and(|v| v == "1" || v == "true");
+    (set.and_then(|t| number(t, "rot")).unwrap_or(0.0) / 60_000.0, (flips("flipH"), flips("flipV")))
+}
+
+pub(super) fn turned(items: Vec<Item>, area: Area, angle: f32, flip: (bool, bool)) -> Vec<Item> {
+    if items.is_empty() || angle.abs() < 0.01 && flip == (false, false) { items } else { vec![Item::Turned { area, angle, flip, items }] }
+}
+
 fn left_of(item: &Item) -> f32 {
     match item {
         Item::Text { x, .. } => *x,
-        Item::Shape { area, .. } | Item::Image { area, .. } => area.x,
+        Item::Shape { area, .. } | Item::Image { area, .. } | Item::Path { area, .. } | Item::Turned { area, .. } => area.x,
     }
 }
 

@@ -43,9 +43,9 @@ use crate::{
     copier, copy, disk, drop,
     folder::{self, History, Key, Move, Place, Row, crumbs, wide},
     guard,
-    install, mount, picker, rename,
+    install, media, mount, picker, rename,
     shell::{self, Chosen},
-    preview::{Preview, WM_VIEW},
+    preview::{Preview, WM_VIEW, ask},
     settings::{self, Action},
     trash,
     style::{self, Bitmap, Theme, draw, fill, round, text_of, text_width, thousands},
@@ -74,6 +74,9 @@ const TIMER_LEAVE: usize = 7;
 const CHECK_EVERY: u32 = 30 * 60 * 1000;
 /// Lado de las miniaturas.
 const THUMB: i32 = 96;
+/// Lo que ocupa un disco con su barra, y el lado de su dibujo.
+const TILE: (i32, i32) = (290, 76);
+const DRIVE: i32 = 48;
 const CF_HDROP: u32 = 15;
 
 const ID_ADDRESS: usize = 1;
@@ -103,9 +106,9 @@ const UPDATE: usize = 26;
 const NOW: usize = 27;
 const LATER: usize = 28;
 const FILTER: usize = 29;
+const RESTORE: usize = 30;
+const EMPTY_BIN: usize = 31;
 // Solo en menús y teclado.
-const TERMINAL: usize = 30;
-const PROPERTIES: usize = 31;
 const DELETE_FOREVER: usize = 32;
 const COPY_PATH: usize = 33;
 const OPEN: usize = 34;
@@ -129,7 +132,7 @@ const MOUNT: usize = 49;
 const UNMOUNT: usize = 50;
 const EJECT: usize = 51;
 const MAKE_ISO: usize = 52;
-const EMPTY_BIN: usize = 53;
+const TERMINAL: usize = 53;
 /// El menú de Windows, con lo que añaden los demás programas.
 const MORE: usize = 54;
 const OPEN_WITH: usize = 55;
@@ -137,6 +140,9 @@ const AS_ADMIN: usize = 56;
 const PASTE_INTO: usize = 57;
 const CLEAN: usize = 58;
 const PROGRAMS: usize = 59;
+const PROPERTIES: usize = 60;
+/// La carpeta en la que estaba algo borrado.
+const ORIGIN: usize = 61;
 
 struct Button {
     id: usize,
@@ -151,7 +157,7 @@ const fn icon_button(id: usize, glyph: &'static str, name: Text, tip: Text) -> B
     Button { id, glyph, name, tip, wide: false }
 }
 
-const BUTTONS: [Button; 20] = [
+const BUTTONS: [Button; 22] = [
     icon_button(BACK, "\u{E72B}", Text("Atrás", "Back"), Text("Atrás (Alt+Izquierda)", "Back (Alt+Left)")),
     icon_button(FORWARD, "\u{E72A}", Text("Adelante", "Forward"), Text("Adelante (Alt+Derecha)", "Forward (Alt+Right)")),
     icon_button(UP, "\u{E74A}", Text("Subir", "Up"), Text("Subir una carpeta (Alt+Arriba)", "Up one folder (Alt+Up)")),
@@ -172,6 +178,8 @@ const BUTTONS: [Button; 20] = [
     Button { id: NOW, glyph: "", name: Text("Actualizar ahora", "Update now"), tip: Text("Descarga la versión nueva y vuelve a abrir esta carpeta", "Downloads the new version and reopens this folder"), wide: true },
     Button { id: LATER, glyph: "", name: Text("Más tarde", "Later"), tip: Text("Vuelve a avisar mañana", "Reminds you again tomorrow"), wide: true },
     icon_button(FILTER, "\u{E71C}", Text("Filtros", "Filters"), Text("Buscar por tipo, tamaño o fecha", "Search by type, size or date")),
+    Button { id: RESTORE, glyph: "\u{E7A7}", name: Text("Restaurar", "Restore"), tip: Text("Devuelve lo elegido a la carpeta en la que estaba", "Puts what you selected back in the folder it was in"), wide: true },
+    Button { id: EMPTY_BIN, glyph: "\u{E74D}", name: Text("Vaciar papelera", "Empty bin"), tip: Text("Elimina para siempre todo lo que hay en la papelera", "Deletes everything in the Recycle Bin forever"), wide: true },
 ];
 
 /// El aviso de versión nueva, sobre la esquina de la lista.
@@ -196,8 +204,8 @@ const fn column(key: Key, title: Text, width: i32, right: bool) -> Column {
 }
 
 /// Tipos de lista, cada uno con sus columnas y su orden.
-const KINDS: usize = 5;
-/// Columnas de una carpeta, de una búsqueda, de "Este equipo", del espacio y de los duplicados.
+const KINDS: usize = 6;
+/// Columnas de una carpeta, de una búsqueda, de "Este equipo", del espacio, de los duplicados y de la papelera.
 const COLUMNS: [&[Column]; KINDS] = [
     &[
         column(Key::Name, Text("Nombre", "Name"), 360, false),
@@ -229,15 +237,24 @@ const COLUMNS: [&[Column]; KINDS] = [
         column(Key::Size, Text("Tamaño", "Size"), 90, true),
         column(Key::Modified, Text("Fecha de modificación", "Date modified"), 140, false),
     ],
+    &[
+        column(Key::Name, Text("Nombre", "Name"), 300, false),
+        column(Key::Folder, Text("Dónde estaba", "Original location"), 300, false),
+        column(Key::Modified, Text("Fecha de eliminación", "Date deleted"), 150, false),
+        column(Key::Size, Text("Tamaño", "Size"), 100, true),
+        column(Key::Kind, Text("Tipo", "Type"), 170, false),
+    ],
 ];
 
 fn layout_of(place: &Place) -> usize {
     match place {
         Place::Folder(_) => 0,
+        Place::Search { folder, .. } if folder::is_bin(folder) => 5,
         Place::Search { .. } => 1,
         Place::Computer => 2,
         Place::Sizes(_) => 3,
         Place::Twins(_) => 4,
+        Place::Bin => 5,
     }
 }
 
@@ -301,6 +318,11 @@ fn is_system(drive: &str) -> bool {
     std::env::var("SystemDrive").is_ok_and(|d| drive.trim_end_matches('\\').eq_ignore_ascii_case(&d))
 }
 
+/// Lo que tiene sentido con cosas ya borradas. Para sacarlas está «Restaurar».
+fn in_bin_too(command: usize) -> bool {
+    matches!(command, BACK | FORWARD | UP | REFRESH | DELETE | DELETE_FOREVER | THUMBS | PANEL | SPLIT | NEW_TAB | CLOSE_TAB | SETTINGS | EVERYWHERE | UPDATE | CHECK_UPDATE | NOW | LATER | FILTER | RESTORE | EMPTY_BIN | ORIGIN | OPEN | UNDO | CLEAN | PROGRAMS)
+}
+
 fn can_paste() -> bool {
     unsafe { IsClipboardFormatAvailable(CF_HDROP) != 0 || IsClipboardFormatAvailable(RegisterClipboardFormatW(w!("FileGroupDescriptorW"))) != 0 }
 }
@@ -328,11 +350,22 @@ fn within(path: &str, folders: &[String]) -> bool {
     folders.iter().any(|f| path.strip_prefix(f.to_lowercase().trim_end_matches('\\')).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\')))
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum View {
+    List,
+    Thumbs,
+    /// Los discos, cada uno con su barra.
+    Tiles,
+}
+
 /// Una lista de archivos con todo lo suyo. Hay dos: la segunda solo se ve al partir la ventana.
 struct Pane {
     list: HWND,
     header: HWND,
+    /// En miniaturas, donde se pueda elegir.
     as_thumbs: Cell<bool>,
+    /// Cómo se está dibujando.
+    view: Cell<View>,
     rows: RefCell<Vec<Row>>,
     total: Cell<usize>,
     history: RefCell<History>,
@@ -356,7 +389,7 @@ struct Pane {
     size_watch: RefCell<Option<Watch>>,
 }
 
-const SORTS: [(Key, bool); KINDS] = [(Key::Name, false), (Key::Relevance, false), (Key::Name, false), (Key::Weight, true), (Key::Group, false)];
+const SORTS: [(Key, bool); KINDS] = [(Key::Name, false), (Key::Relevance, false), (Key::Name, false), (Key::Weight, true), (Key::Group, false), (Key::Modified, true)];
 
 impl Pane {
     fn new(list: HWND) -> Pane {
@@ -364,6 +397,7 @@ impl Pane {
             list,
             header: unsafe { SendMessageW(list, LVM_GETHEADER, 0, 0) } as HWND,
             as_thumbs: Cell::new(false),
+            view: Cell::new(View::List),
             rows: RefCell::default(),
             total: Cell::new(0),
             history: RefCell::new(History::new()),
@@ -382,6 +416,11 @@ impl Pane {
             next_watch: RefCell::default(),
             size_watch: RefCell::default(),
         }
+    }
+
+    /// En la papelera, o buscando en ella.
+    fn in_bin(&self) -> bool {
+        folder::is_bin(self.history.borrow().now.folder())
     }
 }
 
@@ -471,6 +510,10 @@ struct Ui {
     /// Cada pestaña dibujada y su X.
     tab_areas: RefCell<Vec<(RECT, RECT)>>,
     hot_tab: Cell<Option<(usize, bool)>>,
+    /// Los discos, en una lista corriente en vez de con sus barras.
+    plain_drives: Cell<bool>,
+    /// La barra tiene ahora los botones de la papelera.
+    bin_bar: Cell<bool>,
     /// Alto de las pestañas la última vez que se colocó todo.
     strip_was: Cell<i32>,
     /// La carpeta sobre la que se está arrastrando algo: lista y fila.
@@ -505,6 +548,8 @@ struct Ui {
     /// Lo que se está viendo.
     viewed: RefCell<Option<Viewed>>,
     viewed_row: Cell<usize>,
+    /// Las canciones de la carpeta de la que suena, para seguir con la siguiente.
+    songs: RefCell<Vec<Row>>,
     /// `None` mientras se leen.
     /// Con el turno en que se dibujó por última vez.
     thumbs: RefCell<HashMap<ThumbKey, (Option<Bitmap>, u32)>>,
@@ -680,6 +725,8 @@ unsafe fn create(start: Place, choose: Option<String>, session: &str, keeps: boo
             keeps: Cell::new(keeps),
             tab_areas: RefCell::default(),
             hot_tab: Cell::new(None),
+            plain_drives: Cell::new(false),
+            bin_bar: Cell::new(false),
             strip_was: Cell::new(0),
             drop_row: Cell::new(None),
             drop_right: Cell::new(false),
@@ -703,6 +750,7 @@ unsafe fn create(start: Place, choose: Option<String>, session: &str, keeps: boo
             arrived: RefCell::default(),
             viewed: RefCell::default(),
             viewed_row: Cell::new(0),
+            songs: RefCell::default(),
             thumbs: RefCell::default(),
             thumb_turn: Cell::default(),
             blank: Cell::new(0),
@@ -749,7 +797,7 @@ unsafe fn create(start: Place, choose: Option<String>, session: &str, keeps: boo
         AddClipboardFormatListener(window);
         ui.update_buttons();
         if settings::thumbs() {
-            ui.each(|| ui.show_thumbs(true));
+            ui.each(|| ui.as_thumbs.set(true));
         }
         match read_session(session) {
             (visits, _) if visits.is_empty() => ui.navigate(start, Move::New, choose),
@@ -915,9 +963,8 @@ impl Ui {
         self.total.set(kept.total);
         let count = kept.rows.len();
         *self.rows.borrow_mut() = kept.rows;
-        if self.as_thumbs.get() != kept.as_thumbs {
-            self.show_thumbs(kept.as_thumbs);
-        }
+        self.as_thumbs.set(kept.as_thumbs);
+        self.apply_view();
         self.set_columns(layout_of(&place));
         self.sort_arrows();
         unsafe {
@@ -940,6 +987,11 @@ impl Ui {
             let turn = self.next_turn();
             self.watched.set(turn);
             *self.watch.borrow_mut() = Some(self.app.watch(turn, path));
+        }
+        if place == Place::Bin {
+            let turn = self.next_turn();
+            self.watched.set(turn);
+            *self.watch.borrow_mut() = Some(self.app.watch_bin(turn));
         }
         self.navigate(place, Move::Stay, None);
     }
@@ -1192,6 +1244,7 @@ impl Ui {
                 ImageList_Destroy(old_blank);
             }
             self.each(|| _ = SendMessageW(self.list, LVM_SETICONSPACING, 0, (self.px(THUMB + 46) << 16 | self.px(THUMB + 32)) as isize));
+            self.each(|| self.set_tile_size());
             self.thumbs.borrow_mut().clear();
             self.preview.look(self.theme.get(), self.dpi.get());
             self.tree_icons();
@@ -1300,8 +1353,18 @@ impl Ui {
             place(self.search, a.search.left + self.px(34), inside(&a.search), a.search.right - a.search.left - self.px(70), line);
             place(self.button(FILTER), a.search.right - self.px(30), a.search.top + self.px(3), self.px(27), a.search.bottom - a.search.top - self.px(6));
             let mut x = self.px(8);
-            place(self.button(NEW_FOLDER), x, top, self.px(130), tall);
+            // En la papelera no se crea ni se copia: en su sitio van «Restaurar» y «Vaciar».
+            let bin = self.panes[self.front.get()].in_bin();
+            self.bin_bar.set(bin);
+            for id in [NEW_FOLDER, CUT, COPY, PASTE, RENAME] {
+                ShowWindow(self.button(id), if bin { SW_HIDE } else { SW_SHOWNA });
+            }
+            for id in [RESTORE, EMPTY_BIN] {
+                ShowWindow(self.button(id), if bin { SW_SHOWNA } else { SW_HIDE });
+            }
+            place(self.button(if bin { RESTORE } else { NEW_FOLDER }), x, top, self.px(130), tall);
             x += self.px(130) + self.px(13);
+            place(self.button(EMPTY_BIN), x, top, self.px(152), tall);
             for id in CUT..=DELETE {
                 place(self.button(id), x, top, size, tall);
                 x += self.px(40);
@@ -1596,13 +1659,13 @@ impl Ui {
             _ if disabled => t.bar,
             _ if is(CDIS_SELECTED) => t.pressed,
             _ if is(CDIS_HOT) => t.hot,
-            _ if info.id == THUMBS && self.as_thumbs.get() => t.pressed,
+            _ if info.id == THUMBS && self.view.get() != View::List => t.pressed,
             _ if info.id == PANEL && (self.panel_open() || self.large.get()) => t.pressed,
             _ if info.id == SPLIT && self.split.get() => t.pressed,
             _ if filtering => t.pressed,
             _ => floor,
         };
-        let border = if is(CDIS_FOCUS) { t.text } else if info.id >= EVERYWHERE && info.id != FILTER { t.line } else { back };
+        let border = if is(CDIS_FOCUS) { t.text } else if matches!(info.id, EVERYWHERE | UPDATE) { t.line } else { back };
         round(dc, &area, self.px(4), back, border);
         let color = if disabled { t.disabled } else { t.text };
         if info.wide {
@@ -1705,7 +1768,7 @@ impl Ui {
     }
 
     fn row_image(&self, row: &Row) -> i32 {
-        let own = !row.label.is_empty() || (!row.dir && matches!(row.extension().as_str(), "exe" | "ico" | "lnk" | "url" | "scr" | "cur" | "appref-ms"));
+        let own = row.folder.is_empty() || (!row.dir && matches!(row.extension().as_str(), "exe" | "ico" | "lnk" | "url" | "scr" | "cur" | "appref-ms"));
         let system = if own { self.own_icon(&row.path()) } else { None };
         self.image(system.unwrap_or_else(|| self.kind(row).0))
     }
@@ -1741,10 +1804,12 @@ impl Ui {
             }
             *self.next_watch.borrow_mut() = match &place {
                 Place::Folder(path) => Some(self.app.watch(turn, path)),
+                Place::Bin => Some(self.app.watch_bin(turn)),
                 _ => None,
             };
         }
         match place {
+            Place::Search { folder, query } if folder::is_bin(&folder) => self.app.search_bin(turn, step, query),
             Place::Search { folder, query } => {
                 self.app_index();
                 let stop = Default::default();
@@ -1825,7 +1890,7 @@ impl Ui {
                     Some(bitmap) => drop(self.thumbs.borrow_mut().insert(key, (bitmap, self.thumb_turn.get()))),
                     None => drop(self.thumbs.borrow_mut().remove(&key)),
                 }
-                if self.panes.iter().any(|p| p.as_thumbs.get()) {
+                if self.panes.iter().any(|p| p.view.get() != View::List) {
                     self.repaint_lists();
                 }
             }
@@ -1985,6 +2050,7 @@ impl Ui {
         unsafe {
             if !same {
                 self.set_columns(kind);
+                self.apply_view();
             }
             let flags = if same { LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL } else { 0 };
             SendMessageW(self.list, LVM_SETITEMCOUNT, count, flags as isize);
@@ -2169,7 +2235,8 @@ impl Ui {
 
     fn edit_address(&self) {
         unsafe {
-            SetWindowTextW(self.address, wide(self.now().folder()).as_ptr());
+            let now = self.now();
+            SetWindowTextW(self.address, wide(if self.in_bin() { Place::Bin.title() } else { now.folder().to_owned() }.as_str()).as_ptr());
             ShowWindow(self.address, SW_SHOW);
             SetFocus(self.address);
             SendMessageW(self.address, EM_SETSEL, 0, -1);
@@ -2261,9 +2328,11 @@ impl Ui {
         };
         if !chosen.is_empty() {
             text += &format!("     {}", plural(chosen.len(), t!("elemento seleccionado", "item selected"), t!("elementos seleccionados", "items selected")));
-            if now != Place::Computer && chosen.iter().all(|r| !r.dir) {
+            if now != Place::Computer && (self.in_bin() || chosen.iter().all(|r| !r.dir)) {
                 text += &format!("  {}", style::short_size(chosen.iter().filter_map(|r| r.size).sum()));
             }
+        } else if now == Place::Bin && count > 0 {
+            text += &format!("  {}", style::short_size(self.rows.borrow().iter().filter_map(|r| r.size).sum()));
         }
         if *self.count_text.borrow() != text {
             *self.count_text.borrow_mut() = text;
@@ -2278,10 +2347,12 @@ impl Ui {
     fn allowed(&self, command: usize) -> bool {
         let history = self.history.borrow();
         let files = history.now != Place::Computer;
-        if needs_more(command) && guard::covers(history.now.folder()) {
+        let chosen = || unsafe { SendMessageW(self.list, LVM_GETSELECTEDCOUNT, 0, 0) } > 0;
+        if needs_more(command) && guard::covers(history.now.folder()) || folder::is_bin(history.now.folder()) && !in_bin_too(command) {
             return false;
         }
         match command {
+            RESTORE | ORIGIN => folder::is_bin(history.now.folder()) && chosen(),
             BACK => history.peek(Move::Back).is_some(),
             FORWARD => history.peek(Move::Forward).is_some(),
             UP => history.now.up().is_some(),
@@ -2309,6 +2380,9 @@ impl Ui {
     }
 
     fn update_buttons(&self) {
+        if self.bin_bar.get() != self.in_bin() {
+            self.layout();
+        }
         for (button, info) in self.buttons.iter().zip(&BUTTONS) {
             unsafe {
                 let on = self.allowed(info.id) as i32;
@@ -2346,6 +2420,8 @@ impl Ui {
                     self.app.start_index();
                 }
                 self.own_icons.borrow_mut().clear();
+                // El dibujo de un disco cambia sin que cambie nada en él: al bloquearlo, por ejemplo.
+                self.thumbs.borrow_mut().retain(|key, _| key.0.len() > 3);
                 self.refresh(None);
             }
             NEW_FOLDER => {
@@ -2380,7 +2456,7 @@ impl Ui {
                 // Las rutas se fijan ahora, aunque haya que esperar a que el visor suelte el archivo.
                 let paths = self.chosen_paths();
                 let held = self.release_for(&paths);
-                *self.deleting.borrow_mut() = Some((paths, command == DELETE_FOREVER));
+                *self.deleting.borrow_mut() = Some((paths, command == DELETE_FOREVER || self.in_bin()));
                 if held {
                     unsafe { SetTimer(self.window, TIMER_DELETE, 300, None) };
                 } else {
@@ -2388,9 +2464,15 @@ impl Ui {
                 }
             }
             EMPTY_BIN => self.empty_bin(None),
+            RESTORE => self.restore_chosen(),
+            ORIGIN => {
+                if let Some(folder) = self.chosen().first().and_then(|r| r.was.clone()).filter(|f| !f.is_empty()) {
+                    self.navigate(Place::Folder(folder.into()), Move::New, None);
+                }
+            }
             CLEAN => chores::open(self.window, Chore::Clean),
             PROGRAMS => chores::open(self.window, Chore::Programs),
-            THUMBS => self.show_thumbs(!self.as_thumbs.get()),
+            THUMBS => self.show_thumbs(self.view.get() == View::List),
             PANEL if self.large.get() => self.show_large(false),
             PANEL => self.toggle_panel(),
             PROPERTIES => {
@@ -2771,16 +2853,52 @@ impl Ui {
     }
 
     fn empty_bin(&self, root: Option<String>) {
-        let Some(question) = trash::question(root.as_deref()) else { return self.say(t!("La papelera está vacía", "The Recycle Bin is empty")) };
-        if !self.sure(&question) {
-            return;
-        }
+        self.release_viewed_in_bin();
         let (app, window) = (self.app, self.window as isize);
+        // Contar lo que hay puede tardar: la ventana no espera.
         undo::apart(move || {
+            let Some(question) = trash::question(root.as_deref()) else {
+                return app.send(Event::Undone { text: t!("La papelera está vacía", "The Recycle Bin is empty").into(), again: None });
+            };
+            if !undo::sure(window, &question) {
+                return;
+            }
             let text = match trash::empty(window, root.as_deref()) {
                 Some(0) => t!("Papelera vaciada", "Recycle Bin emptied").to_owned(),
                 Some(n) => tf!("Papelera vaciada, menos {n} en uso o sin permiso", "Recycle Bin emptied, except {n} in use or without permission", n = thousands(n)),
                 None => t!("La papelera se quedó a medio vaciar", "The Recycle Bin was only partly emptied").to_owned(),
+            };
+            app.send(Event::Undone { text, again: None });
+        });
+    }
+
+    fn release_viewed_in_bin(&self) {
+        if self.viewed.borrow().as_ref().is_some_and(|v| v.0.to_lowercase().contains(r"\$recycle.bin\")) {
+            self.release_viewed();
+        }
+    }
+
+    /// Devuelve lo elegido a la carpeta en la que estaba.
+    fn restore_chosen(&self) {
+        let things: Vec<(String, String)> = self.chosen().iter().filter_map(|r| {
+            let was = r.was.as_deref()?;
+            let slash = if was.is_empty() || was.ends_with('\\') { "" } else { "\\" };
+            Some((r.path(), if was.is_empty() { String::new() } else { format!("{was}{slash}{}", r.label) }))
+        }).collect();
+        let held = self.release_viewed();
+        let (app, window) = (self.app, self.window as isize);
+        undo::apart(move || {
+            if held {
+                thread::sleep(LET_GO);
+            }
+            let (steps, lost) = undo::give_back(window, &things);
+            let count = steps.len();
+            app.send(Event::Did(Undo::of(t!("restaurar", "restore"), steps)));
+            let text = match (count, lost) {
+                (0, _) => t!("No se ha restaurado nada", "Nothing was restored").into(),
+                (1, 0) => t!("Restaurado donde estaba", "Restored to where it was").into(),
+                (n, 0) => tf!("{n} elementos restaurados donde estaban", "{n} items restored to where they were", n = thousands(n)),
+                (n, lost) => tf!("{n} restaurados; {lost} no han podido volver", "{n} restored; {lost} couldn't go back", n = thousands(n), lost = thousands(lost)),
             };
             app.send(Event::Undone { text, again: None });
         });
@@ -2792,13 +2910,22 @@ impl Ui {
         // Sin papelera es para siempre.
         if forever || !paths.iter().all(|p| undo::recycles(p)) {
             let question = match paths.as_slice() {
-                [one] => tf!("¿Eliminar «{name}» para siempre? No se puede deshacer.", "Delete “{name}” forever? This can't be undone.", name = one.trim_end_matches('\\').rsplit('\\').next().unwrap_or(one)),
+                [one] => {
+                    let path = one.trim_end_matches('\\');
+                    // En la papelera tiene otro nombre.
+                    let label = self.rows.borrow().iter().find(|r| r.was.is_some() && r.path() == *one).map(|r| r.label.clone());
+                    let name = label.unwrap_or_else(|| path.rsplit('\\').next().unwrap_or(path).to_owned());
+                    tf!("¿Eliminar «{name}» para siempre? No se puede deshacer.", "Delete “{name}” forever? This can't be undone.", name = name)
+                }
                 all => tf!("¿Eliminar {n} elementos para siempre? No se puede deshacer.", "Delete {n} items forever? This can't be undone.", n = thousands(all.len())),
             };
             if self.sure(&question) {
                 undo::apart(move || {
-                    undo::erase(window, &paths);
+                    let all = undo::erase(window, &paths);
                     app.send(Event::Did(None));
+                    if !all {
+                        app.send(Event::Undone { text: t!("No se ha eliminado todo", "Not everything was deleted").into(), again: None });
+                    }
                 });
             }
             return;
@@ -2874,10 +3001,51 @@ impl Ui {
         match row {
             Some(row) => {
                 let next = self.neighbour();
+                if media::is_song(&row.extension()) {
+                    self.queue_songs(&row.path());
+                }
                 self.preview.show(row, next);
             }
             None if self.selected().is_empty() => self.preview.clear(t!("Elige un archivo para verlo", "Select a file to see it")),
             None => self.preview.clear(t!("Hay varios elegidos: elige uno para verlo", "Several files are selected: select one to see it")),
+        }
+    }
+
+    /// Las canciones de donde está esta, en el orden de la lista: siguen sonando aunque se vaya a otra carpeta.
+    fn queue_songs(&self, path: &str) {
+        let song = |r: &&Row| !r.dir && media::is_song(&r.extension());
+        let rows = self.rows.borrow();
+        if rows.iter().filter(song).any(|r| r.path() == path) {
+            *self.songs.borrow_mut() = rows.iter().filter(song).cloned().collect();
+        }
+    }
+
+    /// Pasa a la siguiente o a la anterior, si la hay.
+    fn other_song(&self, next: bool) {
+        if !self.preview.plays() {
+            return;
+        }
+        let Some(now) = self.viewed.borrow().as_ref().map(|v| v.0.clone()) else { return };
+        // Con la carpeta a la vista manda como esté ahora: pudo cambiar el orden o haber canciones nuevas.
+        self.queue_songs(&now);
+        let songs = self.songs.borrow();
+        let Some(at) = songs.iter().position(|r| r.path() == now) else { return };
+        let there = |r: &&Row| std::path::Path::new(&r.path()).exists();
+        let (row, then) = if next {
+            let mut rest = songs[at + 1..].iter().filter(there);
+            (rest.next().cloned(), rest.next().cloned())
+        } else {
+            (songs[..at].iter().rev().find(there).cloned(), None)
+        };
+        drop(songs);
+        let Some(row) = row else { return };
+        *self.viewed.borrow_mut() = Some((row.path(), row.modified, row.size));
+        // La lista acompaña, salvo que la persona esté con otra cosa.
+        let follows = !self.editing() && self.deleting.borrow().is_none() && !self.sweeping() && self.chosen_file().is_some_and(|r| r.path() == now);
+        let place = follows.then(|| self.rows.borrow().iter().position(|r| r.path() == row.path())).flatten();
+        self.preview.play(row, then);
+        if let Some(place) = place {
+            self.pick(place);
         }
     }
 
@@ -2918,10 +3086,13 @@ impl Ui {
     }
 
     fn show_thumbs(&self, on: bool) {
-        self.as_thumbs.set(on);
+        if self.now() == Place::Computer {
+            self.plain_drives.set(!on);
+        } else {
+            self.as_thumbs.set(on);
+        }
+        self.apply_view();
         unsafe {
-            SendMessageW(self.list, LVM_CANCELEDITLABEL, 0, 0);
-            SendMessageW(self.list, LVM_SETVIEW, if on { LV_VIEW_ICON } else { LV_VIEW_DETAILS } as usize, 0);
             if let Some(row) = self.focused() {
                 SendMessageW(self.list, LVM_ENSUREVISIBLE, row, 0);
             }
@@ -2931,9 +3102,39 @@ impl Ui {
         unsafe { InvalidateRect(self.button(THUMBS), null(), 0) };
     }
 
+    /// Pone la lista como toca en el sitio en el que está.
+    fn apply_view(&self) {
+        let view = match self.now() {
+            Place::Computer if self.plain_drives.get() => View::List,
+            Place::Computer => View::Tiles,
+            _ if self.as_thumbs.get() => View::Thumbs,
+            _ => View::List,
+        };
+        if self.view.replace(view) == view {
+            return;
+        }
+        let how = match view {
+            View::List => LV_VIEW_DETAILS,
+            View::Thumbs => LV_VIEW_ICON,
+            View::Tiles => LV_VIEW_TILE,
+        };
+        unsafe {
+            SendMessageW(self.list, LVM_CANCELEDITLABEL, 0, 0);
+            SendMessageW(self.list, LVM_SETVIEW, how as usize, 0);
+            self.set_tile_size();
+            InvalidateRect(self.list, null(), 1);
+            InvalidateRect(self.button(THUMBS), null(), 0);
+        }
+    }
+
+    fn set_tile_size(&self) {
+        let info = LVTILEVIEWINFO { cbSize: size_of::<LVTILEVIEWINFO>() as u32, dwMask: LVTVIM_TILESIZE, dwFlags: LVTVIF_FIXEDSIZE, sizeTile: SIZE { cx: self.px(TILE.0), cy: self.px(TILE.1) }, ..unsafe { zeroed() } };
+        unsafe { SendMessageW(self.list, LVM_SETTILEVIEWINFO, 0, &info as *const _ as isize) };
+    }
+
     /// Los resultados no se vigilan como una carpeta: se repite la búsqueda tras tocar algo.
     fn search_again(&self) {
-        if matches!(self.now(), Place::Search { .. }) || self.now().is_report() {
+        if matches!(self.now(), Place::Search { .. }) || self.now().is_report() || self.in_bin() {
             unsafe { SetTimer(self.window, TIMER_RETRY, 700, None) };
         }
     }
@@ -2948,6 +3149,10 @@ impl Ui {
     /// Doble clic, Intro y «Abrir»: una foto se ve en grande aquí. Con «Abrir con» sigue saliendo a otro programa.
     fn open_chosen(&self) {
         let rows = self.chosen();
+        // Lo borrado se mira, pero no se abre: para eso se restaura.
+        if self.in_bin() {
+            return self.show_large(true);
+        }
         // Otro programa no podría leerlo, ni otra ventana entrar.
         if guard::covers(self.now().folder()) && !matches!(rows.as_slice(), [one] if one.dir) {
             return self.say(t!("Para abrirlo, cópialo antes a otra carpeta", "To open it, copy it to another folder first"));
@@ -3053,6 +3258,9 @@ impl Ui {
                     return;
                 }
             }
+            if self.in_bin() {
+                return self.bin_menu(point, rows.len());
+            }
             if rows.is_empty() {
                 return self.background_menu(point);
             }
@@ -3133,7 +3341,32 @@ impl Ui {
         }
     }
 
+    /// El menú de lo borrado, o el del fondo si no hay nada elegido.
+    fn bin_menu(&self, at: POINT, chosen: usize) {
+        let entries = tidy(&[
+            (chosen > 0, RESTORE, t!("Restaurar", "Restore")),
+            (chosen == 1, ORIGIN, t!("Ir a la carpeta en la que estaba", "Go to the folder it was in")),
+            (chosen == 1, OPEN, t!("Ver\tEspacio", "View\tSpace")),
+            (true, 0, ""),
+            (chosen > 0, DELETE, t!("Eliminar para siempre\tSupr", "Delete forever\tDel")),
+            (true, EMPTY_BIN, t!("Vaciar la papelera…", "Empty Recycle Bin…")),
+            (true, 0, ""),
+            (chosen == 0, UNDO, t!("Deshacer\tCtrl+Z", "Undo\tCtrl+Z")),
+            (chosen == 0, REFRESH, t!("Actualizar\tF5", "Refresh\tF5")),
+        ]);
+        unsafe { self.own_menu(at, &entries) };
+    }
+
     fn tree_menu(&self, at: POINT, path: String, shift: bool) {
+        if folder::is_bin(&path) {
+            let entries = [(OPEN, t!("Abrir", "Open")), (OPEN_TAB, t!("Abrir en otra pestaña", "Open in another tab")), (0, ""), (EMPTY_BIN, t!("Vaciar la papelera…", "Empty Recycle Bin…"))];
+            return match self.pick_from(at, &entries, None, &|_| true) {
+                OPEN => self.navigate(Place::Bin, Move::New, None),
+                OPEN_TAB => self.new_tab(Place::Bin),
+                EMPTY_BIN => self.empty_bin(None),
+                _ => {}
+            };
+        }
         // Un disco de red o un CD no se miden: las suyas son las de Windows.
         let measured = path.len() > 3 || disk::handles(&path);
         let (pin, looks) = (self.pin_text(&path), guard::covers(&path));
@@ -3419,6 +3652,7 @@ impl Ui {
         }
         let computer = self.add_node(None, t!("Este equipo", "This PC"), String::new(), true);
         self.computer.set(computer);
+        self.add_node(None, &Place::Bin.title(), folder::BIN.into(), false);
         self.app.branch(computer as isize, String::new());
         self.tree_icons();
     }
@@ -3432,10 +3666,10 @@ impl Ui {
         }
     }
 
-    /// La última de arriba, sin contar «Este equipo».
+    /// La última de arriba, sin contar «Este equipo» ni la papelera.
     fn last_top(&self) -> HTREEITEM {
         let nodes = self.nodes.borrow();
-        let mut tops = nodes.iter().flatten().filter(|n| n.parent.is_none() && !n.path.is_empty());
+        let mut tops = nodes.iter().flatten().filter(|n| n.parent.is_none() && !n.path.is_empty() && !folder::is_bin(&n.path));
         tops.next_back().map_or(TVI_FIRST, |n| n.item)
     }
 
@@ -3507,11 +3741,11 @@ impl Ui {
 
     /// Las carpetas conocidas y los discos tienen icono propio; las demás, el de carpeta.
     fn node_icon(&self, path: &str) -> i32 {
-        if path.is_empty() {
+        if path.is_empty() || folder::is_bin(path) {
             return unsafe {
                 let mut info: SHSTOCKICONINFO = zeroed();
                 info.cbSize = size_of::<SHSTOCKICONINFO>() as u32;
-                SHGetStockIconInfo(SIID_DESKTOPPC, SHGSI_SYSICONINDEX | SHGSI_SMALLICON, &mut info);
+                SHGetStockIconInfo(if path.is_empty() { SIID_DESKTOPPC } else { SIID_RECYCLER }, SHGSI_SYSICONINDEX | SHGSI_SMALLICON, &mut info);
                 info.iSysImageIndex
             };
         }
@@ -3656,11 +3890,11 @@ impl Ui {
         let Some(column) = self.columns.get().and_then(|kind| COLUMNS[kind].get(column)) else { return String::new() };
         match column.key {
             Key::Name => row.shown().to_owned(),
-            Key::Folder if row.folder.len() > 3 => row.folder.trim_end_matches('\\').to_owned(),
-            Key::Folder => row.folder.clone(),
+            Key::Folder if row.place().len() > 3 => row.place().trim_end_matches('\\').to_owned(),
+            Key::Folder => row.place().to_owned(),
             Key::Modified => row.modified.map(style::date).unwrap_or_default(),
             Key::Kind => self.kind(row).1,
-            Key::Size if row.label.is_empty() && !row.dir => row.size.map(style::kilobytes).unwrap_or_default(),
+            Key::Size if !row.folder.is_empty() && !row.dir => row.size.map(style::kilobytes).unwrap_or_default(),
             Key::Size => row.size.map(style::short_size).unwrap_or_default(),
             Key::Free => row.free.map(style::short_size).unwrap_or_default(),
             Key::Weight => row.size.map(style::short_size).unwrap_or_default(),
@@ -3709,7 +3943,7 @@ impl Ui {
                 }
                 LVN_BEGINLABELEDITW => {
                     let item = &(*(header as *const NMLVDISPINFOW)).item;
-                    let row = self.rows.borrow().get(item.iItem as usize).filter(|r| !r.folder.is_empty() && !guard::covers(&r.folder)).cloned();
+                    let row = self.rows.borrow().get(item.iItem as usize).filter(|r| !r.folder.is_empty() && r.was.is_none() && !guard::covers(&r.folder)).cloned();
                     let refused = row.is_none();
                     *self.renaming.borrow_mut() = row;
                     PostMessageW(self.window, WM_STEM, 0, 0);
@@ -3728,6 +3962,7 @@ impl Ui {
                     PostMessageW(self.window, WM_TASK, 0, 0);
                 }
                 LVN_BEGINDRAG if self.sweep_takes_drag() => {}
+                LVN_BEGINDRAG if self.in_bin() => self.say(t!("Para sacarlo de la papelera, usa «Restaurar»", "To take it out of the Recycle Bin, use “Restore”")),
                 // Quien lo recibiera no podría leerlo.
                 LVN_BEGINDRAG if guard::covers(self.now().folder()) => self.say(t!("Aquí no se puede arrastrar: usa Copiar y Pegar", "You can't drag from here: use Copy and Paste")),
                 LVN_BEGINDRAG => {
@@ -3811,6 +4046,57 @@ impl Ui {
         style::draw_lines(info.hdc, self.fonts().text, theme.text, row.shown(), label);
     }
 
+    /// Un disco: su dibujo, su nombre, una barra con lo ocupado y lo que queda.
+    fn draw_drive(&self, info: &NMCUSTOMDRAW, theme: Theme) {
+        let index = info.dwItemSpec;
+        let Some(row) = self.rows.borrow().get(index).cloned() else { return };
+        let mut tile = RECT { left: LVIR_BOUNDS as i32, ..unsafe { zeroed() } };
+        unsafe { SendMessageW(self.list, LVM_GETITEMRECT, index, &mut tile as *mut _ as isize) };
+        fill(info.hdc, &tile, theme.content);
+        let area = RECT { left: tile.left + self.px(4), top: tile.top + self.px(2), right: tile.right - self.px(4), bottom: tile.bottom - self.px(2) };
+        let state = unsafe { SendMessageW(self.list, LVM_GETITEMSTATE, index, (LVIS_SELECTED | LVIS_FOCUSED) as isize) } as u32;
+        let target = self.drop_row.get() == Some((self.at.get(), index));
+        let (selected, hot) = (state & LVIS_SELECTED != 0 || target, info.uItemState & CDIS_HOT != 0 || target);
+        let focused = !selected && state & LVIS_FOCUSED != 0 && unsafe { GetFocus() } == self.list;
+        let back = match () {
+            _ if selected && hot => theme.selected_hot,
+            _ if selected => theme.selected,
+            _ if hot => theme.row_hot,
+            _ => theme.content,
+        };
+        round(info.hdc, &area, self.px(4), back, if focused { theme.quiet } else { back });
+
+        // El mismo dibujo que en Windows: con el candado si está cifrado y con el logotipo si es el del sistema.
+        let (key, side) = ((row.path(), 0), self.px(DRIVE));
+        let mut thumbs = self.thumbs.borrow_mut();
+        if !thumbs.contains_key(&key) {
+            let _ = self.thumb_reader.send((key.clone(), side));
+        }
+        if let Some(picture) = &thumbs.entry(key).or_insert((None, 0)).0 {
+            picture.blend(info.hdc, area.left + self.px(8) + (side - picture.width) / 2, (area.top + area.bottom - picture.height) / 2, false);
+        }
+        drop(thumbs);
+
+        let (font, left) = (self.fonts().text, area.left + self.px(8) + side + self.px(10));
+        let line = |y: i32, h: i32| RECT { left, top: area.top + self.px(y), right: area.right - self.px(10), bottom: area.top + self.px(y + h) };
+        let Some((all, free)) = row.size.zip(row.free).filter(|s| s.0 > 0) else {
+            // Un lector vacío, o un disco dormido que aún no ha contestado.
+            return draw(info.hdc, font, theme.text, row.shown(), RECT { bottom: area.bottom, top: area.top, ..line(0, 0) }, DT_END_ELLIPSIS);
+        };
+        draw(info.hdc, font, theme.text, row.shown(), line(7, 18), DT_END_ELLIPSIS);
+        let bar = line(30, 10);
+        round(info.hdc, &bar, self.px(3), theme.pressed, theme.pressed);
+        let used = all.saturating_sub(free) as f64 / all as f64;
+        let width = ((bar.right - bar.left) as f64 * used) as i32;
+        if used > 0.0 {
+            // Casi lleno, en rojo.
+            let color = if used > 0.9 { if theme.dark { 0x5B5BE8 } else { 0x2B2BC4 } } else { theme.accent };
+            round(info.hdc, &RECT { right: bar.left + width.max(self.px(4)), ..bar }, self.px(3), color, color);
+        }
+        let text = tf!("{free} disponibles de {all}", "{free} free of {all}", free = style::short_size(free), all = style::short_size(all));
+        draw(info.hdc, font, theme.quiet, &text, line(44, 18), DT_END_ELLIPSIS);
+    }
+
     /// Las mismas líneas, por debajo de la última fila.
     fn hide_column_lines(&self, dc: HDC) {
         let count = self.rows.borrow().len();
@@ -3856,7 +4142,11 @@ impl Ui {
         let theme = self.theme.get();
         (match info.nmcd.dwDrawStage {
             CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT,
-            CDDS_ITEMPREPAINT if self.as_thumbs.get() => {
+            CDDS_ITEMPREPAINT if self.view.get() == View::Tiles => {
+                self.draw_drive(&info.nmcd, theme);
+                CDRF_SKIPDEFAULT
+            }
+            CDDS_ITEMPREPAINT if self.view.get() == View::Thumbs => {
                 self.draw_thumb(&info.nmcd, theme);
                 CDRF_SKIPDEFAULT
             }
@@ -3877,7 +4167,7 @@ impl Ui {
                 CDRF_DODEFAULT
             }
             CDDS_POSTPAINT => {
-                if !self.as_thumbs.get() {
+                if self.view.get() == View::List {
                     self.hide_column_lines(info.nmcd.hdc);
                 }
                 self.draw_sweep(info.nmcd.hdc);
@@ -3888,6 +4178,7 @@ impl Ui {
                     Place::Search { .. } if self.app.status().phase == Phase::Reading => t!("Buscando…", "Searching…"),
                     Place::Search { .. } => t!("Ningún nombre contiene esas palabras.", "No name contains those words."),
                     Place::Twins(_) => t!("No hay archivos repetidos de más de 10 KB.", "There are no duplicate files over 10 KB."),
+                    Place::Bin => t!("La papelera está vacía.", "The Recycle Bin is empty."),
                     _ => t!("Esta carpeta está vacía.", "This folder is empty."),
                 };
                 let mut area: RECT = unsafe { zeroed() };
@@ -4039,12 +4330,13 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             }
             WM_TASK => ui.run_tasks(),
             WM_STEM => ui.select_stem(),
+            WM_VIEW if matches!(wparam, ask::NEXT_SONG | ask::LAST_SONG) => ui.other_song(wparam == ask::NEXT_SONG),
             WM_VIEW => {
                 SetFocus(ui.list);
-                if wparam == 2 {
+                if wparam == ask::CLOSE {
                     ui.close_player();
                 } else {
-                    ui.show_large(wparam == 1 && !ui.large.get());
+                    ui.show_large(wparam == ask::LARGE && !ui.large.get());
                 }
             }
             WM_TIMER => {
@@ -4070,7 +4362,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                         SetTimer(window, TIMER_CHECK, CHECK_EVERY, None);
                     }
                     TIMER_RETRY => ui.each(|| {
-                        if matches!(ui.now(), Place::Search { .. }) {
+                        if matches!(ui.now(), Place::Search { .. } | Place::Bin) {
                             ui.refresh(None);
                         }
                         ui.check_report();
@@ -4238,6 +4530,9 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
 /// La carpeta que recibiría lo soltado en un punto de la pantalla.
 pub fn drop_folder(pane: usize, x: i32, y: i32, keys: u32) -> Option<String> {
     let ui = ui()?;
+    if ui.panes[pane].in_bin() {
+        return None;
+    }
     ui.drop_right.set(ui.drop_right.get() || keys & drop::RIGHT != 0);
     let list = ui.panes[pane].list;
     let mut hit = LVHITTESTINFO { pt: POINT { x, y }, ..unsafe { zeroed() } };
@@ -4282,7 +4577,10 @@ pub fn drop_files(folder: String, files: Vec<String>, cut: bool) {
 // Lo que piden los ajustes.
 pub fn use_thumbs(on: bool) {
     if let Some(ui) = ui() {
-        ui.each(|| ui.show_thumbs(on));
+        ui.each(|| {
+            ui.as_thumbs.set(on);
+            ui.apply_view();
+        });
     }
 }
 

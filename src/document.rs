@@ -1,15 +1,20 @@
 //! Documentos ya compuestos en páginas: textos, recuadros e imágenes con su sitio, en píxeles de 96 ppp.
-//! Aquí se miden, se reparten en líneas y se dibujan a cualquier tamaño.
+//! Aquí se miden y se reparten en líneas. Los dibuja `canvas`.
 
-use std::{cell::RefCell, collections::HashMap, ptr::null_mut, sync::Arc};
+use std::{
+    cell::RefCell,
+    ptr::null_mut,
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicI32, Ordering},
+    },
+};
+
+use rustc_hash::FxHashMap;
 
 use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*};
 
-use crate::{
-    folder::wide,
-    picture::Picture,
-    style::{Bitmap, fill},
-};
+use crate::{folder::wide, grid::Grid, picture::Raw};
 
 pub const BLACK: u32 = 0;
 
@@ -22,7 +27,7 @@ pub struct Face {
     pub strike: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Style {
     pub face: Face,
     pub size: f32,
@@ -49,10 +54,28 @@ pub struct Area {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Shape {
     Box,
-    Round,
+    /// Cuánto se redondea, sobre el lado corto.
+    Round(f32),
     Oval,
     /// De esquina a esquina; `true` si sube.
     Line(bool),
+}
+
+/// Un trazo de un dibujo libre.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Draw {
+    Move(f32, f32),
+    Line(f32, f32),
+    Curve([f32; 6]),
+    Close,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Paint {
+    /// Color y cuánto tapa, de 0 a 1.
+    Solid(u32, f32),
+    /// Posición, color y opacidad de cada parada, y el ángulo en grados.
+    Fade(Vec<(f32, u32, f32)>, f32),
 }
 
 #[derive(Clone, Debug)]
@@ -60,7 +83,12 @@ pub enum Item {
     /// `y` es la línea sobre la que se apoya la letra.
     Text { x: f32, y: f32, style: Style, text: String },
     Shape { area: Area, shape: Shape, fill: Option<u32>, line: Option<(u32, f32)> },
-    Image { area: Area, index: usize },
+    /// Color o degradado, y si la raya es discontinua.
+    Path { area: Area, draws: Vec<Draw>, fill: Option<Paint>, line: Option<(Paint, f32, bool)> },
+    /// `crop` es lo que se quita por la izquierda, arriba, la derecha y abajo, de 0 a 1.
+    Image { area: Area, index: usize, crop: [f32; 4] },
+    /// Lo de dentro, girado en grados y reflejado alrededor del centro de `area`.
+    Turned { area: Area, angle: f32, flip: (bool, bool), items: Vec<Item> },
 }
 
 impl Item {
@@ -68,6 +96,20 @@ impl Item {
         match self {
             Item::Text { x, y, .. } => (*x, *y) = (*x + dx, *y + dy),
             Item::Shape { area, .. } | Item::Image { area, .. } => (area.x, area.y) = (area.x + dx, area.y + dy),
+            Item::Path { area, draws, .. } => {
+                (area.x, area.y) = (area.x + dx, area.y + dy);
+                for draw in draws {
+                    match draw {
+                        Draw::Move(x, y) | Draw::Line(x, y) => (*x, *y) = (*x + dx, *y + dy),
+                        Draw::Curve(p) => p.iter_mut().enumerate().for_each(|(i, v)| *v += if i % 2 == 0 { dx } else { dy }),
+                        Draw::Close => {}
+                    }
+                }
+            }
+            Item::Turned { area, items, .. } => {
+                (area.x, area.y) = (area.x + dx, area.y + dy);
+                items.iter_mut().for_each(|i| i.shift(dx, dy));
+            }
         }
     }
 }
@@ -77,27 +119,43 @@ pub struct Page {
     pub width: f32,
     pub height: f32,
     pub items: Vec<Item>,
+    /// Lo que va por delante, mientras se compone la hoja.
+    pub over: Vec<Item>,
 }
 
 #[derive(Default)]
 pub struct Document {
     pub pages: Vec<Page>,
-    pub images: Vec<Picture>,
+    /// Sin descomprimir: se ven antes las páginas.
+    pub images: Vec<Raw>,
     /// "3 diapositivas".
     pub summary: String,
-    /// Las hojas de cálculo no se encogen para caber a lo ancho.
-    pub natural: bool,
+    /// Las hojas de cálculo no van por páginas.
+    pub grids: Vec<Grid>,
 }
 
 /// Mide con letras muy grandes: así el reparto no depende del zoom.
 pub struct Measure {
     dc: HDC,
-    fonts: RefCell<HashMap<Face, (HFONT, f32, f32)>>,
+    fonts: RefCell<FxHashMap<Face, Arc<Font>>>,
 }
 
-const EM: i32 = 1000;
+/// Una letra ya medida. Los anchos se guardan según se piden: preguntarlos palabra a palabra es lo que más tarda.
+struct Font {
+    handle: isize,
+    up: f32,
+    down: f32,
+    widths: [AtomicI32; COMMON],
+}
 
-fn font_of(face: &Face, height: i32) -> HFONT {
+/// Valen para todos los documentos y todos los hilos: el segundo que se abre ya las encuentra medidas.
+static KNOWN: LazyLock<Mutex<FxHashMap<Face, Arc<Font>>>> = LazyLock::new(Mutex::default);
+
+const EM: i32 = 1000;
+/// Hasta aquí, las letras de casi todos los idiomas europeos.
+const COMMON: usize = 0x180;
+
+pub fn font_of(face: &Face, height: i32) -> HFONT {
     unsafe {
         CreateFontW(
             -height, 0, 0, 0, if face.bold { FW_BOLD } else { FW_NORMAL } as i32, face.italic as u32, face.underline as u32, face.strike as u32,
@@ -111,58 +169,87 @@ impl Measure {
         Measure { dc: unsafe { CreateCompatibleDC(null_mut()) }, fonts: RefCell::default() }
     }
 
-    /// Elige la letra y devuelve cuánto sube y baja, por unidad de tamaño.
-    fn pick(&self, face: &Face) -> (f32, f32) {
-        let mut fonts = self.fonts.borrow_mut();
-        let (font, up, down) = *fonts.entry(face.clone()).or_insert_with(|| unsafe {
-            let font = font_of(face, EM);
-            SelectObject(self.dc, font);
+    fn pick(&self, face: &Face) -> Arc<Font> {
+        if let Some(known) = self.fonts.borrow().get(face) {
+            return known.clone();
+        }
+        let make = || unsafe {
+            let handle = font_of(face, EM);
+            SelectObject(self.dc, handle);
             let mut metric: TEXTMETRICW = std::mem::zeroed();
             GetTextMetricsW(self.dc, &mut metric);
-            (font, metric.tmAscent as f32 / EM as f32, (metric.tmDescent + metric.tmExternalLeading) as f32 / EM as f32)
-        });
-        unsafe { SelectObject(self.dc, font) };
-        (up, down)
+            let (up, down) = (metric.tmAscent as f32 / EM as f32, (metric.tmDescent + metric.tmExternalLeading) as f32 / EM as f32);
+            Arc::new(Font { handle: handle as isize, up, down, widths: [const { AtomicI32::new(-1) }; COMMON] })
+        };
+        let mut all = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        // Las que ya no usa nadie, fuera: un libro raro puede traer cientos.
+        if all.len() > 300 {
+            all.retain(|_, font| Arc::strong_count(font) > 1);
+        }
+        let font = all.entry(face.clone()).or_insert_with(make).clone();
+        self.fonts.borrow_mut().insert(face.clone(), font.clone());
+        font
     }
 
-    pub fn heights(&self, style: &Style) -> (f32, f32) {
-        let (up, down) = self.pick(&style.face);
-        (up * style.size, down * style.size)
-    }
-
-    pub fn width(&self, style: &Style, text: &str) -> f32 {
-        self.pick(&style.face);
-        let text: Vec<u16> = text.encode_utf16().collect();
+    fn extent(&self, font: &Font, text: &[u16]) -> i32 {
         let mut size = SIZE { cx: 0, cy: 0 };
         // Una letra vacía no tiene ancho, y Windows leería el puntero igualmente.
         if !text.is_empty() {
-            unsafe { GetTextExtentPoint32W(self.dc, text.as_ptr(), text.len().min(8000) as i32, &mut size) };
+            unsafe {
+                SelectObject(self.dc, font.handle as HFONT);
+                GetTextExtentPoint32W(self.dc, text.as_ptr(), text.len().min(8000) as i32, &mut size);
+            }
         }
-        size.cx as f32 * drawn_size(style) / EM as f32
+        size.cx
     }
 
-    /// Avance de cada letra, en unidades de tamaño.
+    /// Cuánto sube y cuánto baja la letra.
+    pub fn heights(&self, style: &Style) -> (f32, f32) {
+        let font = self.pick(&style.face);
+        (font.up * style.size, font.down * style.size)
+    }
+
+    pub fn width(&self, style: &Style, text: &str) -> f32 {
+        let font = self.pick(&style.face);
+        let known = text.chars().try_fold(0i64, |sum, c| {
+            let place = font.widths.get(c as usize)?;
+            let mut width = place.load(Ordering::Relaxed);
+            if width < 0 {
+                width = self.extent(&font, &[c as u16]);
+                place.store(width, Ordering::Relaxed);
+            }
+            Some(sum + width as i64)
+        });
+        let units = known.unwrap_or_else(|| self.extent(&font, &text.encode_utf16().collect::<Vec<_>>()) as i64);
+        units as f32 * drawn_size(style) / EM as f32
+    }
+
+    /// Dónde acaba cada letra, en unidades de tamaño.
     fn advances(&self, face: &Face, text: &[u16]) -> Vec<i32> {
-        self.pick(face);
+        let font = self.pick(face);
         let mut ends = vec![0i32; text.len()];
         let mut size = SIZE { cx: 0, cy: 0 };
-        unsafe { GetTextExtentExPointW(self.dc, text.as_ptr(), text.len() as i32, 0, null_mut(), ends.as_mut_ptr(), &mut size) };
+        unsafe {
+            SelectObject(self.dc, font.handle as HFONT);
+            GetTextExtentExPointW(self.dc, text.as_ptr(), text.len() as i32, 0, null_mut(), ends.as_mut_ptr(), &mut size);
+        }
         ends
     }
 }
 
 impl Drop for Measure {
     fn drop(&mut self) {
-        unsafe {
-            DeleteDC(self.dc);
-            for (font, ..) in self.fonts.borrow().values() {
-                DeleteObject(*font);
-            }
-        }
+        unsafe { DeleteDC(self.dc) };
     }
 }
 
-fn drawn_size(style: &Style) -> f32 {
+impl Drop for Font {
+    fn drop(&mut self) {
+        unsafe { DeleteObject(self.handle as HFONT) };
+    }
+}
+
+pub fn drawn_size(style: &Style) -> f32 {
     if style.raised == 0 { style.size } else { style.size * 0.65 }
 }
 
@@ -189,6 +276,8 @@ pub enum Piece {
     Break,
     NewPage,
     Image(usize, f32, f32),
+    /// Un dibujo ya hecho, como un gráfico, con su ancho y su alto.
+    Drawing(Vec<Item>, f32, f32),
 }
 
 #[derive(Clone, Debug)]
@@ -240,7 +329,7 @@ pub fn lines_of(m: &Measure, p: &Paragraph, width: f32) -> Vec<Line> {
     let room = (width - p.right).max(p.left + 8.0);
     let mut out = Vec::new();
     let mut line: Vec<Chunk> = Vec::new();
-    let start = |first: bool| if first && (p.first > 0.0 || p.mark.is_none()) { (p.left + p.first).max(0.0) } else { p.left };
+    let start = |first: bool| if first && (p.first > 0.0 || p.mark.is_none()) { (p.left + p.first).max(p.left.min(0.0)) } else { p.left };
     let mut x = start(true);
     let mut finish = |line: &mut Vec<Chunk>, last: bool, new_page: bool| {
         let first = out.is_empty();
@@ -253,13 +342,23 @@ pub fn lines_of(m: &Measure, p: &Paragraph, width: f32) -> Vec<Line> {
                 x = start(false);
             }
             Piece::Image(index, w, h) => {
-                let shrink = ((room - p.left) / w).min(1.0);
+                // Lo que se sale del margen a propósito, como una cabecera de lado a lado, no se encoge.
+                let fits = room - p.left;
+                let shrink = if p.left < 0.0 && *w < fits * 1.3 { 1.0 } else { (fits / w).min(1.0) };
                 let (w, h) = (w * shrink, h * shrink);
                 if x + w > room + 0.5 && !line.is_empty() {
                     finish(&mut line, false, false);
                     x = start(false);
                 }
                 line.push(Chunk { piece: Piece::Image(*index, w, h), x, width: w, ink: w });
+                x += w;
+            }
+            Piece::Drawing(_, w, _) => {
+                if x + w > room + 0.5 && !line.is_empty() {
+                    finish(&mut line, false, false);
+                    x = start(false);
+                }
+                line.push(Chunk { piece: piece.clone(), x, width: *w, ink: *w });
                 x += w;
             }
             Piece::Tab(_) => {
@@ -277,7 +376,8 @@ pub fn lines_of(m: &Measure, p: &Paragraph, width: f32) -> Vec<Line> {
                 for word in text.split_inclusive([' ', '-']) {
                     let mut word = word;
                     loop {
-                        let (full, ink) = (m.width(style, word), m.width(style, word.trim_end_matches(' ')));
+                        let ink = m.width(style, word.trim_end_matches(' '));
+                        let full = if word.ends_with(' ') { m.width(style, word) } else { ink };
                         if x + ink <= room + 0.5 {
                             line.push(Chunk { piece: Piece::Text(word.into(), style.clone()), x, width: full, ink });
                             x += full;
@@ -323,7 +423,7 @@ fn set_line(m: &Measure, p: &Paragraph, chunks: Vec<Chunk>, mark: Option<&(Strin
     for chunk in &chunks {
         match &chunk.piece {
             Piece::Text(_, style) | Piece::Tab(style) => tall(m.heights(style)),
-            Piece::Image(_, _, h) => tall((*h, 0.0)),
+            Piece::Image(_, _, h) | Piece::Drawing(_, _, h) => tall((*h, 0.0)),
             _ => {}
         }
     }
@@ -356,7 +456,21 @@ fn set_line(m: &Measure, p: &Paragraph, chunks: Vec<Chunk>, mark: Option<&(Strin
         let at = (p.left + p.first.min(0.0)).max(0.0) + if p.first >= 0.0 { -m.width(style, text) - 6.0 } else { 0.0 };
         items.push(Item::Text { x: at + shift, y: base, style: style.clone(), text: text.clone() });
     }
+    // Sin huecos que estirar, las palabras seguidas con la misma letra se dibujan de una vez.
+    let mut joined: Vec<Chunk> = Vec::with_capacity(chunks.len());
     for chunk in chunks {
+        if stretch == 0.0
+            && let (Some(last), Piece::Text(more, new)) = (joined.last_mut(), &chunk.piece)
+            && let Piece::Text(text, style) = &mut last.piece
+            && style == new
+        {
+            text.push_str(more);
+            (last.ink, last.width) = (last.width + chunk.ink, last.width + chunk.width);
+            continue;
+        }
+        joined.push(chunk);
+    }
+    for chunk in joined {
         let x = chunk.x + shift;
         match chunk.piece {
             Piece::Text(text, style) => {
@@ -367,7 +481,11 @@ fn set_line(m: &Measure, p: &Paragraph, chunks: Vec<Chunk>, mark: Option<&(Strin
                 let y = base - match style.raised { 1 => style.size * 0.35, -1 => style.size * -0.12, _ => 0.0 };
                 items.push(Item::Text { x, y, style, text });
             }
-            Piece::Image(index, w, h) => items.push(Item::Image { area: Area { x, y: base - h, w, h }, index }),
+            Piece::Image(index, w, h) => items.push(Item::Image { area: Area { x, y: base - h, w, h }, index, crop: [0.0; 4] }),
+            Piece::Drawing(inside, _, h) => items.extend(inside.into_iter().map(|mut i| {
+                i.shift(x, base - h);
+                i
+            })),
             _ => {}
         }
         if chunk.width > chunk.ink {
@@ -377,137 +495,23 @@ fn set_line(m: &Measure, p: &Paragraph, chunks: Vec<Chunk>, mark: Option<&(Strin
     Line { height, items, new_page }
 }
 
-/// Lo que se dibuja, con las letras ya creadas al tamaño del zoom.
-pub struct Painter {
-    measure: Measure,
-    fonts: RefCell<HashMap<(Face, i32), HFONT>>,
-}
-
-impl Painter {
-    pub fn new() -> Painter {
-        Painter { measure: Measure::new(), fonts: RefCell::default() }
-    }
-
-    fn font(&self, face: &Face, height: i32) -> HFONT {
-        let mut fonts = self.fonts.borrow_mut();
-        // Cada paso del zoom crea las suyas: se tiran antes de que se acumulen.
-        if fonts.len() > 200 {
-            for (_, font) in fonts.drain() {
-                unsafe { DeleteObject(font) };
-            }
-        }
-        *fonts.entry((face.clone(), height)).or_insert_with(|| font_of(face, height))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    /// Dibuja una página con su esquina en `x`, `y`. Fuera de `clip` no se dibuja nada.
-    pub fn page(&self, dc: HDC, page: &Page, images: &[Option<Bitmap>], x: f64, y: f64, scale: f64, clip: &RECT) {
-        let sx = |v: f32| (x + v as f64 * scale).round() as i32;
-        let sy = |v: f32| (y + v as f64 * scale).round() as i32;
-        let rect = |a: &Area| RECT { left: sx(a.x), top: sy(a.y), right: sx(a.x + a.w), bottom: sy(a.y + a.h) };
-        fill(dc, &RECT { left: sx(0.0), top: sy(0.0), right: sx(page.width), bottom: sy(page.height) }, 0xFF_FFFF);
-        for item in &page.items {
-            match item {
-                Item::Text { x, y, style, text } => {
-                    let reach = style.size * 2.0;
-                    if sy(*y + reach) < clip.top || sy(*y - reach) > clip.bottom || sx(*x) > clip.right {
-                        continue;
-                    }
-                    let size = drawn_size(style) as f64 * scale;
-                    if size < 1.5 {
-                        continue;
-                    }
-                    let text: Vec<u16> = text.encode_utf16().collect();
-                    let ends = self.measure.advances(&style.face, &text);
-                    let mut from = 0;
-                    let steps: Vec<i32> = ends
-                        .iter()
-                        .map(|end| {
-                            let to = (*end as f64 * size / EM as f64).round() as i32;
-                            to - std::mem::replace(&mut from, to)
-                        })
-                        .collect();
-                    unsafe {
-                        SetBkMode(dc, TRANSPARENT as i32);
-                        SetTextColor(dc, style.color);
-                        SetTextAlign(dc, TA_BASELINE);
-                        let old = SelectObject(dc, self.font(&style.face, size.round() as i32));
-                        ExtTextOutW(dc, sx(*x), sy(*y), 0, std::ptr::null(), text.as_ptr(), text.len() as u32, steps.as_ptr());
-                        SelectObject(dc, old);
-                        SetTextAlign(dc, TA_TOP);
-                    }
-                }
-                Item::Shape { area, shape, fill: back, line } => {
-                    let r = rect(area);
-                    if r.bottom < clip.top || r.top > clip.bottom || r.left > clip.right {
-                        continue;
-                    }
-                    if let (Shape::Box, Some(color), None) = (shape, back, line) {
-                        fill(dc, &r, *color);
-                        continue;
-                    }
-                    unsafe {
-                        let brush = back.map_or(GetStockObject(NULL_BRUSH), |c| CreateSolidBrush(c));
-                        let pen = line.map_or(GetStockObject(NULL_PEN), |(c, w)| CreatePen(PS_SOLID, ((w as f64 * scale).round() as i32).max(1), c));
-                        let old = (SelectObject(dc, brush), SelectObject(dc, pen));
-                        match shape {
-                            Shape::Box => drop(Rectangle(dc, r.left, r.top, r.right + 1, r.bottom + 1)),
-                            Shape::Round => {
-                                let corner = (r.right - r.left).min(r.bottom - r.top) / 3;
-                                RoundRect(dc, r.left, r.top, r.right, r.bottom, corner, corner);
-                            }
-                            Shape::Oval => drop(Ellipse(dc, r.left, r.top, r.right, r.bottom)),
-                            Shape::Line(rises) => {
-                                let (from, to) = if *rises { (r.bottom, r.top) } else { (r.top, r.bottom) };
-                                MoveToEx(dc, r.left, from, null_mut());
-                                LineTo(dc, r.right, to);
-                            }
-                        }
-                        SelectObject(dc, old.0);
-                        SelectObject(dc, old.1);
-                        DeleteObject(brush);
-                        DeleteObject(pen);
-                    }
-                }
-                Item::Image { area, index } => {
-                    let r = rect(area);
-                    if r.bottom >= clip.top && r.top <= clip.bottom && r.left <= clip.right
-                        && let Some(Some(image)) = images.get(*index)
-                    {
-                        image.fit(dc, &r);
-                    }
-                }
-            }
-        }
-    }
-}
-
-impl Drop for Painter {
-    fn drop(&mut self) {
-        for font in self.fonts.borrow().values() {
-            unsafe { DeleteObject(*font) };
-        }
-    }
-}
-
-/// Una página dibujada en memoria, para las pruebas.
+/// Lo que `paint` dibuje en memoria, para las pruebas.
 #[cfg(test)]
-pub fn snapshot(page: &Page, images: &[Option<Bitmap>], scale: f64) -> Picture {
+pub fn snapshot(w: i32, h: i32, paint: impl FnOnce(HDC, &RECT)) -> crate::picture::Picture {
     unsafe {
-        let (w, h) = ((page.width as f64 * scale) as i32, ((page.height as f64 * scale) as i32).min(4000));
         let mut info: BITMAPINFO = std::mem::zeroed();
         info.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..std::mem::zeroed() };
         let mut bits = null_mut();
         let dc = CreateCompatibleDC(null_mut());
         let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
         let old = SelectObject(dc, bitmap);
-        Painter::new().page(dc, page, images, 0.0, 0.0, scale, &RECT { left: 0, top: 0, right: w, bottom: h });
+        paint(dc, &RECT { left: 0, top: 0, right: w, bottom: h });
         GdiFlush();
         let pixels = std::slice::from_raw_parts(bits.cast::<u32>(), (w * h) as usize).to_vec();
         SelectObject(dc, old);
         DeleteObject(bitmap);
         DeleteDC(dc);
-        Picture { width: w as usize, height: h as usize, pixels, original: (w as u32, h as u32) }
+        crate::picture::Picture { width: w as usize, height: h as usize, pixels, original: (w as u32, h as u32) }
     }
 }
 

@@ -128,7 +128,32 @@ pub fn dropped(files: HDROP) -> Vec<String> {
 
 /// Pone en el portapapeles algo que Windows no puede leer por sí mismo: los archivos, para copiarlos, o solo sus rutas.
 pub fn offer(paths: &[String], as_text: bool) -> bool {
-    let put = |format: u32, bytes: &[u8]| unsafe {
+    if as_text {
+        return copy_text(&paths.iter().map(|p| format!("\"{p}\"")).collect::<Vec<_>>().join("\r\n"));
+    }
+    let run = || -> Result<()> {
+        unsafe {
+            OpenClipboard(None)?;
+            let mut done = EmptyClipboard();
+            // `DROPFILES`: dónde empiezan los nombres, y que van en UTF-16.
+            let mut files: Vec<u8> = [20u32, 0, 0, 0, 1].iter().flat_map(|n| n.to_le_bytes()).collect();
+            files.extend(units(&(paths.iter().map(|p| format!("{p}\0")).collect::<String>() + "\0")));
+            done = done.and_then(|()| put(CF_HDROP.0 as u32, &files));
+            done = done.and_then(|()| put(RegisterClipboardFormatW(w!("Preferred DropEffect")), &DROPEFFECT_COPY.0.to_le_bytes()));
+            let _ = CloseClipboard();
+            done
+        }
+    };
+    run().is_ok()
+}
+
+fn units(text: &str) -> Vec<u8> {
+    text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
+/// Con el portapapeles ya abierto.
+unsafe fn put(format: u32, bytes: &[u8]) -> Result<()> {
+    unsafe {
         let memory = GlobalAlloc(GMEM_MOVEABLE, bytes.len())?;
         let at = GlobalLock(memory).cast::<u8>();
         if at.is_null() {
@@ -138,27 +163,18 @@ pub fn offer(paths: &[String], as_text: bool) -> bool {
         let _ = GlobalUnlock(memory);
         // Desde aquí la memoria es de Windows.
         SetClipboardData(format, Some(HANDLE(memory.0))).map(drop)
-    };
-    let units = |text: String| text.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
-    let run = || -> Result<()> {
-        unsafe {
-            OpenClipboard(None)?;
-            let mut done = EmptyClipboard();
-            if as_text {
-                let text = paths.iter().map(|p| format!("\"{p}\"")).collect::<Vec<_>>().join("\r\n");
-                done = done.and_then(|()| put(CF_UNICODETEXT.0 as u32, &units(text + "\0")));
-            } else {
-                // `DROPFILES`: dónde empiezan los nombres, y que van en UTF-16.
-                let mut files: Vec<u8> = [20u32, 0, 0, 0, 1].iter().flat_map(|n| n.to_le_bytes()).collect();
-                files.extend(units(paths.iter().map(|p| format!("{p}\0")).collect::<String>() + "\0"));
-                done = done.and_then(|()| put(CF_HDROP.0 as u32, &files));
-                done = done.and_then(|()| put(RegisterClipboardFormatW(w!("Preferred DropEffect")), &DROPEFFECT_COPY.0.to_le_bytes()));
-            }
-            let _ = CloseClipboard();
-            done
+    }
+}
+
+pub fn copy_text(text: &str) -> bool {
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return false;
         }
-    };
-    run().is_ok()
+        let done = EmptyClipboard().and_then(|()| put(CF_UNICODETEXT.0 as u32, &units(&format!("{text}\0"))));
+        let _ = CloseClipboard();
+        done.is_ok()
+    }
 }
 
 /// Lo cortado ya se ha pegado: que no se pueda pegar otra vez.

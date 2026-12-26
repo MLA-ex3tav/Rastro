@@ -1,56 +1,29 @@
-//! Hojas de cálculo: cada hoja es una página ancha con sus celdas. También los CSV y el contenido de los ZIP.
+//! Hojas de cálculo: Excel, los CSV y el contenido de algunos comprimidos. Aquí se leen; las pinta `grid`.
 
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
+use rayon::prelude::*;
 use roxmltree::Node;
 
-use super::{Links, Package, Palette, get, hex, kid, kids, link, number, on, parse};
+use super::{Links, Package, Palette, chart, emu, get, hex, kid, kids, link, number, on, parse};
 use crate::{
     lang::{self, Text},
-    document::{Area, Document, Item, Measure, Page, Shape, Style},
+    document::{Area, Document, Item, Measure, Page, Style},
+    grid::{Cell, Grid, Look, Sheet},
     style::{self, rgb},
 };
 
-pub const ROWS: usize = 2000;
-pub const COLUMNS: usize = 100;
+pub const ROWS: usize = 20_000;
+pub const COLUMNS: usize = 256;
 const SHEETS: usize = 40;
-const HEAD: f32 = 22.0;
-const SIDE: f32 = 46.0;
-const TITLE: f32 = 40.0;
-const GRID: u32 = rgb(0xD9D9D9);
 
-#[derive(Clone)]
-struct Look {
-    style: Style,
-    fill: Option<u32>,
-    /// -1 izquierda, 0 centro, 1 derecha.
-    align: Option<i8>,
-    format: String,
-    border: bool,
-}
-
-struct Cell {
-    text: String,
-    /// Los números van a la derecha.
-    right: bool,
-    look: usize,
-}
-
-#[derive(Default)]
-struct Grid {
-    title: String,
-    cells: HashMap<(usize, usize), Cell>,
-    rows: usize,
-    columns: usize,
-    widths: HashMap<usize, f32>,
-    heights: HashMap<usize, f32>,
-    /// Fila, columna, filas y columnas que ocupa.
-    merges: Vec<(usize, usize, usize, usize)>,
-    cut: bool,
-}
-
-fn plain() -> Look {
-    Look { style: Style::new("Calibri", 14.67), fill: None, align: None, format: String::new(), border: false }
+/// Un gráfico o una imagen por encima de las celdas.
+struct Float {
+    from: Option<(usize, f32, usize, f32)>,
+    to: Option<(usize, f32, usize, f32)>,
+    size: Option<(f32, f32)>,
+    image: Option<usize>,
+    chart: Option<String>,
 }
 
 pub fn read(package: &mut Package) -> Option<Document> {
@@ -59,24 +32,107 @@ pub fn read(package: &mut Package) -> Option<Document> {
     let book = parse(&text)?;
     let links = package.links(&part);
     let palette = Palette::read(package, links.kind("theme"));
-    let shared = shared(package, &links);
-    let looks = looks(package, &links, &palette);
+    let looks = Arc::new(looks(package, &links, &palette));
     let old_dates = kid(book.root_element(), "workbookPr").and_then(|p| get(p, "date1904")).is_some_and(|v| v != "0" && v != "false");
-    let mut grids = Vec::new();
+    let mut raw = Vec::new();
     let mut total = 0;
     for sheet in kids(kid(book.root_element(), "sheets")?, "sheet").filter(|s| get(*s, "state").is_none_or(|s| s == "visible")) {
         total += 1;
-        if grids.len() >= SHEETS {
+        if raw.len() >= SHEETS {
             continue;
         }
-        let Some(text) = link(sheet, "id").and_then(|id| links.id(id)).and_then(|p| package.text(p)) else { continue };
-        let Some(xml) = parse(&text) else { continue };
-        let mut grid = Grid { title: get(sheet, "name").unwrap_or_default().into(), ..Grid::default() };
-        fill_grid(&mut grid, xml.root_element(), &shared, &looks, old_dates);
-        grids.push(grid);
+        let Some(part) = link(sheet, "id").and_then(|id| links.id(id)) else { continue };
+        let Some(text) = package.text(part) else { continue };
+        let floats = floats(package, part);
+        raw.push((get(sheet, "name").unwrap_or_default().to_owned(), text, floats));
+    }
+    let shared = shared(package, &links);
+    // Cada hoja en su hilo: abrir un libro con muchas tarda lo que la más larga.
+    let mut floats = Vec::new();
+    let raw: Vec<_> = raw.into_iter().map(|(title, text, over)| { floats.push(over); (title, text) }).collect();
+    let mut grids: Vec<Grid> = raw
+        .into_par_iter()
+        .map_init(Measure::new, |m, (title, text)| {
+            let (text, cut) = first_rows(&text, ROWS);
+            let mut sheet = Sheet { title, cut, ..Sheet::default() };
+            if let Some(xml) = parse(&text) {
+                fill_sheet(&mut sheet, xml.root_element(), &shared, &looks, old_dates);
+            }
+            Grid::new(m, sheet, looks.clone(), (ROWS, COLUMNS))
+        })
+        .collect();
+    // Los gráficos pueden sacar sus datos de cualquier hoja: se dibujan cuando ya están todas.
+    let m = Measure::new();
+    for (at, over) in floats.into_iter().enumerate().filter(|f| !f.1.is_empty()) {
+        let page = place_floats(&m, &grids, at, over, &palette);
+        grids[at].set_float(page);
     }
     let summary = if total == 1 { t!("1 hoja", "1 sheet").into() } else { tf!("{total} hojas", "{total} sheets", total = total) };
-    Some(draw_grids(grids, &looks, summary))
+    Some(Document { images: std::mem::take(&mut package.images), ..document(grids, summary) })
+}
+
+fn document(grids: Vec<Grid>, summary: String) -> Document {
+    let summary = if grids.iter().any(|g| g.cut) { tf!("{summary} (solo el principio)", "{summary} (only the beginning)", summary = summary) } else { summary };
+    Document { grids, summary, ..Document::default() }
+}
+
+/// Una hoja sin las filas que no se van a enseñar: leer el XML entero de una enorme es lo que más tarda.
+fn first_rows(text: &str, most: usize) -> (Cow<'_, str>, bool) {
+    let cut = memchr::memmem::find_iter(text.as_bytes(), "<row ").nth(most);
+    match (cut, memchr::memmem::rfind(text.as_bytes(), b"</sheetData>")) {
+        (Some(from), Some(to)) if from < to => (format!("{}{}", &text[..from], &text[to..]).into(), true),
+        _ => (text.into(), false),
+    }
+}
+
+fn floats(package: &mut Package, part: &str) -> Vec<Float> {
+    let Some(drawing) = package.links(part).kind("drawing").map(str::to_owned) else { return Vec::new() };
+    let links = package.links(&drawing);
+    let Some(text) = package.text(&drawing) else { return Vec::new() };
+    let Some(xml) = parse(&text) else { return Vec::new() };
+    let anchors = xml.root_element().children().filter(|n| matches!(n.tag_name().name(), "twoCellAnchor" | "oneCellAnchor" | "absoluteAnchor"));
+    let mut out = Vec::new();
+    for anchor in anchors.take(200) {
+        let size = kid(anchor, "ext").and_then(|e| Some((emu(number(e, "cx")?), emu(number(e, "cy")?))));
+        let target = |name: &str, link_name| anchor.descendants().find(|n| n.tag_name().name() == name && link(*n, link_name).is_some()).and_then(|n| links.id(link(n, link_name)?)).map(str::to_owned);
+        let chart = target("chart", "id").and_then(|p| package.text(&p));
+        let image = if chart.is_none() { target("blip", "embed").and_then(|p| package.image(&p)) } else { None };
+        if chart.is_some() || image.is_some() {
+            out.push(Float { from: chart::corner(kid(anchor, "from")), to: chart::corner(kid(anchor, "to")), size, image, chart });
+        }
+    }
+    out
+}
+
+/// Los datos de un gráfico que no los lleva guardados: están en las celdas.
+fn cells_of(grids: &[Grid], order: &str) -> Vec<Option<(String, Option<f64>)>> {
+    let (name, area) = order.rsplit_once('!').unwrap_or(("", order));
+    let name = name.trim_matches('\'').replace("''", "'");
+    let area = area.replace('$', "");
+    let (from, to) = area.split_once(':').unwrap_or((&area, &area));
+    match (grids.iter().find(|g| g.title == name), place(from), place(to)) {
+        (Some(grid), Some(from), Some(to)) => grid.values(from, to),
+        _ => Vec::new(),
+    }
+}
+
+fn place_floats(m: &Measure, grids: &[Grid], at: usize, floats: Vec<Float>, palette: &Palette) -> Page {
+    let grid = &grids[at];
+    let point = |(c, dx, r, dy): (usize, f32, usize, f32)| (grid.xs[c.min(grid.xs.len() - 1)] + dx, grid.ys[r.min(grid.ys.len() - 1)] + dy);
+    let mut page = Page { width: 1e6, height: 1e7, ..Page::default() };
+    for float in floats {
+        let (x, y) = float.from.map_or((0.0, 0.0), point);
+        let (w, h) = float.to.map(point).map(|(right, bottom)| (right - x, bottom - y)).or(float.size).unwrap_or((0.0, 0.0));
+        if w < 2.0 || h < 2.0 {
+            continue;
+        }
+        let area = Area { x, y, w, h };
+        match float.image {
+            Some(index) => page.items.push(Item::Image { area, index, crop: [0.0; 4] }),
+            None => page.items.append(&mut chart::placed_with(float.chart.as_deref(), palette, m, area, &|order| cells_of(grids, order))),
+        }
+    }
+    page
 }
 
 fn shared(package: &mut Package, links: &Links) -> Vec<String> {
@@ -91,8 +147,8 @@ fn words(node: Node) -> String {
 }
 
 fn looks(package: &mut Package, links: &Links, palette: &Palette) -> Vec<Look> {
-    let Some(text) = links.kind("styles").and_then(|p| package.text(p)) else { return vec![plain()] };
-    let Some(xml) = parse(&text) else { return vec![plain()] };
+    let Some(text) = links.kind("styles").and_then(|p| package.text(p)) else { return vec![Look::plain()] };
+    let Some(xml) = parse(&text) else { return vec![Look::plain()] };
     let root = xml.root_element();
     let color = |node: Node| -> Option<u32> {
         if let Some(value) = get(node, "rgb") {
@@ -135,7 +191,16 @@ fn looks(package: &mut Package, links: &Links, palette: &Palette) -> Vec<Look> {
             if matches!(get(pattern, "patternType"), None | Some("none")) { None } else { kid(pattern, "fgColor").and_then(color) }
         })
         .collect();
-    let borders: Vec<bool> = list("borders", "border").into_iter().map(|b| b.children().any(|side| get(side, "style").is_some_and(|s| s != "none"))).collect();
+    let borders: Vec<[Option<(u32, u8)>; 4]> = list("borders", "border")
+        .into_iter()
+        .map(|b| {
+            [["left", "start"], ["top", "top"], ["right", "end"], ["bottom", "bottom"]].map(|names| {
+                let side = b.children().find(|s| names.contains(&s.tag_name().name()))?;
+                let thick = match get(side, "style")? { "none" => return None, "medium" | "mediumDashed" | "double" => 2, "thick" => 3, _ => 1 };
+                Some((kid(side, "color").and_then(color).unwrap_or(0), thick))
+            })
+        })
+        .collect();
     let formats: HashMap<u32, String> = list("numFmts", "numFmt").into_iter().filter_map(|f| Some((number(f, "numFmtId")? as u32, get(f, "formatCode")?.to_owned()))).collect();
     let mut out: Vec<Look> = list("cellXfs", "xf")
         .into_iter()
@@ -143,7 +208,7 @@ fn looks(package: &mut Package, links: &Links, palette: &Palette) -> Vec<Look> {
             let at = |name| number(x, name).unwrap_or(0.0) as usize;
             let id = at("numFmtId") as u32;
             Look {
-                style: fonts.get(at("fontId")).cloned().unwrap_or(plain().style),
+                style: fonts.get(at("fontId")).cloned().unwrap_or(Look::plain().style),
                 fill: fills.get(at("fillId")).copied().flatten(),
                 align: match kid(x, "alignment").and_then(|a| get(a, "horizontal")) {
                     Some("left") => Some(-1),
@@ -152,12 +217,15 @@ fn looks(package: &mut Package, links: &Links, palette: &Palette) -> Vec<Look> {
                     _ => None,
                 },
                 format: formats.get(&id).cloned().unwrap_or_else(|| built_in(id).into()),
-                border: borders.get(at("borderId")).copied().unwrap_or(false),
+                down: match kid(x, "alignment").and_then(|a| get(a, "vertical")) { Some("top") => -1, Some("center" | "justify" | "distributed") => 0, _ => 1 },
+                wrap: kid(x, "alignment").and_then(|a| get(a, "wrapText")).is_some_and(|w| w != "0" && w != "false"),
+                indent: kid(x, "alignment").and_then(|a| number(a, "indent")).unwrap_or(0.0).clamp(0.0, 50.0) * 9.0,
+                sides: borders.get(at("borderId")).copied().unwrap_or_default(),
             }
         })
         .collect();
     if out.is_empty() {
-        out.push(plain());
+        out.push(Look::plain());
     }
     out
 }
@@ -195,24 +263,24 @@ fn place(name: &str) -> Option<(usize, usize)> {
     Some((name[split..].parse::<usize>().ok()?.checked_sub(1)?, column - 1))
 }
 
-fn letters(mut column: usize) -> String {
-    let mut out = String::new();
-    loop {
-        out.insert(0, (b'A' + (column % 26) as u8) as char);
-        if column < 26 {
-            return out;
-        }
-        column = column / 26 - 1;
-    }
-}
-
-fn fill_grid(grid: &mut Grid, root: Node, shared: &[String], looks: &[Look], old_dates: bool) {
+fn fill_sheet(grid: &mut Sheet, root: Node, shared: &[String], looks: &[Look], old_dates: bool) {
     for column in kid(root, "cols").map(|c| kids(c, "col").collect::<Vec<_>>()).unwrap_or_default() {
         let (from, to) = (number(column, "min").unwrap_or(1.0) as usize, number(column, "max").unwrap_or(1.0) as usize);
         let hidden = get(column, "hidden").is_some_and(|h| h != "0" && h != "false");
         let width = if hidden { 0.0 } else { number(column, "width").map_or(64.0, |w| w * 7.0 + 5.0).clamp(0.0, 900.0) };
         for at in from.max(1)..=to.min(COLUMNS) {
             grid.widths.insert(at - 1, width);
+        }
+    }
+    if let Some(usual) = kid(root, "sheetFormatPr") {
+        let width = number(usual, "defaultColWidth").map_or(0.0, |w| (w * 7.0 + 5.0).clamp(0.0, 900.0));
+        grid.usual = (width, number(usual, "defaultRowHeight").map_or(0.0, |h| (h * 96.0 / 72.0).clamp(2.0, 600.0)));
+    }
+    if let Some(view) = kid(root, "sheetViews").and_then(|v| kid(v, "sheetView")) {
+        grid.bare = get(view, "showGridLines").is_some_and(|v| v == "0" || v == "false");
+        if let Some(pane) = kid(view, "pane").filter(|p| get(*p, "state").is_some_and(|s| s.starts_with("frozen"))) {
+            let count = |name| number(pane, name).map_or(0, |v| v.clamp(0.0, 200.0) as usize);
+            grid.frozen = (count("ySplit"), count("xSplit"));
         }
     }
     let Some(data) = kid(root, "sheetData") else { return };
@@ -230,6 +298,7 @@ fn fill_grid(grid: &mut Grid, root: Node, shared: &[String], looks: &[Look], old
             grid.heights.insert(r, (height * 96.0 / 72.0).clamp(2.0, 600.0));
         }
         let mut c = 0;
+        let mut cells: Vec<Cell> = Vec::new();
         for cell in kids(row, "c") {
             let at = get(cell, "r").and_then(place).map_or(c, |p| p.1);
             c = at + 1;
@@ -239,22 +308,31 @@ fn fill_grid(grid: &mut Grid, root: Node, shared: &[String], looks: &[Look], old
             }
             let look = number(cell, "s").map_or(0, |s| s as usize).min(looks.len() - 1);
             let value = kid(cell, "v").and_then(|v| v.text()).unwrap_or_default();
-            let (text, right) = match get(cell, "t") {
-                Some("s") => (value.parse::<usize>().ok().and_then(|i| shared.get(i)).cloned().unwrap_or_default(), false),
-                Some("inlineStr") => (kid(cell, "is").map(words).unwrap_or_default(), false),
-                Some("b") => (if value == "1" { "VERDADERO" } else { "FALSO" }.into(), false),
-                Some("str" | "e" | "d") => (value.to_owned(), false),
+            let (text, number) = match get(cell, "t") {
+                Some("s") => (value.parse::<usize>().ok().and_then(|i| shared.get(i)).cloned().unwrap_or_default(), None),
+                Some("inlineStr") => (kid(cell, "is").map(words).unwrap_or_default(), None),
+                Some("b") => (if value == "1" { "VERDADERO" } else { "FALSO" }.into(), None),
+                Some("str" | "e" | "d") => (value.to_owned(), None),
                 _ => match value.parse::<f64>() {
-                    Ok(n) => (shown(n, &looks[look].format, old_dates), true),
-                    Err(_) => (value.to_owned(), false),
+                    Ok(n) => (shown(n, &looks[look].format, old_dates), Some(n)),
+                    Err(_) => (value.to_owned(), None),
                 },
             };
             let l = &looks[look];
-            if !text.is_empty() || l.fill.is_some() || l.border {
-                grid.rows = grid.rows.max(r + 1);
-                grid.columns = grid.columns.max(at + 1);
-                grid.cells.insert((r, at), Cell { text, right, look });
+            if !text.is_empty() || l.fill.is_some() || l.sides.iter().any(Option::is_some) {
+                cells.push(Cell { column: at, text, number, look });
             }
+        }
+        if !cells.is_empty() {
+            // Lo normal es que ya vengan en orden, y una sola vez.
+            if !cells.is_sorted_by(|a, b| a.column < b.column) {
+                cells.sort_by_key(|c| c.column);
+                cells.dedup_by_key(|c| c.column);
+            }
+            if grid.rows.len() <= r {
+                grid.rows.resize_with(r + 1, Vec::new);
+            }
+            grid.rows[r] = cells;
         }
     }
     for merge in kid(root, "mergeCells").map(|m| kids(m, "mergeCell").collect::<Vec<_>>()).unwrap_or_default().into_iter().take(5000) {
@@ -268,7 +346,7 @@ fn fill_grid(grid: &mut Grid, root: Node, shared: &[String], looks: &[Look], old
 }
 
 /// Un número tal como lo enseñaría Excel con ese formato.
-fn shown(n: f64, format: &str, old_dates: bool) -> String {
+pub(super) fn shown(n: f64, format: &str, old_dates: bool) -> String {
     let sections: Vec<&str> = format.split(';').collect();
     let (section, n) = match sections.as_slice() {
         [_, negative, ..] if n < 0.0 && !negative.is_empty() => (*negative, n.abs()),
@@ -380,144 +458,6 @@ fn date(n: f64, code: &str, old: bool) -> String {
     out.trim().trim_end_matches('.').to_owned() + if out.ends_with("m.") { "." } else { "" }
 }
 
-fn draw_grids(grids: Vec<Grid>, looks: &[Look], summary: String) -> Document {
-    let m = Measure::new();
-    let mut cut = false;
-    let mut pages = Vec::new();
-    for grid in grids {
-        cut |= grid.cut;
-        pages.push(draw_grid(&m, grid, looks));
-    }
-    // Todas con el mismo ancho, para que no bailen al pasar de una a otra.
-    let widest = pages.iter().map(|p| p.width).fold(0.0, f32::max);
-    pages.iter_mut().for_each(|p| p.width = widest);
-    let summary = if cut { tf!("{summary} (solo el principio)", "{summary} (only the beginning)", summary = summary) } else { summary };
-    Document { pages, images: Vec::new(), summary, natural: true }
-}
-
-fn draw_grid(m: &Measure, mut grid: Grid, looks: &[Look]) -> Page {
-    // Unas celdas vacías alrededor, como en Excel: ahí cabe el texto que se sale de la suya.
-    let rows = grid.merges.iter().map(|m| m.0 + m.2).fold(grid.rows.max(12), usize::max).min(ROWS);
-    let columns = grid.merges.iter().map(|m| m.1 + m.3).fold(grid.columns.max(8), usize::max).min(COLUMNS);
-    // Excel pone ##### si un número no cabe. Aquí la columna no se puede ensanchar a mano: se ensancha sola.
-    for (&(r, c), cell) in grid.cells.iter().filter(|(_, cell)| cell.right) {
-        let width = grid.widths.entry(c).or_insert(72.0);
-        if *width > 0.0 && !grid.merges.iter().any(|m| (m.0, m.1) == (r, c)) {
-            *width = width.max((m.width(&looks[cell.look].style, &cell.text) + 8.0).min(400.0));
-        }
-    }
-    let edges = |count: usize, start: f32, size: &dyn Fn(usize) -> f32| -> Vec<f32> {
-        let mut at = start;
-        std::iter::once(start).chain((0..count).map(|i| { at += size(i); at })).collect()
-    };
-    let xs = edges(columns, SIDE, &|c| grid.widths.get(&c).copied().unwrap_or(72.0));
-    let ys = edges(rows, TITLE + HEAD, &|r| grid.heights.get(&r).copied().unwrap_or(20.0));
-    let (right, bottom) = (xs[columns], ys[rows]);
-    let mut items = Vec::new();
-    let block = |x: f32, y: f32, w: f32, h: f32, color| Item::Shape { area: Area { x, y, w, h }, shape: Shape::Box, fill: Some(color), line: None };
-    let quiet = Style { color: rgb(0x5D5D5D), ..Style::new("Segoe UI", 12.0) };
-    let mut title = Style::new("Segoe UI", 16.0);
-    title.face.bold = true;
-    items.push(Item::Text { x: 10.0, y: 26.0, style: title, text: grid.title.clone() });
-    items.push(block(0.0, TITLE, right, HEAD, rgb(0xF3F3F3)));
-    items.push(block(0.0, TITLE, SIDE, bottom - TITLE, rgb(0xF3F3F3)));
-    for c in 0..columns {
-        let (name, w) = (letters(c), xs[c + 1] - xs[c]);
-        if w > 8.0 {
-            items.push(Item::Text { x: xs[c] + (w - m.width(&quiet, &name)) / 2.0, y: TITLE + 15.0, style: quiet.clone(), text: name });
-        }
-    }
-    for r in 0..rows {
-        if ys[r + 1] - ys[r] > 6.0 {
-            let name = (r + 1).to_string();
-            items.push(Item::Text { x: SIDE - 6.0 - m.width(&quiet, &name), y: (ys[r] + ys[r + 1]) / 2.0 + 4.0, style: quiet.clone(), text: name });
-        }
-    }
-    let covered: std::collections::HashSet<(usize, usize)> = grid.merges.iter().filter(|m| m.2 * m.3 < 20_000)
-        .flat_map(|&(r, c, h, w)| (r..r + h).flat_map(move |y| (c..c + w).map(move |x| (y, x))).filter(move |p| *p != (r, c))).collect();
-    let spans: HashMap<(usize, usize), (usize, usize)> = grid.merges.iter().map(|&(r, c, h, w)| ((r, c), (h, w))).collect();
-    let area_of = |r: usize, c: usize| {
-        let (h, w) = spans.get(&(r, c)).copied().unwrap_or((1, 1));
-        (xs[c], ys[r], xs[(c + w).min(columns)], ys[(r + h).min(rows)])
-    };
-    for (x, _) in xs.iter().zip(0..) {
-        items.push(block(*x, TITLE, 1.0, bottom - TITLE, GRID));
-    }
-    for y in std::iter::once(&TITLE).chain(&ys) {
-        items.push(block(0.0, *y, right, 1.0, GRID));
-    }
-    let mut order: Vec<&(usize, usize)> = grid.cells.keys().filter(|p| !covered.contains(p)).collect();
-    order.sort();
-    let mut texts = Vec::new();
-    for &(r, c) in order {
-        let cell = &grid.cells[&(r, c)];
-        let look = &looks[cell.look];
-        let (left, top, mut end, low) = area_of(r, c);
-        if end - left < 1.0 || low - top < 1.0 {
-            continue;
-        }
-        if look.fill.is_some() || spans.contains_key(&(r, c)) {
-            items.push(block(left + 1.0, top + 1.0, end - left - 1.0, low - top - 1.0, look.fill.unwrap_or(0xFF_FFFF)));
-        }
-        if look.border {
-            items.push(Item::Shape { area: Area { x: left, y: top, w: end - left, h: low - top }, shape: Shape::Box, fill: None, line: Some((rgb(0x7F7F7F), 1.0)) });
-        }
-        if cell.text.is_empty() {
-            continue;
-        }
-        let align = look.align.unwrap_or(if cell.right { 1 } else { -1 });
-        let line = look.style.size * 1.25;
-        let fits = (((low - top) / line) as usize).max(1);
-        let lines: Vec<&str> = cell.text.lines().take(fits).collect();
-        // Un texto largo se extiende por las celdas vacías que tenga a la derecha.
-        if align < 0 && !cell.right && !spans.contains_key(&(r, c)) {
-            let mut next = c + 1;
-            while next < columns && grid.cells.get(&(r, next)).is_none_or(|n| n.text.is_empty()) && !covered.contains(&(r, next)) {
-                end = xs[next + 1];
-                next += 1;
-            }
-        }
-        // Tapa las rayas por las que pasa el texto.
-        let own = area_of(r, c).2;
-        if end > own {
-            let over = lines.iter().map(|t| m.width(&look.style, t)).fold(0.0, f32::max) + left + 5.0;
-            for x in xs.iter().filter(|x| **x >= own && **x < over.min(end)) {
-                items.push(block(*x, top + 1.0, 1.0, low - top - 1.0, look.fill.unwrap_or(0xFF_FFFF)));
-            }
-        }
-        let height = line * lines.len() as f32;
-        let mut y = if lines.len() > 1 { top } else { (low - height).min((top + low - height) / 2.0) } + look.style.size;
-        for text in lines {
-            let room = end - left - 6.0;
-            let mut text = text.replace('\t', "    ");
-            if text.chars().count() > 2000 {
-                text = text.chars().take(2000).collect();
-            }
-            let mut width = m.width(&look.style, &text);
-            if width > room {
-                if cell.right {
-                    text = "#".repeat((room / m.width(&look.style, "#").max(1.0)) as usize);
-                } else {
-                    // Por mitades: medir letra a letra sería lento con celdas enormes.
-                    let letters: Vec<char> = text.chars().collect();
-                    let (mut low, mut high) = (0, letters.len());
-                    while low < high {
-                        let middle = (low + high).div_ceil(2);
-                        if m.width(&look.style, &letters[..middle].iter().collect::<String>()) <= room { low = middle } else { high = middle - 1 }
-                    }
-                    text = letters[..low].iter().collect();
-                }
-                width = m.width(&look.style, &text);
-            }
-            let x = match align { 1 => end - 3.0 - width, 0 => left + (end - left - width) / 2.0, _ => left + 3.0 };
-            texts.push(Item::Text { x, y, style: look.style.clone(), text });
-            y += line;
-        }
-    }
-    items.append(&mut texts);
-    Page { width: right + 1.0, height: bottom + 1.0, items }
-}
-
 /// Un CSV: el separador es el que más se repite en la primera línea.
 pub fn table(text: &str, title: &str) -> Option<Document> {
     let first = text.lines().next()?;
@@ -545,7 +485,13 @@ pub fn table(text: &str, title: &str) -> Option<Document> {
             c => cell.push(c),
         }
     }
-    Some(simple(title, rows, cut, "", 0))
+    // El último salto de línea no es una fila más.
+    if rows.last().is_some_and(|r| r.iter().all(String::is_empty)) {
+        rows.pop();
+    }
+    // Una primera fila sin números, encima de otras, son los títulos.
+    let titles = rows.len() > 1 && rows[0].iter().all(|c| !c.is_empty() && !is_number(c));
+    Some(simple(title, rows, cut, "", usize::from(titles)))
 }
 
 /// La lista de lo que hay en un archivo comprimido. La primera fila son los títulos.
@@ -562,42 +508,40 @@ pub fn contents(mut rows: Vec<Vec<String>>, count: usize, cut: bool) -> Document
 fn simple(title: &str, rows: Vec<Vec<String>>, cut: bool, summary: &str, bold: usize) -> Document {
     let summary = if summary.is_empty() { tf!("{rows} filas", "{rows} rows", rows = style::thousands(rows.len())) } else { summary.to_owned() };
     let looks = both_looks();
-    draw_grids(vec![grid_of(&looks, title, rows, cut, bold)], &looks, summary)
+    document(vec![grid_of(&Measure::new(), &looks, title, rows, cut, bold)], summary)
 }
 
 /// Varias hojas sin formato, cada una con su nombre y si está cortada.
 pub fn several(sheets: Vec<(String, Vec<Vec<String>>, bool)>, summary: &str) -> Document {
     let looks = both_looks();
-    draw_grids(sheets.into_iter().map(|(name, rows, cut)| grid_of(&looks, &name, rows, cut, 0)).collect(), &looks, summary.to_owned())
-}
-
-fn both_looks() -> [Look; 2] {
-    let mut heading = plain();
-    heading.style.face.bold = true;
-    [plain(), heading]
-}
-
-fn grid_of(looks: &[Look; 2], title: &str, rows: Vec<Vec<String>>, cut: bool, bold: usize) -> Grid {
     let m = Measure::new();
-    let mut grid = Grid { title: title.into(), rows: rows.len(), cut, ..Grid::default() };
-    for (r, row) in rows.into_iter().enumerate() {
-        for (c, text) in row.into_iter().enumerate().take(COLUMNS) {
-            grid.columns = grid.columns.max(c + 1);
-            if text.is_empty() {
-                continue;
-            }
-            let look = usize::from(r < bold);
-            // El ancho, según lo que hay en las primeras filas.
-            if r < 200 {
-                let width = (m.width(&looks[look].style, &text.chars().take(80).collect::<String>()) + 12.0).clamp(50.0, 420.0);
-                let widest = grid.widths.entry(c).or_insert(50.0);
-                *widest = widest.max(width);
-            }
-            let right = text.starts_with(|c: char| c.is_ascii_digit() || c == '-') && text.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '-' | '%'));
-            grid.cells.insert((r, c), Cell { text, right, look });
-        }
-    }
-    grid
+    document(sheets.into_iter().map(|(name, rows, cut)| grid_of(&m, &looks, &name, rows, cut, 0)).collect(), summary.to_owned())
+}
+
+fn both_looks() -> Arc<Vec<Look>> {
+    let mut heading = Look { fill: Some(rgb(0xE9F2EC)), sides: [None, None, None, Some((rgb(0x9FC5AE), 1))], ..Look::plain() };
+    heading.style.face.bold = true;
+    Arc::new(vec![Look::plain(), heading])
+}
+
+fn is_number(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_ascii_digit() || c == '-') && text.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '-' | '%'))
+}
+
+fn grid_of(m: &Measure, looks: &Arc<Vec<Look>>, title: &str, rows: Vec<Vec<String>>, cut: bool, bold: usize) -> Grid {
+    let mut sheet = Sheet { title: title.into(), cut, frozen: (bold, 0), ..Sheet::default() };
+    let wide = |c: usize| sheet_width(rows.iter().take(200).enumerate().filter_map(|(r, row)| Some(m.width(&looks[usize::from(r < bold)].style, &row.get(c)?.chars().take(80).collect::<String>()))));
+    // El ancho, según lo que hay en las primeras filas.
+    sheet.widths = (0..rows.iter().map(Vec::len).max().unwrap_or(0).min(COLUMNS)).map(|c| (c, wide(c))).collect();
+    sheet.rows = rows.into_iter().enumerate().map(|(r, row)| {
+        let cells = row.into_iter().enumerate().take(COLUMNS).filter(|(_, text)| !text.is_empty() || r < bold);
+        cells.map(|(column, text)| Cell { column, number: is_number(&text).then(|| text.replace(',', ".").parse().unwrap_or(0.0)), text, look: usize::from(r < bold) }).collect()
+    }).collect();
+    Grid::new(m, sheet, looks.clone(), (ROWS, COLUMNS))
+}
+
+fn sheet_width(widths: impl Iterator<Item = f32>) -> f32 {
+    widths.fold(0.0f32, |most, w| most.max(w + 14.0)).clamp(50.0, 420.0)
 }
 
 #[cfg(test)]
@@ -608,7 +552,7 @@ mod tests {
     fn names_cells_like_excel() {
         assert_eq!(place("A1"), Some((0, 0)));
         assert_eq!(place("BC12"), Some((11, 54)));
-        assert_eq!([0, 25, 26, 54, 701, 702].map(letters), ["A", "Z", "AA", "BC", "ZZ", "AAA"]);
+        assert_eq!([0, 25, 26, 54, 701, 702].map(crate::grid::letters), ["A", "Z", "AA", "BC", "ZZ", "AAA"]);
         for bad in ["", "A", "1", "A0", "AAAAAA1"] {
             assert_eq!(place(bad), None);
         }
@@ -635,10 +579,18 @@ mod tests {
     }
 
     #[test]
+    fn long_sheets_are_cut_without_losing_what_comes_after() {
+        let text = "<worksheet><sheetData><row r='1'/><row r='2'/><row r='3'/></sheetData><mergeCells/></worksheet>";
+        assert_eq!(first_rows(text, 2), ("<worksheet><sheetData><row r='1'/><row r='2'/></sheetData><mergeCells/></worksheet>".into(), true));
+        assert_eq!(first_rows(text, 3), (text.into(), false));
+    }
+
+    #[test]
     fn reads_csv_with_quotes() {
-        let page = table("a;b\r\n\"uno; dos\";\"di \"\"hola\"\"\"\r\n", "x").unwrap();
-        let texts: Vec<_> = page.pages[0].items.iter().filter_map(|i| if let Item::Text { text, .. } = i { Some(text.as_str()) } else { None }).collect();
-        assert!(texts.contains(&"uno; dos") && texts.contains(&"di \"hola\""));
+        let book = table("a;b\r\n\"uno; dos\";\"di \"\"hola\"\"\"\r\n", "x").unwrap();
+        assert_eq!(book.grids[0].texts(), ["a", "b", "uno; dos", "di \"hola\""]);
+        // Los títulos se quedan arriba al bajar.
+        assert_eq!(book.grids[0].frozen, (1, 0));
         assert!(table("solo texto", "x").is_none());
     }
 }

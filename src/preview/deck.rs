@@ -1,7 +1,7 @@
 //! Los mandos de un vídeo o una canción: la línea del tiempo arriba y los botones debajo.
 
 use super::*;
-use crate::settings;
+use crate::{loudness, settings};
 
 /// Alto de los mandos.
 pub const DECK: i32 = 78;
@@ -25,6 +25,10 @@ pub enum Part {
     Repeat,
     Large,
     Close,
+    /// Solo con canciones: la anterior, la siguiente y todas igual de altas.
+    Before,
+    After,
+    Even,
 }
 use Part::*;
 
@@ -46,6 +50,18 @@ pub struct Deck {
     going: Cell<bool>,
     /// El último sitio al que se le mandó otra vez: si no llega justo, no se insiste.
     last: Cell<Option<f64>>,
+    /// Lo que se enseña es una canción.
+    song: Cell<bool>,
+    even: Cell<bool>,
+    /// La que se está preparando empieza sola: viene de otra que ha acabado.
+    goes: Cell<bool>,
+    /// Lo mismo, pedido antes de saber cuál es: vale solo para la que se pida a continuación.
+    armed: Cell<bool>,
+    /// La puesta vino de otra: si no se puede oír, se pasa a la siguiente.
+    follows: Cell<bool>,
+    /// La puesta y la de después, para medirlas. Se deja a medias si ya no hacen falta.
+    songs: RefCell<Vec<String>>,
+    stop: RefCell<Arc<AtomicBool>>,
     glyphs: Cell<HFONT>,
     /// Para el de reproducir, que va sin fondo y más grande.
     large: Cell<HFONT>,
@@ -67,6 +83,13 @@ impl Deck {
             target: Cell::default(),
             going: Cell::default(),
             last: Cell::default(),
+            song: Cell::default(),
+            even: Cell::new(settings::even_songs()),
+            goes: Cell::default(),
+            armed: Cell::default(),
+            follows: Cell::default(),
+            songs: RefCell::default(),
+            stop: RefCell::default(),
             glyphs: Cell::new(null_mut()),
             large: Cell::new(null_mut()),
             small: Cell::new(null_mut()),
@@ -75,7 +98,7 @@ impl Deck {
 }
 
 /// Dónde va cada mando. Con poco ancho faltan los menos necesarios.
-fn places(area: &RECT, px: impl Fn(i32) -> i32) -> Vec<(Part, RECT)> {
+fn places(area: &RECT, song: bool, px: impl Fn(i32) -> i32) -> Vec<(Part, RECT)> {
     let top = area.bottom - px(DECK);
     let times = px(58);
     let line = RECT { left: times, top: top + px(6), right: (area.right - times).max(times + px(20)), bottom: top + px(30) };
@@ -90,6 +113,11 @@ fn places(area: &RECT, px: impl Fn(i32) -> i32) -> Vec<(Part, RECT)> {
     let (back, forward) = (square(play.left - px(8) - small, small), square(play.right + px(8), small));
     let (mut left, mut right) = (play.left, play.right);
     if back.left > speaker.right + px(4) {
+        out.extend(if song { [(Before, back), (After, forward)] } else { [(Back, back), (Forward, forward)] });
+        (left, right) = (back.left, forward.right);
+    }
+    if song && area.right >= px(560) {
+        let (back, forward) = (square(left - px(8) - small, small), square(right + px(8), small));
         out.extend([(Back, back), (Forward, forward)]);
         (left, right) = (back.left, forward.right);
     }
@@ -98,7 +126,10 @@ fn places(area: &RECT, px: impl Fn(i32) -> i32) -> Vec<(Part, RECT)> {
         out.push((Level, level));
     }
     let mut edge = area.right - px(10);
-    for (part, width) in [(Large, small), (Repeat, small), (Speed, px(44))] {
+    for (part, width) in [(Large, small), (Repeat, small), (Even, small), (Speed, px(44))] {
+        if part == Even && !song {
+            continue;
+        }
         if edge - width < right + px(6) {
             break;
         }
@@ -140,8 +171,91 @@ impl View {
         self.deck.down.set(None);
     }
 
+    pub fn deck_will_go(&self) {
+        self.deck.armed.set(true);
+    }
+
+    pub fn deck_goes(&self) -> bool {
+        self.deck.goes.get()
+    }
+
+    /// Lo que se preparaba ya no hace falta.
+    pub fn deck_forget(&self) {
+        self.deck.stop.borrow().store(true, Ordering::SeqCst);
+        self.deck.songs.borrow_mut().clear();
+        self.deck.goes.set(false);
+    }
+
+    pub fn deck_songs(&self, row: &Row, next: Option<&Row>) {
+        let song = |row: &&Row| media::is_song(&row.extension());
+        self.deck.goes.set(self.deck.armed.take());
+        if song(&row) {
+            *self.deck.songs.borrow_mut() = [Some(row), next.filter(song)].into_iter().flatten().map(Row::path).collect();
+        }
+    }
+
+    /// Ya está a la vista: se mide mientras se decide pulsar, y si venía de otra empieza.
+    pub fn deck_opened(&self) {
+        self.deck.song.set(!self.deck.songs.borrow().is_empty());
+        self.deck.follows.set(self.deck.goes.replace(false) && self.deck.song.get());
+        self.deck_measure();
+        if self.deck.follows.get() {
+            self.start(false);
+        }
+    }
+
+    fn deck_measure(&self) {
+        let songs = self.deck.songs.borrow().clone();
+        if songs.is_empty() || !self.deck.even.get() {
+            return;
+        }
+        let stop: Arc<AtomicBool> = Arc::default();
+        self.deck.stop.replace(stop.clone()).store(true, Ordering::SeqCst);
+        let (send, window, turn, wait) = (self.again.clone(), self.window as isize, self.turn.get(), !self.deck.follows.get());
+        thread::spawn(move || {
+            shell::start();
+            // Pasando deprisa por la lista no se lee ninguna.
+            if wait {
+                thread::sleep(Duration::from_millis(150));
+            }
+            for (at, song) in songs.iter().enumerate() {
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                loudness::of(song, &stop);
+                if at == 0 && send.send(Command::Measured(turn)).is_ok() {
+                    unsafe { PostMessageW(window as HWND, WM_COMMANDS, 0, 0) };
+                }
+            }
+        });
+    }
+
+    pub fn deck_measured(&self) {
+        self.tune_volume();
+    }
+
+    /// Dice si se pasa a la siguiente en vez de quedarse en esta, que no se puede oír.
+    pub fn deck_skips(&self) -> bool {
+        let skips = self.deck.follows.replace(false);
+        if skips {
+            self.deck.playing.set(false);
+            self.ask(ask::NEXT_SONG);
+        }
+        skips
+    }
+
+    fn ask(&self, what: usize) {
+        unsafe { PostMessageW(self.parent, WM_VIEW, what, 0) };
+    }
+
+    /// El volumen elegido, contando lo que suena esta canción.
+    fn volume_now(&self) -> f64 {
+        let (deck, chosen) = (&self.deck, self.deck.volume.get());
+        if deck.song.get() && deck.even.get() { loudness::even(chosen, loudness::known(&self.path.borrow())) } else { chosen }
+    }
+
     fn places(&self) -> Vec<(Part, RECT)> {
-        places(&self.area(), |units| self.px(units))
+        places(&self.area(), self.deck.song.get(), |units| self.px(units))
     }
 
     pub fn deck_look(&self) {
@@ -221,13 +335,13 @@ impl View {
     /// Le pone al reproductor el volumen y la velocidad elegidos.
     fn tune(&self) {
         let deck = &self.deck;
-        self.with_player(|p| p.tune(deck.volume.get(), deck.muted.get(), RATES[deck.rate.get()]));
+        self.with_player(|p| p.tune(self.volume_now(), deck.muted.get(), RATES[deck.rate.get()]));
     }
 
     /// Cambia solo volumen y silencio sin interrumpir la reproducción ni tocar la velocidad.
     fn tune_volume(&self) {
         let deck = &self.deck;
-        self.with_player(|p| p.set_volume(deck.volume.get(), deck.muted.get()));
+        self.with_player(|p| p.set_volume(self.volume_now(), deck.muted.get()));
     }
 
     fn go(&self, to: f64) {
@@ -289,15 +403,21 @@ impl View {
                 deck.repeat.set(!deck.repeat.get());
                 return self.repaint_deck();
             }
-            Large => {
-                unsafe { PostMessageW(self.parent, WM_VIEW, 1, 0) };
-                return;
+            Before if self.times().0 > 3.0 => return self.go(0.0),
+            Before => return self.ask(ask::LAST_SONG),
+            After => return self.ask(ask::NEXT_SONG),
+            Even => {
+                deck.even.set(!deck.even.get());
+                settings::keep_even_songs(deck.even.get());
+                self.deck_measure();
+                self.tune_volume();
+                return self.repaint_deck();
             }
+            Large => return self.ask(ask::LARGE),
             Close => {
                 self.deck.hot.set(None);
                 self.deck.down.set(None);
-                unsafe { PostMessageW(self.parent, WM_VIEW, 2, 0) };
-                return;
+                return self.ask(ask::CLOSE);
             }
             Line | Level => return,
         }
@@ -381,6 +501,8 @@ impl View {
     pub fn deck_key(&self, key: u16) -> bool {
         const M: u16 = b'M' as u16;
         const F: u16 = b'F' as u16;
+        const N: u16 = b'N' as u16;
+        const P: u16 = b'P' as u16;
         if !self.is_media() {
             return false;
         }
@@ -392,6 +514,8 @@ impl View {
             VK_UP => self.louder(1.0),
             VK_DOWN => self.louder(-1.0),
             M => self.act(Speaker),
+            N if self.deck.song.get() => self.act(After),
+            P if self.deck.song.get() => self.act(Before),
             F | VK_RETURN => self.act(Large),
             _ => return false,
         }
@@ -423,7 +547,12 @@ impl View {
                 self.deck.playing.set(true);
                 self.with_player(Player::again);
             }
-            News::Ended => self.deck.playing.set(false),
+            News::Ended => {
+                self.deck.playing.set(false);
+                if self.deck.song.get() {
+                    self.ask(ask::NEXT_SONG);
+                }
+            }
             News::Other => {
                 if let Some(now) = self.with_player(Player::playing) {
                     self.deck.playing.set(now);
@@ -455,6 +584,10 @@ impl View {
             Speed => t!("Velocidad", "Speed").into(),
             Repeat if deck.repeat.get() => t!("No repetir", "Don't repeat").into(),
             Repeat => t!("Repetir", "Repeat").into(),
+            Before => t!("Canción anterior (P)", "Previous song (P)").into(),
+            After => t!("Canción siguiente (N)", "Next song (N)").into(),
+            Even if deck.even.get() => t!("Todas las canciones suenan igual de altas. Pulsa para quitarlo", "All songs play equally loud. Click to turn it off").into(),
+            Even => t!("Que todas las canciones suenen igual de altas", "Make all songs play equally loud").into(),
             Large => t!("Ver en grande o en el panel (F)", "Large view or panel (F)").into(),
             Close => t!("Cerrar el reproductor", "Close the player").into(),
         })
@@ -508,6 +641,9 @@ impl View {
                 Speaker => "\u{E995}",
                 Repeat => "\u{E8EE}",
                 Large => "\u{E740}",
+                Before => "\u{E892}",
+                After => "\u{E893}",
+                Even => "\u{E9E9}",
                 Close => "\u{E8BB}",
                 Speed | Picture => "",
             };
@@ -517,6 +653,7 @@ impl View {
             let color = match part {
                 Back | Forward if whole <= 0.0 => t.disabled,
                 Repeat if deck.repeat.get() => t.accent,
+                Even if deck.even.get() => t.accent,
                 Speed if deck.rate.get() != 0 => t.accent,
                 _ if down => t.quiet,
                 _ => t.text,
@@ -536,10 +673,10 @@ mod tests {
 
     #[test]
     fn controls_fit_at_any_width() {
-        for scale in [1, 2] {
+        for (scale, song) in [(1, false), (2, false), (1, true), (2, true)] {
             for width in 60..1400 {
                 let area = RECT { left: 0, top: 0, right: width * scale, bottom: 500 * scale };
-                let all = places(&area, |units| units * scale);
+                let all = places(&area, song, |units| units * scale);
                 assert!(all.iter().any(|p| p.0 == Play));
                 for (i, (part, a)) in all.iter().enumerate() {
                     assert!(a.right > a.left && a.bottom <= area.bottom, "{part:?} {width}");
@@ -551,8 +688,10 @@ mod tests {
                 }
             }
         }
-        let wide = places(&RECT { left: 0, top: 0, right: 420, bottom: 500 }, |units| units);
+        let wide = places(&RECT { left: 0, top: 0, right: 420, bottom: 500 }, false, |units| units);
         assert_eq!(wide.len(), 10);
+        let songs = places(&RECT { left: 0, top: 0, right: 420, bottom: 500 }, true, |units| units);
+        assert!([Before, After, Even, Repeat].iter().all(|p| songs.iter().any(|s| s.0 == *p)));
     }
 
     #[test]

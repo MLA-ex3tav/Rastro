@@ -2,7 +2,9 @@
 //!
 //! Los archivos pueden venir de cualquiera: todo lo que se lee tiene un tope.
 
+mod chart;
 mod prose;
+mod shapes;
 mod sheet;
 mod slides;
 mod word;
@@ -17,8 +19,8 @@ use roxmltree::{Node, ParsingOptions};
 use zip::ZipArchive;
 
 use crate::{
-    document::Document,
-    picture,
+    document::{Document, Paint},
+    picture::Raw,
     style::rgb,
 };
 
@@ -41,13 +43,13 @@ pub fn open(path: &str, extension: &str) -> Option<Document> {
         "odt" | "ott" | "ods" | "ots" | "odp" | "otp" => prose::libre,
         _ => return None,
     };
-    read(&mut Package::open(path)?).filter(|d| !d.pages.is_empty())
+    read(&mut Package::open(path)?).filter(|d| !d.pages.is_empty() || !d.grids.is_empty())
 }
 
 pub struct Package {
     zip: ZipArchive<BufReader<File>>,
     left: u64,
-    images: Vec<picture::Picture>,
+    images: Vec<Raw>,
     seen: HashMap<String, Option<usize>>,
 }
 
@@ -90,12 +92,12 @@ impl Package {
         out
     }
 
-    /// Una imagen del documento, ya leída. La misma no se lee dos veces.
+    /// Una imagen del documento, sin descomprimir aún. La misma no se lee dos veces.
     fn image(&mut self, part: &str) -> Option<usize> {
         if let Some(known) = self.seen.get(part) {
             return *known;
         }
-        let picture = if self.images.len() < 300 { self.bytes(part).and_then(|b| picture::photo_in(&b, 1600).ok()) } else { None };
+        let picture = if self.images.len() < 300 { self.bytes(part).and_then(Raw::new) } else { None };
         let index = picture.map(|p| {
             self.images.push(p);
             self.images.len() - 1
@@ -105,7 +107,7 @@ impl Package {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Links(Vec<(String, String, String)>);
 
 impl Links {
@@ -222,6 +224,11 @@ impl Palette {
 
     /// El color que hay dentro de un relleno, con sus retoques. `None` si es transparente.
     fn color(&self, inside: Node) -> Option<u32> {
+        self.shade(inside).map(|s| s.0)
+    }
+
+    /// Lo mismo, y cuánto tapa.
+    fn shade(&self, inside: Node) -> Option<(u32, f32)> {
         let node = inside.first_element_child()?;
         let value = get(node, "val");
         let base = match node.tag_name().name() {
@@ -241,10 +248,12 @@ impl Palette {
             _ => return None,
         };
         let (mut h, mut s, mut l) = to_hsl(base);
+        let mut cover = 1.0;
         for change in node.children().filter(Node::is_element) {
             let by = number(change, "val").unwrap_or(100_000.0) / 100_000.0;
             match change.tag_name().name() {
-                "alpha" if by < 0.15 => return None,
+                "alpha" if by < 0.02 => return None,
+                "alpha" => cover = by.min(1.0),
                 "lumMod" => l *= by,
                 "lumOff" => l += by,
                 "satMod" => s *= by,
@@ -254,7 +263,7 @@ impl Palette {
                 _ => {}
             }
         }
-        Some(from_hsl(h, s.clamp(0.0, 1.0), l.clamp(0.0, 1.0)))
+        Some((from_hsl(h, s.clamp(0.0, 1.0), l.clamp(0.0, 1.0)), cover))
     }
 
     /// `+mn-lt` y compañía son «la letra del tema».
@@ -262,6 +271,19 @@ impl Palette {
         let name = if name.starts_with("+mj") { &self.major } else if name.starts_with("+mn") { &self.minor } else { name };
         if name.is_empty() { "Calibri".into() } else { name.into() }
     }
+}
+
+/// El relleno de una forma, de una raya o de un texto.
+fn paint_of(node: Node, palette: &Palette) -> Option<Paint> {
+    if let Some(solid) = kid(node, "solidFill") {
+        return palette.shade(solid).map(|(color, cover)| Paint::Solid(color, cover));
+    }
+    let fade = kid(node, "gradFill")?;
+    let mut stops: Vec<(f32, u32, f32)> =
+        kids(kid(fade, "gsLst")?, "gs").take(20).filter_map(|s| palette.shade(s).map(|(color, cover)| (number(s, "pos").unwrap_or(0.0) / 100_000.0, color, cover))).collect();
+    stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let angle = kid(fade, "lin").and_then(|l| number(l, "ang")).map_or(90.0, |a| a / 60_000.0);
+    if stops.len() < 2 { stops.first().map(|s| Paint::Solid(s.1, s.2)) } else { Some(Paint::Fade(stops, angle)) }
 }
 
 fn to_hsl(color: u32) -> (f32, f32, f32) {

@@ -28,7 +28,7 @@ puede avisar, y se continúa con «Más información» y «Ejecutar de todas for
 - `guard.rs`: entrar en una carpeta protegida. El mismo `.exe`, abierto como administrador al pulsar «Entrar como administrador»,
   lista y lee solo dentro de esa carpeta, sin cambiarle los permisos. No sabe escribir: lo que se copia lo guarda Rastro con los tuyos.
 - `shell.rs`: el menú contextual y lo demás que hace Windows.
-- `undo.rs`: eliminar, mover y renombrar con Windows, apuntando qué pasó de verdad para deshacerlo. Al deshacer no se destruye
+- `undo.rs`: eliminar, restaurar, mover y renombrar, apuntando qué pasó de verdad para deshacerlo. Al deshacer no se destruye
   nada: lo que sobra va a la papelera, y lo que ya estaba no se toca.
 - `copy.rs`: el motor de copia. Muchos archivos pequeños a la vez, los grandes sin pasar por la caché, y un diario en
   `%LOCALAPPDATA%\Rastro\Copias` para seguir donde iba. Al mover, los originales se quitan solo cuando todo está copiado.
@@ -41,10 +41,15 @@ puede avisar, y se continúa con «Más información» y «Ejecutar de todas for
 - `disk.rs` y `disk/view.rs`: las propiedades de un disco y qué lo llena. Una sola pasada; enseña al momento lo de la vez anterior.
 - `disk/load.rs`: las propiedades de una carpeta o de varias cosas elegidas, en esa misma ventana. Las de un solo archivo son las de Windows.
 - `trash.rs`: la papelera y el borrado definitivo. Cada cosa va a la papelera de una vez, con la ficha que usa Windows para devolverla.
+  Si algo está abierto dice en qué programa. A Windows solo le quedan las carpetas del sistema, lo que pide permiso y lo que está solo en la nube.
+- `progress.rs`: la ventana de avance de los borrados, en su propio hilo: Cancelar responde aunque el disco no.
 - `rename.rs`: cambiar el nombre a varios de una vez. O cambian todos o ninguno, y se puede deshacer.
 - `preview.rs`: panel de vista previa y vista grande, en su propio hilo. Para lo que Rastro no sabe leer usa los visores
   instalados: corren en otro proceso, y no se usan con archivos marcados como descargados de Internet.
 - `office/`: Word, Excel, PowerPoint, CSV y el contenido de los ZIP, sin Office. No ejecuta macros ni sigue enlaces.
+- `office/chart.rs` y `office/shapes.rs`: los gráficos y las formas de los documentos.
+- `canvas.rs` y `grid.rs`: pintan los documentos y las hojas con Direct2D; solo lo que se ve.
+- `preview/code.rs` y `syntax.rs`: el visor de código, con colores, números de línea y selección.
 - `office/prose.rs`: Markdown, EPUB, FB2 y LibreOffice (ODT, ODS, ODP).
 - `vector.rs`: SVG y muestras de letra (TTF, OTF), en un proceso aparte. Un SVG no puede leer otros archivos ni salir a Internet.
 - `raster.rs`: Photoshop, TGA, QOI, PPM y HDR. De Photoshop se ve la imagen final, sin capas.
@@ -54,7 +59,8 @@ puede avisar, y se continúa con «Más información» y «Ejecutar de todas for
 - `picker.rs`: la ventana de elegir una carpeta, en lugar de la de Windows.
 - `chores/clean.rs`: borra solo de una lista cerrada de carpetas de temporales y cachés, sin seguir enlaces. No limpia un programa que esté abierto.
 - `chores/programs.rs`: la lista de programas del registro. Los quita su propio desinstalador, y lo que deje va a la papelera solo si se confirma.
-- `media.rs`: vídeo y música con el reproductor de Windows. Nada suena hasta pulsar.
+- `media.rs`: vídeo y música con el reproductor de Windows. Nada suena hasta pulsar; al acabar una canción sigue la siguiente de la carpeta.
+- `loudness.rs`: mide cuánto suena cada canción (ITU-R BS.1770) para ponerlas todas igual de altas, sin tocar el archivo.
 - `preview/deck.rs`: los mandos: línea del tiempo, volumen, saltos, velocidad y repetir.
 - `mount.rs`: monta y desmonta ISO, IMG y VHD, expulsa unidades y crea imágenes ISO.
 - `pdf.rs`: PDF con el motor de Windows, en un proceso aparte y con integridad baja.
@@ -121,10 +127,11 @@ una cantidad, y `fecha:` admite hoy, ayer, semana, mes y año. También se entie
 - «Limpiar el disco» no toca lo que pide permiso de administrador, como los restos de Windows Update, ni «Desinstalar programas» enseña las apps
   de la Store: para eso cada ventana tiene un botón que abre la de Windows.
 - Win+E puede seguir abriendo el Explorador aunque Rastro abra las carpetas.
-- Los documentos de Office se ven parecidos, no idénticos: faltan encabezados y pies, gráficos y SmartArt. Los `.doc`, `.xls` y
-  `.ppt` antiguos necesitan Office instalado. De las hojas enormes se ven las primeras 2.000 filas y 100 columnas.
+- Los documentos de Office se ven parecidos, no idénticos. Los `.doc`, `.xls` y
+  `.ppt` antiguos necesitan Office instalado. De las hojas enormes se ven las primeras 20.000 filas y 256 columnas.
 - Aunque Rastro abra las carpetas, el Explorador sigue detrás del escritorio, los cuadros de «Abrir» y «Guardar», «Mostrar en
-  carpeta» de otros programas y las carpetas especiales, como la Papelera.
+  carpeta» de otros programas y las carpetas especiales. La Papelera se abre en Rastro desde Rastro; el icono del escritorio abre la de Windows.
+- El volumen igualado no mide los OGG y Opus, ni sube una canción muy baja con el volumen ya al máximo.
 - Los GIF se ven quietos. Un vídeo solo se reproduce si Windows tiene su códec.
 - Los archivos comprimidos con contraseña no se extraen, ni los RAR y 7z partidos en varios. De los TAR no se extraen los enlaces.
 - Si se corta una extracción o una compresión, al reanudarla empieza de nuevo.

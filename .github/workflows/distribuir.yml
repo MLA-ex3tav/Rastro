@@ -146,6 +146,23 @@ jobs:
             Save-Screen carpeta
             Get-Process rastro | Stop-Process -Force
           }
+          # Eliminar desde el paquete va a la papelera de verdad, y se ve en la de Rastro.
+          'hola' | Set-Content "$dir\para la papelera.txt"
+          Start-Process $dir
+          Wait-Until 'No abre para eliminar' { (Get-Window | Where-Object { $_.MainWindowTitle -like '*una carpeta*' }) }
+          Start-Sleep 1
+          (New-Object -ComObject WScript.Shell).AppActivate((Get-Window)[0].Id) | Out-Null
+          [Windows.Forms.SendKeys]::SendWait('{DOWN}{HOME}{DELETE}')
+          Start-Sleep 1
+          Save-Screen eliminar
+          Wait-Until 'No se elimina' { !(Test-Path "$dir\para la papelera.txt") }
+          Wait-Until 'No está en la papelera de Windows' { @((New-Object -ComObject Shell.Application).Namespace(10).Items() | Where-Object { $_.Name -like 'para la papelera*' }).Count -eq 1 }
+          Get-Process rastro | Stop-Process -Force
+          Invoke-CommandInDesktopPackage -PackageFamilyName $app.PackageFamilyName -AppId Rastro -Command "$($app.InstallLocation)\rastro.exe" -Args 'shell:RecycleBinFolder'
+          Wait-Until 'No abre la papelera' { (Get-Window).Count -eq 1 }
+          Start-Sleep 2
+          Save-Screen papelera
+          Get-Process rastro | Stop-Process -Force
           # Windows no avisa al quitar el paquete: la primera carpeta que se abra lo arregla, y se abre en el Explorador.
           Remove-AppxPackage $app.PackageFullName
           $shell = New-Object -ComObject Shell.Application

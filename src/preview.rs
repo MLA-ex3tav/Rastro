@@ -42,17 +42,20 @@ use windows_sys::{
 
 use crate::{
     archive,
-    document::{Document, Page, Painter},
+    canvas::Painter,
+    document::{Document, Item, Page},
     folder::{Row, wide},
+    grid::{self, Fonts, Grid},
     media::{self, News, Player, WM_MEDIA, clock},
     office,
     pdf::{self, Pdf, Problem, Requests},
-    picture::{self, Picture},
+    picture::{self, Picture, Raw},
     raster, shell,
     style::{self, Bitmap, Photo, Theme, draw, fill, round},
     vector,
 };
 
+mod code;
 mod deck;
 mod listing;
 
@@ -61,9 +64,16 @@ pub const WM_VIEW: u32 = WM_APP + 3;
 const WM_COMMANDS: u32 = WM_APP;
 const WM_FIT: u32 = WM_APP + 1;
 const LIMIT: u32 = 4096;
-const TEXT_LIMIT: usize = 256 * 1024;
+/// El pie, con el nombre y los datos, y las pestañas de las hojas de cálculo.
+const FOOT: i32 = 52;
+const TABS: i32 = 32;
+const TEXT_LIMIT: usize = 16 * 1024 * 1024;
+/// Un Markdown se compone entero por páginas: con menos basta.
+const NOTE_LIMIT: usize = 512 * 1024;
 const TABLE_LIMIT: usize = 4 * 1024 * 1024;
 const OFFICE_LIMIT: u64 = 300 * 1024 * 1024;
+/// El reloj que mueve el texto mientras se elige.
+const DRAG: usize = 7;
 const HANDLER_LIMIT: u64 = 100 * 1024 * 1024;
 
 enum Command {
@@ -74,6 +84,21 @@ enum Command {
     Loaded(u64, Loaded),
     /// Una página de un PDF, a un ancho.
     Sheet(u64, usize, u32, Picture),
+    /// Una imagen de un documento, ya descomprimida y con sus copias más pequeñas.
+    Image(u64, usize, Vec<Picture>),
+    /// Ya se sabe cuánto suena la canción que está puesta.
+    Measured(u64),
+    /// Lo siguiente que se enseñe, que empiece solo.
+    Go,
+}
+
+/// Lo que se pide a la ventana principal con `WM_VIEW`.
+pub mod ask {
+    pub const BACK: usize = 0;
+    pub const LARGE: usize = 1;
+    pub const CLOSE: usize = 2;
+    pub const NEXT_SONG: usize = 3;
+    pub const LAST_SONG: usize = 4;
 }
 
 enum Content {
@@ -81,22 +106,25 @@ enum Content {
     Photo(Photo),
     /// Icono o miniatura con una explicación debajo.
     Badge(Option<Bitmap>, String),
-    Text,
     Pages(Box<Pages>),
     Handler(IPreviewHandler),
     /// Carátula o fotograma, y el reproductor desde que se pulsa.
     Media(Option<Bitmap>, Option<Player>),
 }
 
-/// Un documento por páginas, una debajo de otra.
+/// Lo que se recorre con las barras: un documento por páginas, una lista, unas hojas de cálculo o un texto.
 struct Pages {
     sizes: Vec<(f32, f32)>,
     drawn: Vec<Page>,
-    images: Vec<Option<Bitmap>>,
     painter: Painter,
-    /// A su tamaño, aunque no quepa a lo ancho.
-    natural: bool,
     listing: Option<listing::Listing>,
+    code: Option<code::Code>,
+    grids: Vec<Grid>,
+    fonts: Fonts,
+    /// La hoja que se ve, por dónde iba cada una y la celda elegida.
+    sheet: Cell<usize>,
+    places: RefCell<Vec<(f64, f64)>>,
+    cell: Cell<Option<(usize, usize)>>,
     /// Las páginas de un PDF llegan de una en una.
     pdf: Option<Requests>,
     ready: RefCell<HashMap<usize, (u32, Bitmap)>>,
@@ -106,8 +134,13 @@ struct Pages {
 impl Pages {
     fn new(sizes: Vec<(f32, f32)>) -> Pages {
         Pages {
-            sizes, drawn: Vec::new(), images: Vec::new(), painter: Painter::new(), natural: false, listing: None, pdf: None, ready: RefCell::default(), asked: RefCell::default(),
+            sizes, drawn: Vec::new(), painter: Painter::new(), listing: None, code: None, grids: Vec::new(), fonts: Fonts::default(), sheet: Cell::new(0), places: RefCell::default(),
+            cell: Cell::new(None), pdf: None, ready: RefCell::default(), asked: RefCell::default(),
         }
+    }
+
+    fn grid(&self) -> Option<&Grid> {
+        self.grids.get(self.sheet.get())
     }
 }
 
@@ -121,8 +154,9 @@ enum Found {
     /// Una foto lista para pintar.
     Ready(Photo),
     Badge(Option<Picture>, String),
-    Text(String),
-    Document(Document),
+    Code(code::Code),
+    /// El documento, y las imágenes que se ven nada más abrirlo.
+    Document(Document, Vec<(usize, Vec<Picture>)>),
     Listing(listing::Listing),
     Pdf(Pdf),
     Handler(GUID, Vec<u8>),
@@ -194,6 +228,14 @@ impl Preview {
         self.tell(Command::Show(Box::new(row), next.map(Box::new)));
     }
 
+    /// La canción siguiente: empieza sola. `then` es la de después, para tenerla ya medida.
+    pub fn play(&self, row: Row, then: Option<Row>) {
+        self.tell(Command::Go);
+        self.show(row, then);
+        // Para la ventana no ha dejado de sonar: el panel no se recoge entre una y otra.
+        self.plays.store(true, Ordering::SeqCst);
+    }
+
     pub fn clear(&self, note: &'static str) {
         self.plays.store(false, Ordering::SeqCst);
         self.tell(Command::Clear(note));
@@ -207,7 +249,6 @@ impl Preview {
 struct View {
     window: HWND,
     parent: HWND,
-    text: HWND,
     host: HWND,
     commands: Receiver<Command>,
     loader: Sender<Job>,
@@ -225,12 +266,14 @@ struct View {
     /// Lo que se ha bajado y movido a la derecha en un documento.
     scroll: Cell<(f64, f64)>,
     grab: Cell<Option<(i32, i32)>>,
+    /// Se ha movido el ratón con el botón pulsado: no era una pulsación.
+    dragged: Cell<bool>,
+    /// Debajo van las pestañas de las hojas.
+    tabs: Cell<bool>,
     deck: deck::Deck,
     theme: Cell<Theme>,
     dpi: Cell<u32>,
     font: Cell<HFONT>,
-    fixed: Cell<HFONT>,
-    brush: Cell<HBRUSH>,
 }
 
 thread_local!(static VIEW: OnceCell<&'static View> = const { OnceCell::new() });
@@ -252,15 +295,11 @@ fn run(parent: isize, theme: Theme, dpi: u32, send: Sender<Command>, commands: R
         RegisterClassExW(&class);
         let child = |class, parent, style: u32| CreateWindowExW(0, class, w!(""), WS_CHILD | style, 0, 0, 0, 0, parent, null_mut(), instance, null());
         let window = child(class.lpszClassName, parent as HWND, WS_CLIPCHILDREN | WS_CLIPSIBLINGS);
-        let edit = WS_VSCROLL | WS_HSCROLL | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_NOHIDESEL) as u32;
-        let text = child(w!("EDIT"), window, edit);
-        SendMessageW(text, EM_SETLIMITTEXT, 0, 0);
         let host = child(w!("STATIC"), window, WS_CLIPCHILDREN);
         let loader = loader(window as isize, send.clone());
         let view: &'static View = Box::leak(Box::new(View {
             window,
             parent: parent as HWND,
-            text,
             host,
             commands,
             loader,
@@ -276,12 +315,12 @@ fn run(parent: isize, theme: Theme, dpi: u32, send: Sender<Command>, commands: R
             shift: Cell::default(),
             scroll: Cell::default(),
             grab: Cell::default(),
+            dragged: Cell::new(false),
+            tabs: Cell::new(false),
             deck: deck::Deck::new(),
             theme: Cell::new(theme),
             dpi: Cell::new(dpi),
             font: Cell::new(null_mut()),
-            fixed: Cell::new(null_mut()),
-            brush: Cell::new(null_mut()),
         }));
         VIEW.with(|v| v.set(view).ok().unwrap());
         view.look(theme, dpi);
@@ -290,7 +329,7 @@ fn run(parent: isize, theme: Theme, dpi: u32, send: Sender<Command>, commands: R
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
             let key = if message.message == WM_KEYDOWN { message.wParam as u16 } else { 0 };
             if key == VK_ESCAPE || key == VK_SPACE && !view.is_media() {
-                PostMessageW(view.parent, WM_VIEW, 0, 0);
+                PostMessageW(view.parent, WM_VIEW, ask::BACK, 0);
                 continue;
             }
             TranslateMessage(&message);
@@ -325,11 +364,30 @@ fn loader(window: isize, send: Sender<Command>) -> Sender<Job> {
                 Some((_, info, photo)) => Loaded { info, found: Found::Ready(photo) },
                 None => prepare(&row, back),
             };
-            if send.send(Command::Loaded(turn, loaded)).is_ok() {
-                unsafe { PostMessageW(window as HWND, WM_COMMANDS, 0, 0) };
+            let tell = |command| {
+                if send.send(command).is_ok() {
+                    unsafe { PostMessageW(window as HWND, WM_COMMANDS, 0, 0) };
+                }
+            };
+            let Loaded { info, mut found } = loaded;
+            // El texto se enseña ya; las imágenes que no se ven al abrir llegan después.
+            let (mut later, mut raw) = (Vec::new(), Vec::new());
+            if let Found::Document(document, first) = &mut found {
+                raw = std::mem::take(&mut document.images);
+                later = (0..raw.len()).filter(|i| !first.iter().any(|f| f.0 == *i)).collect();
             }
+            tell(Command::Loaded(turn, Loaded { info, found }));
             // Solo se adelanta si no hay nada pedido.
             waiting = jobs.try_recv().ok();
+            for some in later.chunks(8) {
+                if waiting.is_some() {
+                    break;
+                }
+                for (index, levels) in Raw::open_all(&raw, some) {
+                    tell(Command::Image(turn, index, levels));
+                }
+                waiting = jobs.try_recv().ok();
+            }
             if waiting.is_none()
                 && let Some(next) = next.filter(|n| picture::is_photo(&n.extension()) && n.size.is_some_and(|s| s < 64 << 20))
                 && let Loaded { info, found: Found::Ready(photo) } = prepare(&next, back)
@@ -401,7 +459,7 @@ fn load(row: &Row) -> Loaded {
     let found = (|| {
         if row.dir {
             // Un disco se deja como está: mirarlo despertaría a uno dormido.
-            if !row.label.is_empty() {
+            if row.folder.is_empty() {
                 return badge("");
             }
             return match listing::Listing::folder(&path) {
@@ -465,6 +523,15 @@ fn load(row: &Row) -> Loaded {
                 _ => badge(t!("Este PDF está dañado o no se puede leer", "This PDF is damaged or can't be read")),
             };
         }
+        // Lo que se ve al abrir, con sus imágenes; el resto, en cuanto estén.
+        let ready = |document: Document| {
+            let mut first = Vec::new();
+            document.pages.iter().take(2).for_each(|p| images_in(&p.items, &mut first));
+            document.grids.iter().take(1).for_each(|g| images_in(&g.float.items, &mut first));
+            first.truncate(12);
+            let opened = Raw::open_all(&document.images, &first);
+            Found::Document(document, opened)
+        };
         let title = row.shown();
         let document = match extension.as_str() {
             "csv" | "tsv" => read_text(&path, TABLE_LIMIT, false).and_then(|text| office::table(&text, title)),
@@ -475,7 +542,7 @@ fn load(row: &Row) -> Loaded {
                 }
                 None
             }
-            "md" | "markdown" | "mkd" => read_text(&path, TEXT_LIMIT, true).and_then(|text| office::markdown(&text.replace("\r\n", "\n"))),
+            "md" | "markdown" | "mkd" => read_text(&path, NOTE_LIMIT, true).and_then(|text| office::markdown(&text.replace("\r\n", "\n"))),
             "fb2" => read_text(&path, 32 << 20, false).and_then(|text| office::fiction(&text)),
             extension if archive::is_archive(extension) => archive::listing(&path),
             extension if meta.len() < OFFICE_LIMIT => office::open(&path, extension),
@@ -483,12 +550,16 @@ fn load(row: &Row) -> Loaded {
         };
         if let Some(document) = document {
             info = format!("{}   {info}", document.summary);
-            return Found::Document(document);
+            return ready(document);
         }
         if !matches!(extension.as_str(), "rtf" | "eml")
             && let Some(text) = read_text(&path, TEXT_LIMIT, true)
         {
-            return Found::Text(text);
+            let code = code::Code::new(text, code::language(row));
+            let lines = code.lines();
+            let lines = if lines == 1 { t!("1 línea", "1 line").into() } else { tf!("{lines} líneas", "{lines} lines", lines = style::thousands(lines)) };
+            info = format!("{lines}   {info}");
+            return Found::Code(code);
         }
         if let Some(handler) = handler_for(&extension) {
             if from_internet(&path) {
@@ -514,11 +585,22 @@ fn read_text(path: &str, limit: usize, note: bool) -> Option<String> {
     let mut bytes = Vec::new();
     File::open(path).ok()?.take(limit as u64 + 1).read_to_end(&mut bytes).ok()?;
     let cut = bytes.len() > limit;
-    let mut out = as_text(&bytes, cut)?.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n");
+    let mut out = as_text(&bytes, cut)?;
     if cut && note {
         out += t!("\r\n\r\n[Solo se muestra el principio]", "\r\n\r\n[Only the beginning is shown]");
     }
     Some(out)
+}
+
+/// Las imágenes que usa una página, también las que van dentro de algo girado.
+fn images_in(items: &[Item], out: &mut Vec<usize>) {
+    for item in items {
+        match item {
+            Item::Image { index, .. } if !out.contains(index) => out.push(*index),
+            Item::Turned { items, .. } => images_in(items, out),
+            _ => {}
+        }
+    }
 }
 
 fn as_text(bytes: &[u8], cut: bool) -> Option<String> {
@@ -562,15 +644,9 @@ impl View {
         self.theme.set(theme);
         self.dpi.set(dpi);
         unsafe {
-            let fonts = [style::font(self.window, self.px(12), &["Segoe UI Variable Text", "Segoe UI"]), style::font(self.window, self.px(13), &["Cascadia Mono", "Consolas"])];
-            DeleteObject(self.font.replace(fonts[0]));
-            SendMessageW(self.text, WM_SETFONT, fonts[1] as usize, 1);
-            DeleteObject(self.fixed.replace(fonts[1]));
-            DeleteObject(self.brush.replace(CreateSolidBrush(theme.content)));
+            DeleteObject(self.font.replace(style::font(self.window, self.px(12), &["Segoe UI Variable Text", "Segoe UI"])));
             self.deck_look();
-            for control in [self.text, self.window] {
-                style::dress(control, theme.dark, (w!("DarkMode_Explorer"), w!("Explorer")));
-            }
+            style::dress(self.window, theme.dark, (w!("DarkMode_Explorer"), w!("Explorer")));
         }
         self.layout();
     }
@@ -579,8 +655,14 @@ impl View {
     fn area(&self) -> RECT {
         let mut area: RECT = unsafe { std::mem::zeroed() };
         unsafe { GetClientRect(self.window, &mut area) };
-        area.bottom -= self.px(52);
+        area.bottom -= self.px(FOOT) + if self.tabs.get() { self.px(TABS) } else { 0 };
         area
+    }
+
+    /// Donde van las pestañas de las hojas.
+    fn strip(&self) -> RECT {
+        let area = self.area();
+        RECT { top: area.bottom, bottom: area.bottom + self.px(TABS), ..area }
     }
 
     fn layout(&self) {
@@ -588,9 +670,8 @@ impl View {
         let (w, h) = ((area.right - gap).max(0), (area.bottom - gap).max(0));
         unsafe {
             // Lo que se está viendo no pasa por otro tamaño.
-            let host = if self.is_media() { null_mut() } else { self.host };
-            for control in [self.text, host].into_iter().filter(|c| !c.is_null()) {
-                SetWindowPos(control, null_mut(), gap, gap, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            if !self.is_media() {
+                SetWindowPos(self.host, null_mut(), gap, gap, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
             }
             InvalidateRect(self.window, null(), 0);
         }
@@ -619,6 +700,10 @@ impl View {
     }
 
     fn cannot_play(&self) {
+        // En medio de una carpeta de canciones, una rota no para a las demás.
+        if self.deck_skips() {
+            return;
+        }
         let picture = if let Content::Media(picture, _) = &mut *self.content.borrow_mut() { picture.take() } else { return };
         self.set(Content::Badge(picture, t!("Windows no tiene con qué reproducir este archivo", "Windows has nothing to play this file with").into()));
     }
@@ -638,12 +723,14 @@ impl View {
     }
 
     fn set(&self, content: Content) {
+        self.tabs.set(matches!(&content, Content::Pages(pages) if pages.grids.len() > 1));
+        self.grab.set(None);
         let old = self.content.replace(content);
         if let Content::Handler(handler) = old {
             let _ = unsafe { handler.Unload() };
         }
         self.holds.store(false, Ordering::SeqCst);
-        self.plays.store(false, Ordering::SeqCst);
+        self.plays.store(self.deck_goes(), Ordering::SeqCst);
         unsafe { KillTimer(self.window, 1) };
         self.deck_reset();
         self.zoom.set(1.0);
@@ -651,7 +738,6 @@ impl View {
         self.move_to((0.0, 0.0));
         let content = self.content.borrow();
         unsafe {
-            ShowWindow(self.text, if matches!(*content, Content::Text) { SW_SHOWNA } else { SW_HIDE });
             ShowWindow(self.host, if matches!(*content, Content::Handler(_)) { SW_SHOWNA } else { SW_HIDE });
             InvalidateRect(self.window, null(), 0);
         }
@@ -660,7 +746,10 @@ impl View {
     fn command(&self, command: Command) {
         match command {
             Command::Look(theme, dpi) => self.look(theme, dpi),
+            Command::Go => self.deck_will_go(),
+            Command::Measured(turn) if turn == self.turn.get() => self.deck_measured(),
             Command::Clear(note) => {
+                self.deck_forget();
                 self.turn.set(self.turn.get() + 1);
                 self.name.borrow_mut().clear();
                 self.info.borrow_mut().clear();
@@ -669,13 +758,15 @@ impl View {
             }
             Command::Show(row, next) => {
                 self.turn.set(self.turn.get() + 1);
+                self.deck_forget();
+                self.deck_songs(&row, next.as_deref());
                 *self.name.borrow_mut() = row.shown().to_owned();
                 *self.path.borrow_mut() = row.path();
                 self.info.borrow_mut().clear();
                 // La foto anterior se queda hasta que llega la nueva: sin parpadeo al pasar de una a otra.
                 let _ = self.loader.send((self.turn.get(), Some(*row), self.theme.get().content, next.map(|n| *n)));
                 // Solo cambia el nombre: repintar la foto que se va retrasaría la que llega.
-                self.repaint_from(self.area().bottom);
+                self.repaint_from(if self.tabs.get() { self.strip().bottom } else { self.area().bottom });
             }
             Command::Loaded(turn, loaded) if turn == self.turn.get() => {
                 *self.info.borrow_mut() = loaded.info;
@@ -683,19 +774,21 @@ impl View {
                     Found::Photo(p) => self.set(Photo::new(p).map_or(Content::Empty, Content::Photo)),
                     Found::Ready(photo) => self.set(Content::Photo(photo)),
                     Found::Badge(p, note) => self.set(Content::Badge(p.and_then(|p| Bitmap::new(&p)), note)),
-                    Found::Text(text) => {
-                        unsafe { SetWindowTextW(self.text, wide(&text).as_ptr()) };
-                        self.set(Content::Text);
+                    Found::Code(code) => {
+                        let mut pages = Pages::new(Vec::new());
+                        pages.code = Some(code);
+                        self.set(Content::Pages(Box::new(pages)));
                     }
                     Found::Listing(list) => {
                         let mut pages = Pages::new(Vec::new());
                         pages.listing = Some(list);
                         self.set(Content::Pages(Box::new(pages)));
                     }
-                    Found::Document(document) => {
+                    Found::Document(document, first) => {
                         let mut pages = Pages::new(document.pages.iter().map(|p| (p.width, p.height)).collect());
-                        pages.images = document.images.iter().map(Bitmap::new).collect();
-                        (pages.drawn, pages.natural) = (document.pages, document.natural);
+                        first.iter().for_each(|(index, levels)| pages.painter.set_image(*index, levels));
+                        pages.places = RefCell::new(vec![(0.0, 0.0); document.grids.len()]);
+                        (pages.drawn, pages.grids) = (document.pages, document.grids);
                         self.set(Content::Pages(Box::new(pages)));
                     }
                     Found::Pdf(pdf) => {
@@ -712,7 +805,10 @@ impl View {
                         self.layout();
                         self.start_handler(id, &bytes);
                     }
-                    Found::Media(p) => self.set(Content::Media(p.and_then(|p| Bitmap::new(&p)), None)),
+                    Found::Media(p) => {
+                        self.set(Content::Media(p.and_then(|p| Bitmap::new(&p)), None));
+                        self.deck_opened();
+                    }
                 }
             }
             Command::Sheet(turn, page, width, picture) if turn == self.turn.get() => {
@@ -721,7 +817,13 @@ impl View {
                     unsafe { InvalidateRect(self.window, null(), 0) };
                 }
             }
-            Command::Loaded(..) | Command::Sheet(..) => {}
+            Command::Image(turn, index, levels) if turn == self.turn.get() => {
+                if let Content::Pages(pages) = &*self.content.borrow() {
+                    pages.painter.set_image(index, &levels);
+                    unsafe { InvalidateRect(self.window, null(), 0) };
+                }
+            }
+            Command::Loaded(..) | Command::Measured(_) | Command::Sheet(..) | Command::Image(..) => {}
         }
     }
 
@@ -793,8 +895,17 @@ impl View {
             let scale = base * self.zoom.get();
             return (scale, (area.right as f64).max(300.0 * scale), list.height(scale));
         }
+        if let Some(code) = &pages.code {
+            let (wide, tall) = code.extent(self, &area);
+            return (1.0, wide, tall);
+        }
+        if let Some(grid) = pages.grid() {
+            let scale = base * self.zoom.get();
+            let (wide, tall) = grid.extent(scale);
+            return (scale, wide, tall);
+        }
         let widest = pages.sizes.iter().map(|s| s.0).fold(1.0, f32::max) as f64;
-        let fit = if pages.natural { base } else { ((area.right as f64 - gap * 2.0).max(20.0) / widest).min(base * 1.35) };
+        let fit = ((area.right as f64 - gap * 2.0).max(20.0) / widest).min(base * 1.35);
         let scale = fit * self.zoom.get();
         let tall: f64 = pages.sizes.iter().map(|s| s.1 as f64 * scale + gap).sum();
         (scale, widest * scale + gap * 2.0, tall + gap)
@@ -853,8 +964,135 @@ impl View {
         self.move_to(if bar == SB_VERT { (self.scroll.get().0, to) } else { (to, self.scroll.get().1) });
     }
 
+    /// Lo elegido en un texto, o la celda elegida.
+    fn copy(&self) {
+        let content = self.content.borrow();
+        let Content::Pages(pages) = &*content else { return };
+        let text = match (&pages.code, pages.grid(), pages.cell.get()) {
+            (Some(code), ..) => code.picked(),
+            (_, Some(grid), Some(cell)) => grid.text(cell).to_owned(),
+            _ => return,
+        };
+        if !text.is_empty() {
+            shell::copy_text(&text);
+        }
+    }
+
+    /// Cambia de hoja, y vuelve a donde iba.
+    fn turn_to(&self, sheet: usize) {
+        let content = self.content.borrow();
+        let Content::Pages(pages) = &*content else { return };
+        if sheet >= pages.grids.len() || sheet == pages.sheet.get() {
+            return;
+        }
+        pages.places.borrow_mut()[pages.sheet.replace(sheet)] = self.scroll.get();
+        pages.cell.set(None);
+        let place = pages.places.borrow()[sheet];
+        drop(content);
+        self.move_to(place);
+    }
+
+    /// Lleva la celda elegida a otro lado, siempre a la vista.
+    fn step(&self, down: isize, right: isize) -> bool {
+        let content = self.content.borrow();
+        let Content::Pages(pages) = &*content else { return false };
+        let (Some(grid), Some((r, c))) = (pages.grid(), pages.cell.get()) else { return false };
+        let (r, c) = (r.saturating_add_signed(down).min(grid.ys.len() - 2), c.saturating_add_signed(right).min(grid.xs.len() - 2));
+        pages.cell.set(Some((r, c)));
+        let (scale, area) = (self.extent(pages).0, self.area());
+        let near = |at: f64, edges: &[f32], i: usize, held: usize, head: f32, seen: i32| {
+            if i < held {
+                return at;
+            }
+            let (from, to) = ((edges[i] - edges[held]) as f64 * scale, (edges[i + 1] + head) as f64 * scale - seen as f64 + 4.0);
+            at.max(to).min(from)
+        };
+        let at = self.scroll.get();
+        let to = (near(at.0, &grid.xs, c, grid.frozen.1, grid::SIDE, area.right), near(at.1, &grid.ys, r, grid.frozen.0, grid::HEAD, area.bottom));
+        drop(content);
+        self.move_to(to);
+        true
+    }
+
+    fn with_code(&self, act: impl FnOnce(&code::Code)) -> bool {
+        if let Content::Pages(pages) = &*self.content.borrow()
+            && let Some(code) = &pages.code
+        {
+            act(code);
+            unsafe { InvalidateRect(self.window, null(), 0) };
+            return true;
+        }
+        false
+    }
+
+    /// Pulsar sin arrastrar: elige una pestaña o una celda.
+    fn click(&self, x: i32, y: i32) {
+        let (area, strip) = (self.area(), self.strip());
+        let content = self.content.borrow();
+        let Content::Pages(pages) = &*content else { return };
+        let Some(grid) = pages.grid() else { return };
+        if self.tabs.get() && (strip.top..strip.bottom).contains(&y) {
+            if let Some(sheet) = grid::tab_at(self.window, self.font.get(), &pages.grids, pages.sheet.get(), &strip, self.dpi.get() as i32, x) {
+                drop(content);
+                self.turn_to(sheet);
+            }
+        } else if y < area.bottom {
+            pages.cell.set(grid.hit(&area, self.extent(pages).0, self.scroll.get(), x, y));
+            unsafe { InvalidateRect(self.window, null(), 0) };
+        }
+    }
+
+    /// Copiar y elegirlo todo, con el botón derecho.
+    fn menu(&self, (x, y): (i32, i32)) {
+        const COPY: usize = 1;
+        const ALL: usize = 2;
+        let (some, code) = match &*self.content.borrow() {
+            Content::Pages(pages) if pages.code.is_some() => (pages.code.as_ref().is_some_and(|c| c.chosen.get().0 != c.chosen.get().1), true),
+            Content::Pages(pages) if pages.grid().is_some() && pages.cell.get().is_some() => (true, false),
+            _ => return,
+        };
+        let chosen = unsafe {
+            let menu = CreatePopupMenu();
+            AppendMenuW(menu, if some { MF_STRING } else { MF_GRAYED }, COPY, wide(t!("Copiar\tCtrl+C", "Copy\tCtrl+C")).as_ptr());
+            if code {
+                AppendMenuW(menu, MF_STRING, ALL, wide(t!("Seleccionar todo\tCtrl+A", "Select all\tCtrl+A")).as_ptr());
+            }
+            let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, 0, self.window, null()) as usize;
+            DestroyMenu(menu);
+            chosen
+        };
+        match chosen {
+            COPY => self.copy(),
+            ALL => _ = self.with_code(code::Code::all),
+            _ => {}
+        }
+    }
+
     /// Teclas de un documento. Dice si era una de ellas.
     fn key(&self, key: u16) -> bool {
+        if unsafe { GetKeyState(VK_CONTROL as i32) } < 0 {
+            let sheet = if let Content::Pages(pages) = &*self.content.borrow() { pages.sheet.get() } else { return false };
+            match key {
+                0x43 | VK_INSERT => self.copy(),
+                0x41 => return self.with_code(code::Code::all),
+                VK_NEXT if self.tabs.get() => self.turn_to(sheet + 1),
+                VK_PRIOR if self.tabs.get() => self.turn_to(sheet.wrapping_sub(1)),
+                VK_HOME => self.move_to((0.0, 0.0)),
+                VK_END => self.move_to((0.0, f64::MAX)),
+                _ => return false,
+            }
+            return true;
+        }
+        let stepped = match key {
+            VK_UP => self.step(-1, 0),
+            VK_DOWN => self.step(1, 0),
+            VK_LEFT => self.step(0, -1),
+            VK_RIGHT => self.step(0, 1),
+            _ => false,
+        };
+        if stepped {
+            return true;
+        }
         let (bar, code) = match key {
             VK_PRIOR => (SB_VERT, SB_PAGEUP),
             VK_NEXT => (SB_VERT, SB_PAGEDOWN),
@@ -881,9 +1119,35 @@ impl View {
             list.paint(self, dc, area, scale, wide as i32, at);
             return 0;
         }
+        if let Some(code) = &pages.code {
+            code.paint(self, dc, area, at);
+            return 0;
+        }
+        if let Some(grid) = pages.grid() {
+            grid.paint(dc, area, scale, at, &self.theme.get(), &pages.fonts, &pages.painter, pages.cell.get());
+            return 0;
+        }
         let middle = if wide < area.right as f64 { area.right as f64 / 2.0 } else { wide / 2.0 - at.0 };
-        fill(dc, area, if self.theme.get().dark { style::rgb(0x202020) } else { style::rgb(0xE8E8E8) });
+        let (dark, unit) = (self.theme.get().dark, self.dpi.get() as f64 / 96.0);
         let (mut y, mut wanted, mut current) = (gap - at.1, Vec::new(), 0);
+        // Primero el papel y su sombra, y lo dibujado con letras y formas, todo de una vez.
+        pages.painter.draw(dc, area, |canvas| {
+            canvas.clear(if dark { style::rgb(0x202020) } else { style::rgb(0xE8E8E8) });
+            let mut y = gap - at.1;
+            for (i, (w, h)) in pages.sizes.iter().enumerate() {
+                let (w, h) = (*w as f64 * scale, *h as f64 * scale);
+                if y > area.bottom as f64 {
+                    break;
+                }
+                if y + h >= 0.0 {
+                    canvas.sheet(middle - w / 2.0, y, w, h, dark, unit);
+                    if let Some(page) = pages.drawn.get(i) {
+                        canvas.page(page, middle - w / 2.0, y, scale);
+                    }
+                }
+                y += h + gap;
+            }
+        });
         for (i, (w, h)) in pages.sizes.iter().enumerate() {
             let (w, h) = (*w as f64 * scale, *h as f64 * scale);
             if y < area.bottom as f64 / 2.0 {
@@ -891,14 +1155,12 @@ impl View {
             }
             if y + h >= 0.0 && y <= area.bottom as f64 {
                 let x = middle - w / 2.0;
-                if let Some(page) = pages.drawn.get(i) {
-                    pages.painter.page(dc, page, &pages.images, x, y, scale, area);
-                } else {
+                if pages.drawn.is_empty() {
                     let place = RECT { left: x.round() as i32, top: y.round() as i32, right: (x + w).round() as i32, bottom: (y + h).round() as i32 };
                     let width = (w.round() as u32).max(1);
                     match pages.ready.borrow().get(&i) {
                         Some((_, bitmap)) => bitmap.fit(dc, &place),
-                        None => fill(dc, &place, 0xFF_FFFF),
+                        None => {}
                     }
                     if pages.ready.borrow().get(&i).is_none_or(|(known, _)| *known != width) {
                         wanted.push((i, width));
@@ -980,8 +1242,16 @@ impl View {
         match &*self.content.borrow() {
             Content::Pages(pages) => {
                 let current = self.paint_pages(dc, pages, &area);
-                if pages.sizes.len() > 1 && !pages.natural {
+                if pages.sizes.len() > 1 {
                     info = tf!("{current} de {info}", "{current} of {info}", current = current + 1, info = info);
+                }
+                if self.tabs.get() {
+                    grid::paint_tabs(dc, self.font.get(), &pages.grids, pages.sheet.get(), &self.strip(), self.dpi.get() as i32, &t);
+                }
+                // La celda elegida, entera: en la hoja puede no caber.
+                if let (Some(grid), Some((r, c))) = (pages.grid(), pages.cell.get()) {
+                    let text: String = grid.text((r, c)).chars().take(300).map(|c| if c.is_control() { ' ' } else { c }).collect();
+                    info = format!("{}{}   {text}", grid::letters(c), r + 1);
                 }
             }
             Content::Photo(photo) => {
@@ -1013,10 +1283,11 @@ impl View {
             _ => {}
         }
         // El pie, siempre por encima de una foto ampliada.
-        fill(dc, &RECT { top: area.bottom, ..all }, t.content);
+        let foot = all.bottom - self.px(FOOT);
+        fill(dc, &RECT { top: foot, ..all }, t.content);
         let line = |top: i32| RECT { left: self.px(12), top, right: all.right - self.px(12), bottom: top + self.px(20) };
-        draw(dc, self.font.get(), t.text, &self.name.borrow(), line(area.bottom + self.px(6)), DT_CENTER | DT_END_ELLIPSIS);
-        draw(dc, self.font.get(), t.quiet, &info, line(area.bottom + self.px(26)), DT_CENTER | DT_END_ELLIPSIS);
+        draw(dc, self.font.get(), t.text, &self.name.borrow(), line(foot + self.px(6)), DT_CENTER | DT_END_ELLIPSIS);
+        draw(dc, self.font.get(), t.quiet, &info, line(foot + self.px(26)), DT_CENTER | DT_END_ELLIPSIS);
     }
 }
 
@@ -1042,7 +1313,38 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 view.hush();
                 return DefWindowProcW(window, message, wparam, lparam);
             }
+            // Eligiendo texto con el ratón fuera: sigue bajando o subiendo solo.
+            WM_TIMER if wparam == DRAG => {
+                let mut at = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut at);
+                ScreenToClient(window, &mut at);
+                let area = view.area();
+                let far = if at.y < 0 { at.y } else { (at.y - area.bottom).max(0) };
+                if view.grab.get().is_none() {
+                    KillTimer(window, DRAG);
+                } else if far != 0 {
+                    view.scroll_by(0.0, far as f64);
+                    view.with_code(|c| c.press(view, at.x, at.y.clamp(0, area.bottom), true));
+                }
+            }
             WM_TIMER => view.deck_tick(),
+            WM_SETCURSOR if lparam as u32 & 0xFFFF == HTCLIENT => {
+                let mut at = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut at);
+                ScreenToClient(window, &mut at);
+                let text = matches!(&*view.content.borrow(), Content::Pages(p) if p.code.is_some()) && at.y < view.area().bottom;
+                SetCursor(LoadCursorW(null_mut(), if text { IDC_IBEAM } else { IDC_ARROW }));
+                return 1;
+            }
+            WM_CONTEXTMENU => {
+                // Con la tecla del menú no hay punto: sale en una esquina.
+                let mut place = POINT { x: at.0, y: at.1 };
+                if lparam == -1 {
+                    place = POINT { x: view.px(40), y: view.px(40) };
+                    ClientToScreen(window, &mut place);
+                }
+                view.menu((place.x, place.y));
+            }
             // Lo último que dijera un reproductor ya cerrado no va con lo que se ve ahora.
             WM_MEDIA if !matches!(&*view.content.borrow(), Content::Media(_, Some(player)) if player.id == lparam) => {}
             WM_MEDIA if News::read(wparam) == News::Failed => view.played_badly(),
@@ -1054,11 +1356,6 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                     view.layout();
                 }
                 view.deck_news(News::read(wparam));
-            }
-            WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
-                SetTextColor(wparam as HDC, view.theme.get().text);
-                SetBkColor(wparam as HDC, view.theme.get().content);
-                return view.brush.get() as LRESULT;
             }
             WM_MOUSEWHEEL => {
                 let mut point = POINT { x: at.0, y: at.1 };
@@ -1088,10 +1385,24 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                     SetFocus(window);
                 }
                 view.grab.set(Some(at));
+                view.dragged.set(false);
                 SetCapture(window);
+                // 4 es Mayús.
+                if at.1 < view.area().bottom && view.with_code(|c| c.press(view, at.0, at.1, wparam & 4 != 0)) {
+                    SetTimer(window, DRAG, 40, None);
+                }
             }
             WM_MOUSEMOVE => {
                 let document = matches!(&*view.content.borrow(), Content::Pages(_));
+                if view.grab.get().is_some_and(|f| (f.0 - at.0).abs().max((f.1 - at.1).abs()) > 3) {
+                    view.dragged.set(true);
+                }
+                if view.grab.get().is_some() && view.with_code(|c| c.press(view, at.0, at.1.min(view.area().bottom), true)) {
+                    return 0;
+                }
+                if document && !view.dragged.get() {
+                    return 0;
+                }
                 if let Some(from) = view.grab.get().filter(|_| document) {
                     view.scroll_by((from.0 - at.0) as f64, (from.1 - at.1) as f64);
                     view.grab.set(Some(at));
@@ -1106,11 +1417,16 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             }
             WM_LBUTTONUP => {
                 view.deck_up();
-                view.grab.set(None);
+                if view.grab.take().is_some() && !view.dragged.get() {
+                    view.click(at.0, at.1);
+                }
                 ReleaseCapture();
             }
+            // En un texto elige la palabra, como en cualquier editor; en una hoja, sirve para leer.
+            WM_LBUTTONDBLCLK if view.with_code(|c| c.word(view, at.0, at.1)) => {}
+            WM_LBUTTONDBLCLK if view.tabs.get() && at.1 >= view.area().bottom => view.click(at.0, at.1),
             WM_LBUTTONDBLCLK => {
-                PostMessageW(view.parent, WM_VIEW, 1, 0);
+                PostMessageW(view.parent, WM_VIEW, ask::LARGE, 0);
             }
             _ => return DefWindowProcW(window, message, wparam, lparam),
         }

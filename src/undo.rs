@@ -4,7 +4,7 @@
 use std::{
     cell::RefCell,
     collections::HashSet,
-    path::Path,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::atomic::{AtomicUsize, Ordering::SeqCst},
 };
@@ -14,13 +14,16 @@ use windows::{
         Foundation::HWND,
         Storage::FileSystem::GetDriveTypeW,
         System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree},
-        UI::Shell::{Common::ITEMIDLIST, *},
+        UI::{
+            Shell::{Common::ITEMIDLIST, *},
+            WindowsAndMessaging::{IDRETRY, IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_ICONWARNING, MB_RETRYCANCEL, MB_YESNO, MessageBoxW},
+        },
     },
     core::{HRESULT, HSTRING, PCWSTR, Result},
 };
 use windows_core::{Ref, implement};
 
-use crate::{copy, rename, shell, trash};
+use crate::{copy, rename, shell, style::thousands, trash};
 
 const SSF_NOCONFIRMRECYCLE: SSF_MASK = SSF_MASK(0x8000);
 const FIXED: u32 = 3;
@@ -284,18 +287,108 @@ pub fn recycles(path: &str) -> bool {
     path.as_bytes().get(1) == Some(&b':') && path.is_char_boundary(2) && unsafe { GetDriveTypeW(&HSTRING::from(format!("{}\\", &path[..2]))) } == FIXED
 }
 
-/// A la papelera, preguntando solo si la persona lo tiene así en Windows, o si algo no cabe.
-pub fn recycle(window: isize, paths: &[String]) -> (bool, Vec<Step>) {
-    // Si hay que preguntar, que pregunte Windows.
-    let (mut steps, left) = if asks() { (vec![], paths.to_vec()) } else { trash::recycle(paths) };
-    if left.is_empty() {
-        return (true, steps);
+/// El nombre de uno solo, o cuántos son.
+fn called(paths: &[String]) -> String {
+    match paths {
+        [one] => format!("«{}»", split(one).map_or(one.clone(), |s| s.1)),
+        all => tf!("{n} elementos", "{n} items", n = thousands(all.len())),
     }
-    let (whole, more) = recycle_by_windows(window, &left);
-    steps.extend(more);
+}
+
+/// Una pregunta antes de seguir. Se puede hacer desde cualquier hilo; entrar sin mirar es que no.
+pub fn sure(window: isize, question: &str) -> bool {
+    unsafe { MessageBoxW(Some(HWND(window as _)), &HSTRING::from(question), &HSTRING::from(t!("Eliminar", "Delete")), MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES }
+}
+
+/// Otro programa tiene abierto algo de lo que se borra: se dice cuál. Devuelve si hay que probar otra vez.
+fn retry(window: isize, files: &[String]) -> bool {
+    let Some(first) = files.first() else { return false };
+    let (name, who) = (split(first).map_or(first.clone(), |s| s.1), trash::who_has(files).join(", "));
+    let text = if who.is_empty() {
+        tf!("No se puede eliminar «{name}» porque otro programa lo está usando.\n\nCiérralo y pulsa Reintentar.", "“{name}” can't be deleted because another program is using it.\n\nClose it and press Retry.", name = name)
+    } else {
+        tf!("No se puede eliminar «{name}» porque está abierto en:\n\n{who}\n\nCiérralo y pulsa Reintentar.", "“{name}” can't be deleted because it's open in:\n\n{who}\n\nClose it and press Retry.", name = name, who = who)
+    };
+    unsafe { MessageBoxW(Some(HWND(window as _)), &HSTRING::from(text), &HSTRING::from(t!("Eliminar", "Delete")), MB_RETRYCANCEL | MB_ICONWARNING) == IDRETRY }
+}
+
+/// A la papelera, preguntando solo si la persona lo tiene así en Windows, o si algo no cabe. A Windows le queda lo suyo:
+/// carpetas del sistema, permisos de administrador y lo que solo está en la nube.
+pub fn recycle(window: isize, paths: &[String]) -> (bool, Vec<Step>) {
+    if asks() && !sure(window, &tf!("¿Mover {what} a la papelera?", "Move {what} to the Recycle Bin?", what = called(paths))) {
+        return (false, vec![]);
+    }
+    let (mut steps, mut paths) = (vec![], paths.to_vec());
+    let (mut big, mut left, mut whole) = (vec![], vec![], true);
+    loop {
+        let done = trash::recycle_all(window, &paths);
+        steps.extend(done.steps);
+        if done.stopped {
+            return (false, steps);
+        }
+        big.extend(done.big);
+        left.extend(done.left);
+        let (again, files): (Vec<String>, Vec<String>) = done.busy.into_iter().unzip();
+        if again.is_empty() {
+            break;
+        }
+        if !retry(window, &files) {
+            whole = false;
+            break;
+        }
+        paths = again;
+    }
+    if !big.is_empty() {
+        let question = tf!("{what} no cabe en la papelera de ese disco, o está desactivada.\n\n¿Eliminar para siempre? No se puede deshacer.", "{what} won't fit in that drive's Recycle Bin, or it's turned off.\n\nDelete forever? This can't be undone.", what = called(&big));
+        if sure(window, &question) {
+            erase(window, &big);
+        } else {
+            whole = false;
+        }
+    }
+    if !left.is_empty() {
+        let (all, more) = perform(window, discreet(true), |work| unsafe { work.DeleteItems(&shell::items(&left)?) });
+        steps.extend(more);
+        whole &= all;
+    }
     (whole, steps)
 }
 
+/// Saca cosas de la papelera: dónde están y dónde estaban. Devuelve lo devuelto, y cuántas no han podido volver.
+pub fn give_back(window: isize, things: &[(String, String)]) -> (Vec<Step>, usize) {
+    let (mut steps, mut clash, mut rest, mut lost) = (vec![], vec![], vec![], 0);
+    let there = |path: &str| copy::long(path).symlink_metadata().is_ok();
+    for (now, was) in things {
+        match () {
+            _ if was.is_empty() || !there(now) => lost += 1,
+            _ if there(was) => clash.push((now, was)),
+            _ if trash::restore(now, was).is_ok() => steps.push(Step::Remove(was.clone())),
+            _ => rest.push((now, was)),
+        }
+    }
+    if !clash.is_empty() {
+        let was: Vec<String> = clash.iter().map(|c| c.1.clone()).collect();
+        let question = tf!("En su carpeta ya hay algo con el mismo nombre: {what}.\n\n¿Restaurar con otro nombre?", "Something with the same name is already in its folder: {what}.\n\nRestore with another name?", what = called(&was));
+        let other = unsafe { MessageBoxW(Some(HWND(window as _)), &HSTRING::from(question), &HSTRING::from(t!("Restaurar", "Restore")), MB_YESNO | MB_ICONQUESTION) == IDYES };
+        for (now, was) in clash {
+            let free = split(was).map(|(folder, name)| copy::plain(&copy::free_place(&copy::long(&folder), &name, copy::long(now).is_dir())));
+            match free.filter(|_| other) {
+                Some(free) if trash::restore(now, &free).is_ok() => steps.push(Step::Remove(free)),
+                _ => lost += 1,
+            }
+        }
+    }
+    if !rest.is_empty() {
+        // Sin permiso, o en otro disco: lo sigue Windows.
+        undo(window, &rest.iter().map(|(now, was)| Step::Binned { now: now.to_string(), was: was.to_string() }).collect::<Vec<_>>());
+        for (_, was) in rest {
+            if there(was) { steps.push(Step::Remove(was.clone())) } else { lost += 1 }
+        }
+    }
+    (steps, lost)
+}
+
+#[cfg(test)]
 pub fn recycle_by_windows(window: isize, paths: &[String]) -> (bool, Vec<Step>) {
     perform(window, discreet(!asks()), |work| unsafe { work.DeleteItems(&shell::items(paths)?) })
 }
@@ -304,15 +397,27 @@ pub fn erase_by_windows(window: isize, paths: &[String]) {
     perform_as(window, FOF_NOCONFIRMATION | FOFX_SHOWELEVATIONPROMPT, |work| unsafe { work.DeleteItems(&shell::items(paths)?) });
 }
 
-/// Para siempre, y ya se ha preguntado. Lo que no se deja (abierto, sin permiso) lo sigue Windows, que explica por qué.
-pub fn erase(window: isize, paths: &[String]) {
+/// Para siempre, y ya se ha preguntado. Lo que pide permiso lo sigue Windows, que lo explica. Dice si se ha borrado todo.
+pub fn erase(window: isize, paths: &[String]) -> bool {
     let all: Vec<(String, bool)> = paths.iter().map(|p| (p.clone(), copy::long(p).is_dir())).collect();
-    let left = trash::wipe(window, &paths.iter().map(|p| copy::long(p)).collect::<Vec<_>>());
-    if let Some(left) = left.filter(|l| !l.is_empty()) {
-        let left: Vec<String> = left.iter().map(|p| copy::plain(p)).collect();
-        erase_by_windows(window, &left);
+    let mut wanted: Vec<PathBuf> = paths.iter().map(|p| copy::long(p)).collect();
+    loop {
+        let done = trash::wipe_all(window, &wanted);
+        if done.stopped || done.left.is_empty() {
+            break;
+        }
+        if done.busy.is_empty() {
+            erase_by_windows(window, &done.left.iter().map(|p| copy::plain(p)).collect::<Vec<_>>());
+            break;
+        }
+        if !retry(window, &done.busy) {
+            break;
+        }
+        wanted = done.left;
     }
+    trash::forget_all(paths);
     trash::tell_gone(&all);
+    wanted.iter().all(|p| p.symlink_metadata().is_err())
 }
 
 fn discreet(quiet: bool) -> FILEOPERATION_FLAGS {
@@ -412,7 +517,7 @@ pub fn undo(window: isize, steps: &[Step]) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, path::PathBuf};
+    use std::fs;
 
     fn zone(name: &str) -> PathBuf {
         shell::start();
@@ -457,6 +562,7 @@ mod tests {
         assert!(done && folder.join("a/Nueva").is_dir());
         assert_eq!(undo(0, &steps), Outcome::Done(0));
         assert!(!folder.join("a/Nueva").exists());
+        trash::tidy(&folder);
         fs::remove_dir_all(folder).unwrap();
     }
 
@@ -471,6 +577,7 @@ mod tests {
         assert_eq!(undo(0, &steps), Outcome::Done(0));
         assert!(!folder.join("b/dentro/y.txt").exists());
         assert_eq!(fs::read(folder.join("b/dentro/suyo.txt")).unwrap(), b"de antes");
+        trash::tidy(&folder);
         fs::remove_dir_all(folder).unwrap();
     }
 

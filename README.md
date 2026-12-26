@@ -20,6 +20,8 @@ warn you the first time: choose **More info → Run anyway**. Every release is b
 - **Preview without opening:** photos, video, music, PDF, Word, Excel, PowerPoint, Markdown, EPUB, code, SVG, fonts,
   Photoshop files and the contents of archives. Press Space to see it full size.
 - **Its own copy engine:** queue, pause, and pick up where it left off after a crash.
+- **Its own Recycle Bin view:** search, preview, restore and empty. Deleting can be cancelled, and it tells you which program has a file open.
+- **Music:** plays the next song in the folder and evens out the volume.
 - **Tabs and dual pane**, thumbnails, bulk rename and undo with Ctrl+Z.
 - **Archives:** opens ZIP, RAR, 7z, TAR, ISO and CAB; creates ZIP.
 - **Disk tools:** what takes up space, duplicate files, temporary files, and uninstalling programs.
@@ -43,7 +45,7 @@ values are in [`web/tasks.js`](web/tasks.js).
 
 ## Known limits
 
-- The desktop, the Open and Save dialogs and special folders such as the Recycle Bin still belong to File Explorer, and Win+E may keep opening it.
+- The desktop, the Open and Save dialogs and special folders, including the desktop Recycle Bin icon, still belong to File Explorer, and Win+E may keep opening it.
 - Office previews are close, not identical. Old `.doc`, `.xls` and `.ppt` files need Office installed.
 - Password-protected and multi-part archives are not extracted.
 - Videos play only if Windows has the codec.

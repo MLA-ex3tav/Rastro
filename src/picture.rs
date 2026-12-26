@@ -176,6 +176,50 @@ pub fn photo_in(bytes: &[u8], limit: u32) -> Result<Picture> {
     photo_from(&unsafe { SHCreateMemStream(Some(bytes)) }.ok_or_else(Error::empty)?, limit)
 }
 
+/// Una imagen de un documento, aún sin descomprimir.
+pub struct Raw {
+    pub bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Raw {
+    /// `None` si no es una imagen que Windows sepa leer.
+    pub fn new(bytes: Vec<u8>) -> Option<Raw> {
+        let (width, height) = unsafe {
+            let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+            let decoder = factory.CreateDecoderFromStream(&SHCreateMemStream(Some(&bytes))?, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+            let (mut width, mut height) = (0, 0);
+            decoder.GetFrame(0).ok()?.GetSize(&mut width, &mut height).ok()?;
+            (width, height)
+        };
+        (width > 0 && height > 0).then_some(Raw { bytes, width, height })
+    }
+
+    /// Descomprimida, con sus copias a la mitad, al cuarto…: reducir una grande cada vez que se pinta sería lento.
+    pub fn levels(&self) -> Vec<Picture> {
+        let mut levels: Vec<Picture> = photo_in(&self.bytes, 1600).into_iter().collect();
+        while let Some(last) = levels.last().filter(|p| p.width.min(p.height) > 60) {
+            let next = last.half();
+            levels.push(next);
+        }
+        levels
+    }
+
+    /// Varias a la vez, cada una en su hilo.
+    pub fn open_all(images: &[Raw], wanted: &[usize]) -> Vec<(usize, Vec<Picture>)> {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let work = || {
+            crate::shell::start();
+            std::iter::from_fn(|| wanted.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)))
+                .filter_map(|i| Some((*i, std::panic::catch_unwind(|| images[*i].levels()).ok()?)))
+                .collect::<Vec<_>>()
+        };
+        let count = std::thread::available_parallelism().map_or(2, |n| n.get()).min(wanted.len()).min(8);
+        std::thread::scope(|s| (0..count).map(|_| s.spawn(work)).collect::<Vec<_>>().into_iter().flat_map(|t| t.join().unwrap_or_default()).collect())
+    }
+}
+
 pub fn photo_from(stream: &IStream, limit: u32) -> Result<Picture> {
     unsafe {
         let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
