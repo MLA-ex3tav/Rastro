@@ -23,7 +23,11 @@ jobs:
           $dir = "$env:RUNNER_TEMP\$version"
           python scripts/winget.py $version $dir
           winget settings --enable LocalManifestFiles
+          # El winget de estas máquinas es más antiguo que la ficha y solo avisa: 0x8A150028.
+          $PSNativeCommandUseErrorActionPreference = $false
           winget validate --manifest $dir
+          if ($LASTEXITCODE -notin 0, -1978335192) { throw 'La ficha no vale' }
+          $PSNativeCommandUseErrorActionPreference = $true
           winget install --manifest $dir --accept-package-agreements --accept-source-agreements --disable-interactivity
           $exe = "$env:LOCALAPPDATA\Programs\Rastro\rastro.exe"
           if ((Get-Item $exe).VersionInfo.ProductVersion -notlike "$version*") { throw 'No es esa versión' }
