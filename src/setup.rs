@@ -68,6 +68,7 @@ struct Setup {
     cancel: HWND,
     checks: [HWND; 2],
     page: Cell<Page>,
+    only_ask: bool,
     problem: RefCell<String>,
     before: Option<String>,
     theme: Theme,
@@ -79,6 +80,15 @@ struct Setup {
 thread_local!(static SETUP: OnceCell<&'static Setup> = const { OnceCell::new() });
 
 pub fn run(remove: bool) {
+    open(if remove { Page::Remove } else { Page::Install });
+}
+
+/// Solo la pregunta de las carpetas, para la copia de la Microsoft Store.
+pub fn ask() {
+    open(Page::Ask);
+}
+
+fn open(first: Page) {
     unsafe {
         let instance = GetModuleHandleW(null());
         let class = WNDCLASSEXW {
@@ -91,7 +101,11 @@ pub fn run(remove: bool) {
             ..zeroed()
         };
         RegisterClassExW(&class);
-        let title = if remove { tw!("Desinstalar Rastro", "Uninstall Rastro") } else { tw!("Instalar Rastro", "Install Rastro") };
+        let title = match first {
+            Page::Remove => tw!("Desinstalar Rastro", "Uninstall Rastro"),
+            Page::Ask => w!("Rastro"),
+            _ => tw!("Instalar Rastro", "Install Rastro"),
+        };
         let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
         let window = CreateWindowExW(0, class.lpszClassName, title, style, CW_USEDEFAULT, CW_USEDEFAULT, 100, 100, null_mut(), null_mut(), instance, null());
         assert!(!window.is_null(), "no se pudo crear la ventana");
@@ -112,7 +126,8 @@ pub fn run(remove: bool) {
             checks,
             accept: button(w!(""), BS_DEFPUSHBUTTON, ACCEPT),
             cancel: button(w!(""), BS_PUSHBUTTON, CANCEL),
-            page: Cell::new(Page::Install),
+            page: Cell::new(first),
+            only_ask: first == Page::Ask,
             problem: RefCell::default(),
             before: install::installed_version(),
             theme: style::theme(),
@@ -133,7 +148,7 @@ pub fn run(remove: bool) {
         GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &mut screen);
         let work = screen.rcWork;
         SetWindowPos(window, null_mut(), (work.left + work.right - wide) / 2, (work.top + work.bottom - tall) / 2, wide, tall, SWP_NOZORDER);
-        setup.show(if remove { Page::Remove } else { Page::Install });
+        setup.show(first);
         ShowWindow(window, SW_SHOWNORMAL);
 
         let mut message: MSG = zeroed();
@@ -248,9 +263,14 @@ impl Setup {
                 }
             }
             Page::Ask => match install::set_opens_folders(true) {
+                Ok(()) if self.only_ask => self.close(),
                 Ok(()) => self.show(Page::Installed),
                 Err(_) => {
                     *self.problem.borrow_mut() = t!("No se pudo cambiar. Prueba más tarde en los ajustes de Rastro.", "Couldn't change it. Try later in Rastro's settings.").into();
+                    if self.only_ask {
+                        unsafe { InvalidateRect(self.window, null(), 0) };
+                        return;
+                    }
                     self.show(Page::Installed);
                 }
             },
@@ -365,7 +385,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             WM_ERASEBKGND => return 1,
             WM_COMMAND => match wparam & 0xFFFF {
                 ACCEPT => setup.accept(),
-                CANCEL if setup.page.get() == Page::Ask => setup.show(Page::Installed),
+                CANCEL if setup.page.get() == Page::Ask && !setup.only_ask => setup.show(Page::Installed),
                 CANCEL => setup.close(),
                 _ => {}
             },

@@ -769,6 +769,8 @@ unsafe fn create(start: Place, choose: Option<String>, session: &str, keeps: boo
         if install::is_installed_copy() {
             update::start(app);
             SetTimer(window, TIMER_CHECK, CHECK_EVERY, None);
+        } else if install::is_store_copy() {
+            thread::spawn(install::settle_store);
         }
     }
 }

@@ -60,6 +60,11 @@ const TITLES: [(Text, &str, i32); 5] = [
     (Text("Actualizaciones", "Updates"), "\u{E72C}", 490),
 ];
 
+/// Si es la primera vez que se abre; la siguiente ya no.
+pub fn first_time() -> bool {
+    install::read_number(SETTINGS, "Asked").is_none() && install::write_number(SETTINGS, "Asked", 1).is_ok()
+}
+
 /// Posiciones en unidades a 96 ppp, en orden de tabulación.
 const CHOICES: [(Choice, Text, i32); 10] = [
     (Choice::Resume, Text("Restaurar las pestañas de la sesión anterior", "Restore tabs from the previous session"), 42),
@@ -211,6 +216,7 @@ pub fn open(owner: HWND, text: &str, action: Action) {
             return;
         }
         let installed = install::is_installed_copy();
+        let store = install::is_store_copy();
         let button = |text: &str, style: i32, id: usize, on: bool| {
             let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | style as u32 | if on { 0 } else { WS_DISABLED };
             CreateWindowExW(0, w!("BUTTON"), wide(text).as_ptr(), style, 0, 0, 0, 0, window, id as HMENU, instance, null())
@@ -225,8 +231,8 @@ pub fn open(owner: HWND, text: &str, action: Action) {
                 Choice::AutoPanel => (auto_panel(), true),
                 Choice::FastCopy => (fast_copy(), true),
                 Choice::Verify => (verify(), fast_copy()),
-                Choice::Folders => (installed && install::opens_folders(), installed),
-                Choice::Menu => (options.menu && installed, installed),
+                Choice::Folders => ((installed || store) && install::opens_folders(), installed || store),
+                Choice::Menu => (options.menu && (installed || store), installed || store),
                 Choice::Desktop => (options.desktop && installed, installed),
                 Choice::AutoCheck => (auto_check() && installed, installed),
             };

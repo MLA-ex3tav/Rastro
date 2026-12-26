@@ -13,6 +13,7 @@ use std::{
 
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HWND, LPARAM},
+    Storage::Packaging::Appx::{GetCurrentPackageFamilyName, GetCurrentPackagePath, GetPackagesByPackageFamily},
     Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
     System::{
         Registry::*,
@@ -54,6 +55,8 @@ const MENUS: [(&str, &str); 3] = [
 const CLASSES: &str = r"Software\Classes";
 /// Lo que había antes de abrir las carpetas con Rastro, para dejarlo igual.
 const BEFORE: &str = r"Software\Rastro\Before";
+/// Lo mismo, para la copia de la Microsoft Store: las dos pueden estar a la vez.
+const BEFORE_STORE: &str = r"Software\Rastro\BeforeStore";
 const OLD: &str = "rastro-viejo-";
 /// La lleva quien ya se ha lanzado pidiendo permiso de administrador.
 pub const ELEVATED: &str = "--elevated";
@@ -83,7 +86,94 @@ fn machine_target() -> PathBuf {
 
 /// La copia en marcha: la de todos si esta ventana es esa, si no la de este usuario.
 fn installed_target() -> PathBuf {
+    if let Some(exe) = launcher() {
+        return exe;
+    }
     if is_machine_copy() { machine_target() } else { target() }
+}
+
+/// Un texto de Windows sobre el paquete en marcha; nada si no va en uno.
+fn package_text(ask: unsafe extern "system" fn(*mut u32, *mut u16) -> u32) -> Option<String> {
+    let (mut out, mut len) = ([0u16; 1024], 1024);
+    (unsafe { ask(&mut len, out.as_mut_ptr()) } == 0).then(|| text_of(&out))
+}
+
+/// Si esta ventana es la de la Microsoft Store. No basta con tener paquete: lo heredan los programas que se abren desde ella.
+pub fn is_store_copy() -> bool {
+    package_text(GetCurrentPackagePath).is_some_and(|home| std::env::current_exe().is_ok_and(|exe| Path::new(&exe.to_string_lossy().to_lowercase()).starts_with(home.to_lowercase())))
+}
+
+fn launchers() -> PathBuf {
+    PathBuf::from(known_folder(&FOLDERID_LocalAppData).unwrap_or_default()).join(r"Rastro\Store")
+}
+
+/// La familia del paquete, si este programa es la copia que abre las carpetas en nombre de la de la Store.
+fn launcher_family() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let folder = exe.parent()?;
+    let ours = folder.parent()?.to_string_lossy().eq_ignore_ascii_case(&launchers().to_string_lossy());
+    ours.then(|| folder.file_name().map(|name| name.to_string_lossy().into_owned())).flatten()
+}
+
+/// Con la copia de la Store, lo que se apunta en Windows es otra copia fuera del paquete: la carpeta del paquete cambia
+/// con cada versión, y al quitarlo Windows no avisa a nadie. Esa copia se da cuenta y deja las carpetas como estaban.
+fn launcher() -> Option<PathBuf> {
+    let family = launcher_family().or_else(|| is_store_copy().then(|| package_text(GetCurrentPackageFamilyName)).flatten())?;
+    Some(launchers().join(family).join("rastro.exe"))
+}
+
+/// Pone la copia de fuera, o la pone al día.
+fn put_launcher() -> io::Result<()> {
+    let Some(exe) = launcher().filter(|_| is_store_copy()) else { return Ok(()) };
+    if exe.exists() && read_text(SETTINGS, "Launcher").as_deref() == Some(VERSION) {
+        return Ok(());
+    }
+    replace_at(exe.parent().unwrap(), &fs::read(std::env::current_exe()?)?)?;
+    write_text(SETTINGS, "Launcher", VERSION)
+}
+
+/// Al abrir la copia de la Store: si se ha actualizado, su copia de fuera también.
+pub fn settle_store() {
+    if opens_folders() || has_menu() {
+        let _ = put_launcher();
+    }
+}
+
+/// La copia de fuera pasa la carpeta a la de la Store. Dice si ya está todo hecho; si no, que la abra ella misma.
+pub fn hand_over() -> bool {
+    let Some(family) = launcher_family() else { return false };
+    let words = shell::raw_arguments();
+    // Mientras la Store la actualiza puede faltar un momento.
+    for wait in [0, 500, 1000, 2000] {
+        std::thread::sleep(std::time::Duration::from_millis(wait));
+        if has_package(&family) {
+            return shell::activate(&format!("{family}!Rastro"), &words).is_ok();
+        }
+    }
+    if has_menu() {
+        let _ = set_menu(false);
+    }
+    // Si algo sigue apuntando aquí, el Explorador nos lo devolvería sin fin.
+    if set_opens_folders(false).is_err() || opens_folders() {
+        return false;
+    }
+    let _ = Command::new("explorer.exe").raw_arg(&words).spawn();
+    erase_launcher(&family);
+    true
+}
+
+fn has_package(family: &str) -> bool {
+    let (mut count, mut len) = (0, 0);
+    let code = unsafe { GetPackagesByPackageFamily(wide(family).as_ptr(), &mut count, null_mut(), &mut len, null_mut()) };
+    // Ante la duda, está: quitar las carpetas sin motivo sería peor.
+    code != 0 || count > 0
+}
+
+fn erase_launcher(family: &str) {
+    let (Some(root), Some(parent)) = (std::env::var_os("SystemRoot"), launchers().parent().map(Path::to_owned)) else { return };
+    let folder = format!(r"Store\{family}");
+    let script = format!(r"/d /c for /l %i in (1,1,30) do @if exist {folder}\rastro.exe (ping -n 2 127.0.0.1 >nul & del /q {folder}\rastro*.exe) & rd {folder} & rd Store");
+    let _ = Command::new(Path::new(&root).join(r"System32\cmd.exe")).raw_arg(script).current_dir(parent).creation_flags(CREATE_NO_WINDOW).spawn();
 }
 
 /// Si esta ventana es la copia de todos los usuarios.
@@ -111,6 +201,9 @@ pub fn installed_version() -> Option<String> {
 
 /// Lo que hay puesto ahora; la primera vez, todo.
 pub fn options() -> Options {
+    if launcher().is_some() {
+        return Options { desktop: false, menu: has_menu() };
+    }
     if installed_version().is_none() {
         return Options { desktop: true, menu: true };
     }
@@ -168,7 +261,20 @@ fn set_desktop_at(folder: &windows_sys::core::GUID, exe: &Path, on: bool) -> io:
 
 /// Pone o quita «Abrir en Rastro» del clic derecho.
 pub fn set_menu(on: bool) -> io::Result<()> {
+    if on {
+        put_launcher()?;
+    }
     set_menu_for(&installed_target(), on)
+}
+
+/// Si la entrada del menú es la de esta copia.
+fn has_menu() -> bool {
+    let (key, folder) = MENUS[0];
+    read_text(&format!(r"{key}\command"), "") == Some(menu_command(&installed_target(), folder))
+}
+
+fn menu_command(exe: &Path, folder: &str) -> String {
+    format!("\"{}\" \"{folder}\"", exe.display())
 }
 
 fn set_menu_for(exe: &Path, on: bool) -> io::Result<()> {
@@ -176,7 +282,7 @@ fn set_menu_for(exe: &Path, on: bool) -> io::Result<()> {
         if on {
             write_text(key, "", t!("Abrir en Rastro", "Open in Rastro"))?;
             write_text(key, "Icon", &exe.to_string_lossy())?;
-            write_text(&format!(r"{key}\command"), "", &format!("\"{}\" \"{folder}\"", exe.display()))?;
+            write_text(&format!(r"{key}\command"), "", &menu_command(exe, folder))?;
         } else {
             delete_key(key);
         }
@@ -209,7 +315,11 @@ pub fn opens_folders() -> bool {
 
 /// Abre las carpetas con Rastro, o vuelve a lo que hubiera antes.
 pub fn set_opens_folders(on: bool) -> io::Result<()> {
-    let done = if on { take_folders(CLASSES, BEFORE, &installed_target()) } else { give_folders_back(CLASSES, BEFORE, &installed_target()) };
+    if on {
+        put_launcher()?;
+    }
+    let (exe, before) = (installed_target(), if launcher().is_some() { BEFORE_STORE } else { BEFORE });
+    let done = if on { take_folders(CLASSES, before, &exe) } else { give_folders_back(CLASSES, before, &exe) };
     unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, null(), null()) };
     done
 }

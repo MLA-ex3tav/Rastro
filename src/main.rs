@@ -113,6 +113,14 @@ fn main() {
         }
         // El instalador publicado es este mismo programa con otro nombre.
         [] if is_installer() => setup::run(false),
+        // Quien abre las carpetas en nombre de la copia de la Microsoft Store.
+        _ if install::hand_over() => {}
+        ["--store-default"] if install::is_store_copy() => std::process::exit(install::set_opens_folders(true).is_err() as i32),
+        [] if install::is_store_copy() && settings::first_time() && !install::opens_folders() => {
+            // La de la Store no tiene instalador que lo pregunte.
+            setup::ask();
+            window::run(None, None, false);
+        }
         words => open_from_args(words),
     }
 }

@@ -8,7 +8,7 @@ use windows::{
         System::{
             DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW, SetClipboardData},
             Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
-            Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IDataObject, IPersistFile},
+            Com::{CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, CoAllowSetForegroundWindow, CoCreateInstance, CoTaskMemFree, IDataObject, IPersistFile},
             Ole::{CF_HDROP, CF_UNICODETEXT, IDropTarget, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, OleFlushClipboard, OleInitialize},
         },
         UI::{
@@ -28,6 +28,27 @@ const CMIC_MASK_ASYNCOK: u32 = 0x0010_0000;
 
 pub fn start() {
     let _ = unsafe { OleInitialize(None) };
+}
+
+/// Lo que sigue al nombre del programa, con sus comillas tal cual.
+pub fn raw_arguments() -> String {
+    let line = unsafe { PCWSTR(windows_sys::Win32::System::Environment::GetCommandLineW()).to_string() }.unwrap_or_default();
+    let rest = match line.strip_prefix('"') {
+        Some(quoted) => quoted.split_once('"').map(|(_, rest)| rest),
+        None => line.split_once(' ').map(|(_, rest)| rest),
+    };
+    rest.unwrap_or_default().trim().to_owned()
+}
+
+/// Abre una aplicación de la Microsoft Store con esos argumentos.
+pub fn activate(id: &str, arguments: &str) -> windows::core::Result<()> {
+    start();
+    unsafe {
+        let manager: IApplicationActivationManager = CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)?;
+        // Sin esto la ventana podría salir detrás.
+        let _ = CoAllowSetForegroundWindow(&manager, None);
+        manager.ActivateApplication(&HSTRING::from(id), &HSTRING::from(arguments), AO_NONE).map(drop)
+    }
 }
 
 /// Lo copiado sigue disponible después de cerrar la ventana.

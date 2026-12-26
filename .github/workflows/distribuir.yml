@@ -3,7 +3,7 @@ name: Distribuir
 on:
   workflow_dispatch:
   push:
-    paths: [scripts/winget.py, scripts/msix.ps1, "assets/store/**", .github/workflows/distribuir.yml]
+    paths: [src/install.rs, scripts/winget.py, scripts/msix.ps1, "assets/store/**", .github/workflows/distribuir.yml]
 permissions:
   contents: read
 jobs:
@@ -101,11 +101,67 @@ jobs:
             Get-Process rastro | Format-Table Id, Path
           }
           Get-Process rastro | Stop-Process -Force
+      - name: Abrir las carpetas con el paquete, y quitarlo
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $app = Get-AppxPackage Rastro.Prueba
+          $classes = 'HKCU:\Software\Classes'
+          $keys = "$classes\Directory\shell\open\command", "$classes\Drive\shell\open\command", "$classes\Folder\shell\open\command", "$classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow\command"
+          $launcher = "$env:LOCALAPPDATA\Rastro\Store\$($app.PackageFamilyName)\rastro.exe"
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          function Save-Screen($name) {
+            $size = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $shot = New-Object Drawing.Bitmap $size.Width, $size.Height
+            [Drawing.Graphics]::FromImage($shot).CopyFromScreen(0, 0, 0, 0, $shot.Size)
+            $shot.Save("$pwd\target\$name.png")
+          }
+          function Wait-Until($what, $check) {
+            for ($i = 0; $i -lt 100; $i++) { if (& $check) { return }; Start-Sleep -Milliseconds 100 }
+            Save-Screen fallo
+            Get-CimInstance Win32_Process | Where-Object Name -match 'rastro|explorer' | Format-List Name, CommandLine | Out-Host
+            $keys | ForEach-Object { reg query ($_ -replace ':', '') } | Out-Host
+            throw $what
+          }
+          function Get-Window { @(Get-Process rastro -ErrorAction SilentlyContinue | Where-Object MainWindowHandle) }
+          # La primera vez, desde el menú Inicio, pregunta.
+          Start-Process "shell:AppsFolder\$($app.PackageFamilyName)!Rastro"
+          Wait-Until 'No pregunta' { (Get-Window).MainWindowTitle -eq 'Rastro' }
+          Start-Sleep 1
+          Save-Screen pregunta
+          (New-Object -ComObject WScript.Shell).AppActivate((Get-Window)[0].Id) | Out-Null
+          [Windows.Forms.SendKeys]::SendWait('{ENTER}')
+          Wait-Until 'El sí no apunta las carpetas' { $keys | ForEach-Object { if (!(Test-Path $_) -or (Get-Item $_).GetValue('') -notlike "`"$launcher`"*") { return $false } }; $true }
+          if (!(Test-Path $launcher)) { throw 'No está la copia de fuera' }
+          Wait-Until 'Tras la pregunta no se abre' { (Get-Window).Count -eq 1 -and (Get-Window)[0].Path -like '*WindowsApps*' }
+          Get-Process rastro | Stop-Process -Force
+          # Como un doble clic, con espacios, un disco entero y la tecla Win+E.
+          $dir = "$env:RUNNER_TEMP\una carpeta"
+          New-Item -ItemType Directory $dir | Out-Null
+          foreach ($case in @($dir, 'una carpeta'), @('C:\', 'C:')) {
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            Start-Process $case[0]
+            Wait-Until "No abre $($case[0])" { (Get-Window | Where-Object { $_.Path -like '*WindowsApps*' -and $_.MainWindowTitle -like "*$($case[1])*" }) }
+            Write-Host "$($case[0]): $($watch.ElapsedMilliseconds) ms"
+            Save-Screen carpeta
+            Get-Process rastro | Stop-Process -Force
+          }
+          # Windows no avisa al quitar el paquete: la primera carpeta que se abra lo arregla, y se abre en el Explorador.
           Remove-AppxPackage $app.PackageFullName
+          $shell = New-Object -ComObject Shell.Application
+          foreach ($turn in 1, 2) {
+            Start-Process $dir
+            Wait-Until "Sin el paquete no se abre (vez $turn)" { @($shell.Windows() | Where-Object { $_.LocationURL -like '*una%20carpeta*' }).Count -ge 1 }
+            Save-Screen "quitado$turn"
+            $shell.Windows() | Where-Object { $_.LocationURL -like '*una%20carpeta*' } | ForEach-Object { $_.Quit() }
+            Wait-Until 'La ventana no se cierra' { @($shell.Windows() | Where-Object { $_.LocationURL -like '*una%20carpeta*' }).Count -eq 0 }
+          }
+          if ($keys | Where-Object { Test-Path $_ }) { throw 'Quedan claves' }
+          Wait-Until 'Queda la copia de fuera' { !(Test-Path $launcher) }
+          if (Get-Process rastro -ErrorAction SilentlyContinue) { throw 'Queda abierto' }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: msix
           path: |
-            target/msix.png
-            target/suelto.png
+            target/*.png
