@@ -30,6 +30,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           # Con una ficha suelta winget trata el instalador como bajado de Internet y sale SmartScreen, que espera un clic.
           # Desde su catálogo lo marca como de confianza; aquí, en una máquina de usar y tirar, se apaga.
+          reg add HKCU\Software\Microsoft\Windows\CurrentVersion\Policies\Associations /v LowRiskFileTypes /t REG_SZ /d .exe /f
           reg add HKLM\SOFTWARE\Policies\Microsoft\Windows\System /v EnableSmartScreen /t REG_DWORD /d 0 /f
           $run = Start-Process winget "install --manifest $dir --accept-package-agreements --accept-source-agreements --disable-interactivity --verbose-logs" -PassThru -NoNewWindow
           if (!$run.WaitForExit(90000)) {
@@ -75,27 +76,36 @@ jobs:
           $app = Get-AppxPackage Rastro.Prueba
           $dir = "$env:RUNNER_TEMP\muestra"
           New-Item -ItemType Directory $dir | Out-Null
-          # Un PDF mínimo: el visor corre en otro proceso del mismo paquete, con menos permisos.
-          '%PDF-1.4', '1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj', '2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj', '3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 200]/Contents 4 0 R>>endobj', '4 0 obj<</Length 34>>stream', '1 0 0 rg 40 40 220 120 re f       ', 'endstream endobj', 'trailer<</Root 1 0 R>>' | Set-Content "$dir\prueba.pdf" -Encoding ascii
+          # El visor de PDF corre en otro proceso del mismo paquete, con menos permisos.
+          '<body style="background:#c22;color:#fff;font:60px sans-serif">PDF' | Set-Content "$env:RUNNER_TEMP\p.html"
+          $edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
+          Start-Process $edge "--headless --disable-gpu --no-pdf-header-footer --print-to-pdf=$dir\prueba.pdf file:///$($env:RUNNER_TEMP -replace '\\', '/')/p.html" -Wait
+          if (!(Test-Path "$dir\prueba.pdf")) { throw 'No hay PDF' }
           Invoke-CommandInDesktopPackage -PackageFamilyName $app.PackageFamilyName -AppId Rastro -Command "$($app.InstallLocation)\rastro.exe" -Args "`"$dir`""
-          Start-Sleep 5
-          $run = Get-Process rastro
-          if ($run.Path -notlike "*WindowsApps*") { throw "No es la del paquete: $($run.Path)" }
-          if (!$run.MainWindowHandle) { throw 'No hay ventana' }
+          # Una foto con el del paquete y otra con el mismo programa suelto, para comparar.
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-          (New-Object -ComObject WScript.Shell).AppActivate($run.Id) | Out-Null
-          Start-Sleep 1
-          [Windows.Forms.SendKeys]::SendWait('{DOWN}{HOME} ')
-          Start-Sleep 4
-          $size = [Windows.Forms.Screen]::PrimaryScreen.Bounds
-          $shot = New-Object Drawing.Bitmap $size.Width, $size.Height
-          [Drawing.Graphics]::FromImage($shot).CopyFromScreen(0, 0, 0, 0, $shot.Size)
-          $shot.Save("$pwd\target\msix.png")
-          Get-Process rastro | Format-Table Id, Path
+          foreach ($name in 'msix', 'suelto') {
+            if ($name -eq 'suelto') { Get-Process rastro | Stop-Process -Force; Start-Sleep 1; Start-Process target\release\rastro.exe "`"$dir`"" }
+            Start-Sleep 5
+            $run = Get-Process rastro
+            if (($run.Path -like '*WindowsApps*') -ne ($name -eq 'msix')) { throw "No es la que toca: $($run.Path)" }
+            if (!$run.MainWindowHandle) { throw 'No hay ventana' }
+            (New-Object -ComObject WScript.Shell).AppActivate($run.Id) | Out-Null
+            Start-Sleep 1
+            [Windows.Forms.SendKeys]::SendWait('{DOWN}{HOME} ')
+            Start-Sleep 4
+            $size = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $shot = New-Object Drawing.Bitmap $size.Width, $size.Height
+            [Drawing.Graphics]::FromImage($shot).CopyFromScreen(0, 0, 0, 0, $shot.Size)
+            $shot.Save("$pwd\target\$name.png")
+            Get-Process rastro | Format-Table Id, Path
+          }
           Get-Process rastro | Stop-Process -Force
           Remove-AppxPackage $app.PackageFullName
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: msix
-          path: target/msix.png
+          path: |
+            target/msix.png
+            target/suelto.png
