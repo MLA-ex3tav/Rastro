@@ -24,6 +24,10 @@ protegida, hasta que cierras esa ventana, y no cambia nada en ella.
 Al desinstalar se borran los ajustes, el registro de copias, los tamaños y esa lista. En versiones anteriores a la 0.4.2, el registro y la
 lista pueden quedar: puedes borrarlos a mano.
 
+Con la versión de la Microsoft Store, Windows no avisa a Rastro al desinstalarlo: los ajustes y esa carpeta se quedan en tu
+equipo hasta que los borres. Si la usas para abrir las carpetas, guarda ahí una copia de sí misma que, cuando falta la
+aplicación, devuelve las carpetas al Explorador y se borra.
+
 ## Conexión a Internet
 
 La copia instalada desde GitHub consulta `github.com` para saber si hay una versión nueva y, si aceptas, la descarga. No se
