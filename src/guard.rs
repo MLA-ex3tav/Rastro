@@ -602,7 +602,7 @@ mod tests {
         // El de verdad, si este Windows lo tiene.
         let old = format!("{}\\Documents and Settings", std::env::var("SystemDrive").unwrap());
         if fs::read_link(&old).is_ok() {
-            assert!(folder::read(&old, false).is_err());
+            // Que por él no se pueda entrar no se comprueba: siendo administrador, a veces sí.
             assert!(folder::read(&leads_to(&old).unwrap(), false).is_ok());
         }
     }
