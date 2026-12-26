@@ -86,6 +86,19 @@ enum Command {
     Sheet(u64, usize, u32, Picture),
     /// Una imagen de un documento, ya descomprimida y con sus copias más pequeñas.
     Image(u64, usize, Vec<Picture>),
+    /// Ya se sabe cuánto suena la canción que está puesta.
+    Measured(u64),
+    /// Lo siguiente que se enseñe, que empiece solo.
+    Go,
+}
+
+/// Lo que se pide a la ventana principal con `WM_VIEW`.
+pub mod ask {
+    pub const BACK: usize = 0;
+    pub const LARGE: usize = 1;
+    pub const CLOSE: usize = 2;
+    pub const NEXT_SONG: usize = 3;
+    pub const LAST_SONG: usize = 4;
 }
 
 enum Content {
@@ -215,6 +228,14 @@ impl Preview {
         self.tell(Command::Show(Box::new(row), next.map(Box::new)));
     }
 
+    /// La canción siguiente: empieza sola. `then` es la de después, para tenerla ya medida.
+    pub fn play(&self, row: Row, then: Option<Row>) {
+        self.tell(Command::Go);
+        self.show(row, then);
+        // Para la ventana no ha dejado de sonar: el panel no se recoge entre una y otra.
+        self.plays.store(true, Ordering::SeqCst);
+    }
+
     pub fn clear(&self, note: &'static str) {
         self.plays.store(false, Ordering::SeqCst);
         self.tell(Command::Clear(note));
@@ -308,7 +329,7 @@ fn run(parent: isize, theme: Theme, dpi: u32, send: Sender<Command>, commands: R
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
             let key = if message.message == WM_KEYDOWN { message.wParam as u16 } else { 0 };
             if key == VK_ESCAPE || key == VK_SPACE && !view.is_media() {
-                PostMessageW(view.parent, WM_VIEW, 0, 0);
+                PostMessageW(view.parent, WM_VIEW, ask::BACK, 0);
                 continue;
             }
             TranslateMessage(&message);
@@ -679,6 +700,10 @@ impl View {
     }
 
     fn cannot_play(&self) {
+        // En medio de una carpeta de canciones, una rota no para a las demás.
+        if self.deck_skips() {
+            return;
+        }
         let picture = if let Content::Media(picture, _) = &mut *self.content.borrow_mut() { picture.take() } else { return };
         self.set(Content::Badge(picture, t!("Windows no tiene con qué reproducir este archivo", "Windows has nothing to play this file with").into()));
     }
@@ -705,7 +730,7 @@ impl View {
             let _ = unsafe { handler.Unload() };
         }
         self.holds.store(false, Ordering::SeqCst);
-        self.plays.store(false, Ordering::SeqCst);
+        self.plays.store(self.deck_goes(), Ordering::SeqCst);
         unsafe { KillTimer(self.window, 1) };
         self.deck_reset();
         self.zoom.set(1.0);
@@ -721,7 +746,10 @@ impl View {
     fn command(&self, command: Command) {
         match command {
             Command::Look(theme, dpi) => self.look(theme, dpi),
+            Command::Go => self.deck_will_go(),
+            Command::Measured(turn) if turn == self.turn.get() => self.deck_measured(),
             Command::Clear(note) => {
+                self.deck_forget();
                 self.turn.set(self.turn.get() + 1);
                 self.name.borrow_mut().clear();
                 self.info.borrow_mut().clear();
@@ -730,6 +758,8 @@ impl View {
             }
             Command::Show(row, next) => {
                 self.turn.set(self.turn.get() + 1);
+                self.deck_forget();
+                self.deck_songs(&row, next.as_deref());
                 *self.name.borrow_mut() = row.shown().to_owned();
                 *self.path.borrow_mut() = row.path();
                 self.info.borrow_mut().clear();
@@ -775,7 +805,10 @@ impl View {
                         self.layout();
                         self.start_handler(id, &bytes);
                     }
-                    Found::Media(p) => self.set(Content::Media(p.and_then(|p| Bitmap::new(&p)), None)),
+                    Found::Media(p) => {
+                        self.set(Content::Media(p.and_then(|p| Bitmap::new(&p)), None));
+                        self.deck_opened();
+                    }
                 }
             }
             Command::Sheet(turn, page, width, picture) if turn == self.turn.get() => {
@@ -790,7 +823,7 @@ impl View {
                     unsafe { InvalidateRect(self.window, null(), 0) };
                 }
             }
-            Command::Loaded(..) | Command::Sheet(..) | Command::Image(..) => {}
+            Command::Loaded(..) | Command::Measured(_) | Command::Sheet(..) | Command::Image(..) => {}
         }
     }
 
@@ -1393,7 +1426,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             WM_LBUTTONDBLCLK if view.with_code(|c| c.word(view, at.0, at.1)) => {}
             WM_LBUTTONDBLCLK if view.tabs.get() && at.1 >= view.area().bottom => view.click(at.0, at.1),
             WM_LBUTTONDBLCLK => {
-                PostMessageW(view.parent, WM_VIEW, 1, 0);
+                PostMessageW(view.parent, WM_VIEW, ask::LARGE, 0);
             }
             _ => return DefWindowProcW(window, message, wparam, lparam),
         }

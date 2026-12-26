@@ -2,6 +2,7 @@
 
 #[macro_use]
 mod lang;
+mod loudness;
 mod app;
 mod archive;
 mod canvas;

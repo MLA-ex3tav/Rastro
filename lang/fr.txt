@@ -117,6 +117,10 @@ tr: Ajouter « Ouvrir dans Rastro » au menu du clic droit
 en: After restarting
 tr: Au redémarrage
 
+# es: Todas las canciones suenan igual de altas. Pulsa para quitarlo
+en: All songs play equally loud. Click to turn it off
+tr: Toutes les chansons ont le même volume. Cliquez pour désactiver
+
 # es: Por orden alfabético
 en: Alphabetical order
 tr: Par ordre alphabétique
@@ -981,6 +985,10 @@ tr: Recherche de doublons… {files} fichiers
 en: Looking for programs…
 tr: Recherche des programmes…
 
+# es: Que todas las canciones suenen igual de altas
+en: Make all songs play equally loud
+tr: Mettre toutes les chansons au même volume
+
 # es: marzo
 en: March
 tr: mars
@@ -1084,6 +1092,10 @@ tr: Nouvel onglet (Ctrl+T)
 # es: Primero los más nuevos
 en: Newest first
 tr: Les plus récents d'abord
+
+# es: Canción siguiente (N)
+en: Next song (N)
+tr: Chanson suivante (N)
 
 # es: Sin nombre
 en: No name
@@ -1356,6 +1368,10 @@ tr: Aperçu
 # es: Panel de vista previa (Alt+P). Espacio: verlo en grande
 en: Preview panel (Alt+P). Space: large view
 tr: Volet d'aperçu (Alt+P). Espace : grande vue
+
+# es: Canción anterior (P)
+en: Previous song (P)
+tr: Chanson précédente (P)
 
 # es: Programas
 en: Programs

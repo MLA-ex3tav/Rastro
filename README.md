@@ -57,7 +57,8 @@ puede avisar, y se continúa con «Más información» y «Ejecutar de todas for
 - `picker.rs`: la ventana de elegir una carpeta, en lugar de la de Windows.
 - `chores/clean.rs`: borra solo de una lista cerrada de carpetas de temporales y cachés, sin seguir enlaces. No limpia un programa que esté abierto.
 - `chores/programs.rs`: la lista de programas del registro. Los quita su propio desinstalador, y lo que deje va a la papelera solo si se confirma.
-- `media.rs`: vídeo y música con el reproductor de Windows. Nada suena hasta pulsar.
+- `media.rs`: vídeo y música con el reproductor de Windows. Nada suena hasta pulsar; al acabar una canción sigue la siguiente de la carpeta.
+- `loudness.rs`: mide cuánto suena cada canción (ITU-R BS.1770) para ponerlas todas igual de altas, sin tocar el archivo.
 - `preview/deck.rs`: los mandos: línea del tiempo, volumen, saltos, velocidad y repetir.
 - `mount.rs`: monta y desmonta ISO, IMG y VHD, expulsa unidades y crea imágenes ISO.
 - `pdf.rs`: PDF con el motor de Windows, en un proceso aparte y con integridad baja.
@@ -128,6 +129,7 @@ una cantidad, y `fecha:` admite hoy, ayer, semana, mes y año. También se entie
   `.ppt` antiguos necesitan Office instalado. De las hojas enormes se ven las primeras 20.000 filas y 256 columnas.
 - Aunque Rastro abra las carpetas, el Explorador sigue detrás del escritorio, los cuadros de «Abrir» y «Guardar», «Mostrar en
   carpeta» de otros programas y las carpetas especiales. La Papelera se abre en Rastro desde Rastro; el icono del escritorio abre la de Windows.
+- El volumen igualado no mide los OGG y Opus, ni sube una canción muy baja con el volumen ya al máximo.
 - Los GIF se ven quietos. Un vídeo solo se reproduce si Windows tiene su códec.
 - Los archivos comprimidos con contraseña no se extraen, ni los RAR y 7z partidos en varios. De los TAR no se extraen los enlaces.
 - Si se corta una extracción o una compresión, al reanudarla empieza de nuevo.

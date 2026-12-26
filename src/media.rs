@@ -31,10 +31,15 @@ use windows_core::implement;
 /// Avisa a la ventana de lo que ha pasado: lleva un `News` y el número del reproductor que lo cuenta.
 pub const WM_MEDIA: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 9;
 
+/// Solo sonido: una canción lleva a la siguiente, y todas se ponen igual de altas.
+pub fn is_song(extension: &str) -> bool {
+    matches!(extension, "mp3" | "wav" | "flac" | "m4a" | "aac" | "wma" | "ogg" | "oga" | "opus" | "aif" | "aiff")
+}
+
 pub fn is_media(extension: &str, path: &str) -> bool {
     match extension {
         "mp4" | "m4v" | "mov" | "avi" | "wmv" | "mkv" | "webm" | "3gp" | "3g2" | "mpg" | "mpeg" | "m2ts" | "mts" => true,
-        "mp3" | "wav" | "flac" | "m4a" | "aac" | "wma" | "ogg" | "oga" | "opus" | "aif" | "aiff" => true,
+        song if is_song(song) => true,
         // También es TypeScript: un vídeo lleva esta marca cada 188 bytes.
         "ts" => {
             let mut start = [0; 189];
@@ -111,7 +116,7 @@ fn tell(window: isize, news: News, id: isize) {
 }
 
 /// Una función de una biblioteca de Windows. Las ediciones N no traen las de vídeo: se buscan al usarlas, y no al abrir Rastro.
-unsafe fn find<F: Copy>(library: PCWSTR, name: PCSTR) -> Result<F> {
+pub unsafe fn find<F: Copy>(library: PCWSTR, name: PCSTR) -> Result<F> {
     const { assert!(size_of::<F>() == size_of::<usize>()) };
     unsafe {
         let library = LoadLibraryExW(library, None, LOAD_LIBRARY_SEARCH_SYSTEM32)?;

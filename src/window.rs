@@ -43,9 +43,9 @@ use crate::{
     copier, copy, disk, drop,
     folder::{self, History, Key, Move, Place, Row, crumbs, wide},
     guard,
-    install, mount, picker, rename,
+    install, media, mount, picker, rename,
     shell::{self, Chosen},
-    preview::{Preview, WM_VIEW},
+    preview::{Preview, WM_VIEW, ask},
     settings::{self, Action},
     trash,
     style::{self, Bitmap, Theme, draw, fill, round, text_of, text_width, thousands},
@@ -548,6 +548,8 @@ struct Ui {
     /// Lo que se está viendo.
     viewed: RefCell<Option<Viewed>>,
     viewed_row: Cell<usize>,
+    /// Las canciones de la carpeta de la que suena, para seguir con la siguiente.
+    songs: RefCell<Vec<Row>>,
     /// `None` mientras se leen.
     /// Con el turno en que se dibujó por última vez.
     thumbs: RefCell<HashMap<ThumbKey, (Option<Bitmap>, u32)>>,
@@ -748,6 +750,7 @@ unsafe fn create(start: Place, choose: Option<String>, session: &str, keeps: boo
             arrived: RefCell::default(),
             viewed: RefCell::default(),
             viewed_row: Cell::new(0),
+            songs: RefCell::default(),
             thumbs: RefCell::default(),
             thumb_turn: Cell::default(),
             blank: Cell::new(0),
@@ -2996,10 +2999,51 @@ impl Ui {
         match row {
             Some(row) => {
                 let next = self.neighbour();
+                if media::is_song(&row.extension()) {
+                    self.queue_songs(&row.path());
+                }
                 self.preview.show(row, next);
             }
             None if self.selected().is_empty() => self.preview.clear(t!("Elige un archivo para verlo", "Select a file to see it")),
             None => self.preview.clear(t!("Hay varios elegidos: elige uno para verlo", "Several files are selected: select one to see it")),
+        }
+    }
+
+    /// Las canciones de donde está esta, en el orden de la lista: siguen sonando aunque se vaya a otra carpeta.
+    fn queue_songs(&self, path: &str) {
+        let song = |r: &&Row| !r.dir && media::is_song(&r.extension());
+        let rows = self.rows.borrow();
+        if rows.iter().filter(song).any(|r| r.path() == path) {
+            *self.songs.borrow_mut() = rows.iter().filter(song).cloned().collect();
+        }
+    }
+
+    /// Pasa a la siguiente o a la anterior, si la hay.
+    fn other_song(&self, next: bool) {
+        if !self.preview.plays() {
+            return;
+        }
+        let Some(now) = self.viewed.borrow().as_ref().map(|v| v.0.clone()) else { return };
+        // Con la carpeta a la vista manda como esté ahora: pudo cambiar el orden o haber canciones nuevas.
+        self.queue_songs(&now);
+        let songs = self.songs.borrow();
+        let Some(at) = songs.iter().position(|r| r.path() == now) else { return };
+        let there = |r: &&Row| std::path::Path::new(&r.path()).exists();
+        let (row, then) = if next {
+            let mut rest = songs[at + 1..].iter().filter(there);
+            (rest.next().cloned(), rest.next().cloned())
+        } else {
+            (songs[..at].iter().rev().find(there).cloned(), None)
+        };
+        drop(songs);
+        let Some(row) = row else { return };
+        *self.viewed.borrow_mut() = Some((row.path(), row.modified, row.size));
+        // La lista acompaña, salvo que la persona esté con otra cosa.
+        let follows = !self.editing() && self.deleting.borrow().is_none() && !self.sweeping() && self.chosen_file().is_some_and(|r| r.path() == now);
+        let place = follows.then(|| self.rows.borrow().iter().position(|r| r.path() == row.path())).flatten();
+        self.preview.play(row, then);
+        if let Some(place) = place {
+            self.pick(place);
         }
     }
 
@@ -4284,12 +4328,13 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             }
             WM_TASK => ui.run_tasks(),
             WM_STEM => ui.select_stem(),
+            WM_VIEW if matches!(wparam, ask::NEXT_SONG | ask::LAST_SONG) => ui.other_song(wparam == ask::NEXT_SONG),
             WM_VIEW => {
                 SetFocus(ui.list);
-                if wparam == 2 {
+                if wparam == ask::CLOSE {
                     ui.close_player();
                 } else {
-                    ui.show_large(wparam == 1 && !ui.large.get());
+                    ui.show_large(wparam == ask::LARGE && !ui.large.get());
                 }
             }
             WM_TIMER => {

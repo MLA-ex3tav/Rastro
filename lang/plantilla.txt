@@ -117,6 +117,10 @@ tr:
 en: After restarting
 tr:
 
+# es: Todas las canciones suenan igual de altas. Pulsa para quitarlo
+en: All songs play equally loud. Click to turn it off
+tr:
+
 # es: Por orden alfabético
 en: Alphabetical order
 tr:
@@ -981,6 +985,10 @@ tr:
 en: Looking for programs…
 tr:
 
+# es: Que todas las canciones suenen igual de altas
+en: Make all songs play equally loud
+tr:
+
 # es: marzo
 en: March
 tr:
@@ -1083,6 +1091,10 @@ tr:
 
 # es: Primero los más nuevos
 en: Newest first
+tr:
+
+# es: Canción siguiente (N)
+en: Next song (N)
 tr:
 
 # es: Sin nombre
@@ -1355,6 +1367,10 @@ tr:
 
 # es: Panel de vista previa (Alt+P). Espacio: verlo en grande
 en: Preview panel (Alt+P). Space: large view
+tr:
+
+# es: Canción anterior (P)
+en: Previous song (P)
 tr:
 
 # es: Programas
