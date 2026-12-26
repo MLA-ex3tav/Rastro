@@ -1,0 +1,81 @@
+# Comprueba en un Windows limpio lo que se manda a winget y a la Microsoft Store.
+name: Distribuir
+on:
+  workflow_dispatch:
+  push:
+    paths: [scripts/winget.py, scripts/msix.ps1, "assets/store/**", .github/workflows/distribuir.yml]
+permissions:
+  contents: read
+jobs:
+  winget:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Instalar y quitar con winget
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ErrorActionPreference = 'Stop'
+          $version = (gh release view --json tagName --jq .tagName).TrimStart('v')
+          $dir = "$env:RUNNER_TEMP\$version"
+          python scripts/winget.py $version $dir
+          winget settings --enable LocalManifestFiles
+          winget validate --manifest $dir
+          winget install --manifest $dir --accept-package-agreements --accept-source-agreements --disable-interactivity
+          $exe = "$env:LOCALAPPDATA\Programs\Rastro\rastro.exe"
+          if ((Get-Item $exe).VersionInfo.ProductVersion -notlike "$version*") { throw 'No es esa versión' }
+          winget list --id MLA-ex3tav.Rastro --accept-source-agreements --disable-interactivity || winget list Rastro
+          winget uninstall --manifest $dir --silent --disable-interactivity
+          for ($i = 0; (Test-Path $exe) -and $i -lt 40; $i++) { Start-Sleep 1 }
+          if (Test-Path $exe) { throw 'No se ha quitado' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: winget
+          path: ${{ runner.temp }}/*/*.yaml
+  msix:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Hacer el paquete, instalarlo y abrirlo
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./scripts/msix.ps1 -Test
+          $cert = New-SelfSignedCertificate -Type Custom -Subject 'CN=Rastro prueba' -KeyUsage DigitalSignature -CertStoreLocation Cert:\CurrentUser\My -TextExtension '2.5.29.37={text}1.3.6.1.5.5.7.3.3', '2.5.29.19={text}'
+          Export-Certificate $cert "$env:RUNNER_TEMP\c.cer" | Out-Null
+          Import-Certificate "$env:RUNNER_TEMP\c.cer" -CertStoreLocation Cert:\LocalMachine\TrustedPeople | Out-Null
+          $sign = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Select-Object -Last 1
+          & $sign sign /fd SHA256 /sha1 $cert.Thumbprint target\Rastro.msix
+          if ($LASTEXITCODE) { throw 'No se firma' }
+          Add-AppxPackage target\Rastro.msix
+          $app = Get-AppxPackage Rastro.Prueba
+          $dir = "$env:RUNNER_TEMP\muestra"
+          New-Item -ItemType Directory $dir | Out-Null
+          # Un PDF mínimo: el visor corre en otro proceso del mismo paquete, con menos permisos.
+          '%PDF-1.4', '1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj', '2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj', '3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 200]/Contents 4 0 R>>endobj', '4 0 obj<</Length 34>>stream', '1 0 0 rg 40 40 220 120 re f       ', 'endstream endobj', 'trailer<</Root 1 0 R>>' | Set-Content "$dir\prueba.pdf" -Encoding ascii
+          Invoke-CommandInDesktopPackage -PackageFamilyName $app.PackageFamilyName -AppId Rastro -Command "$($app.InstallLocation)\rastro.exe" -Args "`"$dir`""
+          Start-Sleep 5
+          $run = Get-Process rastro
+          if ($run.Path -notlike "*WindowsApps*") { throw "No es la del paquete: $($run.Path)" }
+          if (!$run.MainWindowHandle) { throw 'No hay ventana' }
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          (New-Object -ComObject WScript.Shell).AppActivate($run.Id) | Out-Null
+          Start-Sleep 1
+          [Windows.Forms.SendKeys]::SendWait('{DOWN}{HOME} ')
+          Start-Sleep 4
+          $size = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $shot = New-Object Drawing.Bitmap $size.Width, $size.Height
+          [Drawing.Graphics]::FromImage($shot).CopyFromScreen(0, 0, 0, 0, $shot.Size)
+          $shot.Save("$pwd\target\msix.png")
+          Get-Process rastro | Format-Table Id, Path
+          Get-Process rastro | Stop-Process -Force
+          Remove-AppxPackage $app.PackageFullName
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: msix
+          path: target/msix.png
