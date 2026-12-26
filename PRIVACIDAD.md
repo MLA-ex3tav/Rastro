@@ -9,7 +9,8 @@ que haces y no envía tus archivos, sus nombres ni tus búsquedas a ningún siti
 
 Para mostrar, buscar, copiar y previsualizar, Rastro lee tus carpetas y archivos en tu equipo. La lista de nombres que usa
 para buscar se guarda solo en memoria. «Buscar en todos los discos» pide permiso de administrador para leer los nombres de
-todos los discos NTFS; tampoco salen de tu equipo.
+todos los discos NTFS; tampoco salen de tu equipo. «Entrar como administrador» pide permiso para leer una sola carpeta
+protegida, hasta que cierras esa ventana, y no cambia nada en ella.
 
 ## Lo que guarda en tu equipo
 

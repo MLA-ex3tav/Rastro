@@ -10,17 +10,9 @@ use std::{
     time::Duration,
 };
 
-use windows::{
-    Win32::{
-        Foundation::HWND as WinHwnd,
-        System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
-        UI::Shell::{FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH},
-    },
-    core::HSTRING,
-};
 use windows_sys::{
     Win32::{
-        Foundation::{CloseHandle, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, HANDLE, HWND, INVALID_HANDLE_VALUE},
+        Foundation::{CloseHandle, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE},
         Storage::FileSystem::{
             CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW, GetLogicalDrives, OPEN_EXISTING, QueryDosDeviceW,
         },
@@ -234,22 +226,6 @@ pub fn eject(root: &str) -> Result<(), &'static str> {
         }
     }
     Ok(())
-}
-
-/// Diálogo nativo de Windows para elegir una carpeta de destino (ej. «Extraer en…»).
-pub fn pick_folder(owner: HWND, title: &str) -> Option<String> {
-    unsafe {
-        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        let opts = dialog.GetOptions().ok()?;
-        dialog.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM).ok()?;
-        dialog.SetTitle(&HSTRING::from(title)).ok()?;
-        dialog.Show(Some(WinHwnd(owner))).ok()?;
-        let item = dialog.GetResult().ok()?;
-        let raw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        let path = raw.to_string().ok()?;
-        windows::Win32::System::Com::CoTaskMemFree(Some(raw.0.cast()));
-        Some(path)
-    }
 }
 
 // ---------------------------------------------------------------------------

@@ -23,7 +23,7 @@ use crate::{
 };
 
 pub use prose::{fiction, markdown};
-pub use sheet::{contents, listing, table};
+pub use sheet::{contents, table};
 
 /// Lo más que puede ocupar una pieza ya descomprimida, y todas juntas.
 const PART: u64 = 96 << 20;

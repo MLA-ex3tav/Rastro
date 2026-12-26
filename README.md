@@ -15,7 +15,7 @@ puede avisar, y se continúa con «Más información» y «Ejecutar de todas for
 
 - `window.rs`: la ventana, las pestañas y los dos lados, con los controles del propio Windows. Nunca espera al disco para listar o buscar.
 - `window/sweep.rs`: el recuadro para elegir varios arrastrando.
-- `window/peek.rs`: abre solo el panel de vista previa al elegir algo que se puede ver.
+- `window/peek.rs`: abre solo el panel de vista previa al elegir algo que se puede ver, también una carpeta.
 - `lang/`: los demás idiomas, un archivo de texto cada uno ([cómo traducir](lang/README.md)). Para añadir uno: copiar `lang/plantilla.txt` a `lang/fr.txt`
   (el código del idioma), poner su nombre y traducir las líneas `tr:`. No hay que tocar código. `cargo test` pone al día
   la plantilla y los idiomas cuando cambian los textos.
@@ -23,6 +23,8 @@ puede avisar, y se continúa con «Más información» y «Ejecutar de todas for
   dos juntos: `t!("Copiar", "Copy")`. En «Ajustes», «Idioma» permite elegir uno fijo.
 - `style.rs`: colores, fuentes e iconos según el tema del sistema.
 - `folder.rs`: lectura, orden e historial de carpetas. Cada disco se consulta aparte: uno dormido no retrasa a los demás.
+- `guard.rs`: entrar en una carpeta protegida. El mismo `.exe`, abierto como administrador al pulsar «Entrar como administrador»,
+  lista y lee solo dentro de esa carpeta, sin cambiarle los permisos. No sabe escribir: lo que se copia lo guarda Rastro con los tuyos.
 - `shell.rs`: el menú contextual y lo demás que hace Windows.
 - `undo.rs`: eliminar, mover y renombrar con Windows, apuntando qué pasó de verdad para deshacerlo. Al deshacer no se destruye
   nada: lo que sobra va a la papelera, y lo que ya estaba no se toca.
@@ -35,6 +37,7 @@ puede avisar, y se continúa con «Más información» y «Ejecutar de todas for
 - `drop.rs`: soltar archivos sobre una lista. Con el botón derecho sale el menú de Windows.
 - `measure.rs`: qué ocupa más y qué está repetido. Dos archivos son iguales solo si coincide su SHA-256.
 - `disk.rs` y `disk/view.rs`: las propiedades de un disco y qué lo llena. Una sola pasada; enseña al momento lo de la vez anterior.
+- `disk/load.rs`: las propiedades de una carpeta o de varias cosas elegidas, en esa misma ventana. Las de un solo archivo son las de Windows.
 - `trash.rs`: la papelera y el borrado definitivo. Cada cosa va a la papelera de una vez, con la ficha que usa Windows para devolverla.
 - `rename.rs`: cambiar el nombre a varios de una vez. O cambian todos o ninguno, y se puede deshacer.
 - `preview.rs`: panel de vista previa y vista grande, en su propio hilo. Para lo que Rastro no sabe leer usa los visores
@@ -44,6 +47,11 @@ puede avisar, y se continúa con «Más información» y «Ejecutar de todas for
 - `vector.rs`: SVG y muestras de letra (TTF, OTF), en un proceso aparte. Un SVG no puede leer otros archivos ni salir a Internet.
 - `raster.rs`: Photoshop, TGA, QOI, PPM y HDR. De Photoshop se ve la imagen final, sin capas.
 - `archive.rs`: lee ZIP, RAR, 7z, TAR, GZ, ISO y CAB con la biblioteca de Windows (`archiveint.dll`), en un proceso aparte y sin permisos.
+- `archive/fast.rs`: extrae RAR y 7z con lectores propios y varios hilos, en ese mismo proceso. Lo que se salga de lo normal lo lee la de Windows.
+- `chores.rs`: la ventana de limpiar el disco y la de desinstalar programas.
+- `picker.rs`: la ventana de elegir una carpeta, en lugar de la de Windows.
+- `chores/clean.rs`: borra solo de una lista cerrada de carpetas de temporales y cachés, sin seguir enlaces. No limpia un programa que esté abierto.
+- `chores/programs.rs`: la lista de programas del registro. Los quita su propio desinstalador, y lo que deje va a la papelera solo si se confirma.
 - `media.rs`: vídeo y música con el reproductor de Windows. Nada suena hasta pulsar.
 - `preview/deck.rs`: los mandos: línea del tiempo, volumen, saltos, velocidad y repetir.
 - `mount.rs`: monta y desmonta ISO, IMG y VHD, expulsa unidades y crea imágenes ISO.
@@ -82,9 +90,12 @@ Tras pulsar en un vídeo o una canción: Espacio para y sigue, ←/→ saltan 5 
 F lo agranda y Esc vuelve a la lista.
 Ctrl+T abre una pestaña, Ctrl+W la cierra y Ctrl+Tab pasa a la siguiente; el botón central abre una carpeta en otra.
 Alt+S parte la ventana en dos y F6 cambia de lado. Con varios elegidos, F2 cambia todos los nombres.
+El clic derecho abre un menú propio, sin esperar a otros programas. Lo que ellos añaden está en «Más opciones de Windows…» o con Mayús+clic derecho.
 En el clic derecho están «Extraer aquí», «Comprimir en ZIP» y «Añadir a favoritos», que fija la carpeta en el panel de la izquierda.
+«Extraer en…» pregunta la carpeta con una ventana propia: Entrar abre, Retroceso sube, Ctrl+Entrar acepta y la carpeta nueva pide su nombre.
 Al abrirse sin una carpeta concreta, Rastro vuelve con las pestañas de la última vez; se apaga en «Ajustes».
-«Ver qué ocupa espacio» y «Buscar duplicados» están en el clic derecho sobre el fondo de una carpeta.
+«Ver qué ocupa espacio» y «Buscar duplicados» están en el clic derecho sobre una carpeta o su fondo.
+«Limpiar el disco» y «Desinstalar programas» están en ese mismo menú del fondo, y en el del disco de Windows.
 Ctrl+Z deshace lo último hecho en esa ventana: copiar, mover, eliminar, cambiar nombres, crear carpetas, extraer y comprimir.
 Ctrl+Mayús+2 muestra miniaturas y Ctrl+Mayús+6 la lista. Ctrl+Mayús+C copia la ruta, Alt+Entrar abre las propiedades y Ctrl+, los ajustes.
 
@@ -105,6 +116,8 @@ una cantidad, y `fecha:` admite hoy, ayer, semana, mes y año. También se entie
 
 ## Límites
 
+- «Limpiar el disco» no toca lo que pide permiso de administrador, como los restos de Windows Update, ni «Desinstalar programas» enseña las apps
+  de la Store: para eso cada ventana tiene un botón que abre la de Windows.
 - Win+E puede seguir abriendo el Explorador aunque Rastro abra las carpetas.
 - Los documentos de Office se ven parecidos, no idénticos: faltan encabezados y pies, gráficos y SmartArt. Los `.doc`, `.xls` y
   `.ppt` antiguos necesitan Office instalado. De las hojas enormes se ven las primeras 2.000 filas y 100 columnas.
@@ -118,6 +131,7 @@ una cantidad, y `fecha:` admite hoy, ayer, semana, mes y año. También se entie
 - Buscar por tamaño o fecha pregunta al disco: en uno mecánico puede tardar. Los resultados van saliendo, y se ponen al día con F5.
 - Los duplicados de menos de 10 KB, los ocultos y los que solo están en la nube no se buscan.
 - El permiso para buscar en todos los discos se pide en cada ventana. Un servicio de Windows lo evitaría.
+- Donde se entra como administrador solo se mira y se copia, con Ctrl+C y Ctrl+V dentro de la misma ventana. El permiso dura hasta cerrarla.
 - Con solo la carpeta personal, los archivos nuevos aparecen en la búsqueda al pulsar F5.
 - Una ventana abierta en un disco USB puede impedir expulsarlo.
 - Un archivo con varios enlaces físicos aparece en la búsqueda con un solo nombre.

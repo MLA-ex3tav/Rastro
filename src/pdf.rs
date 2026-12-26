@@ -118,7 +118,9 @@ impl<R> Listener<R> {
 }
 
 fn spawn(task: &str, input: Stdio) -> io::Result<(Child, ChildStdout)> {
-    let mut child = Command::new(std::env::current_exe()?)
+    // En las pruebas el ayudante es el programa de verdad.
+    let program = if cfg!(test) { std::env::var_os("RASTRO_EXE") } else { None };
+    let mut child = Command::new(program.map_or_else(std::env::current_exe, |p| Ok(p.into()))?)
         .arg(task)
         .stdin(input)
         .stdout(Stdio::piped())

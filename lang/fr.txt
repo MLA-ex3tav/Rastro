@@ -113,6 +113,10 @@ tr: Ajouter « Ouvrir dans Rastro » au menu du clic droit
 en: After restarting
 tr: Au redémarrage
 
+# es: Por orden alfabético
+en: Alphabetical order
+tr: Par ordre alphabétique
+
 # es: Mostrar siempre el panel de vista previa
 en: Always show the preview pane
 tr: Toujours afficher le volet d'aperçu
@@ -145,9 +149,21 @@ tr: avril
 en: Archives
 tr: Archives
 
+# es: Como administrador: solo mirar y copiar
+en: As administrator: look and copy only
+tr: En administrateur : consulter et copier seulement
+
+# es: Como administrador podrás mirar y copiar.
+en: As an administrator you can look and copy.
+tr: En administrateur, vous pouvez consulter et copier.
+
 # es: Pide permiso de administrador para leer los nombres
 en: Asks for administrator permission to read the names
 tr: Demande l'autorisation d'administrateur pour lire les noms
+
+# es: Atributos
+en: Attributes
+tr: Attributs
 
 # es: agosto
 en: August
@@ -209,9 +225,41 @@ tr: Graphique : ouvrez le fichier pour le voir
 en: Check for updates
 tr: Rechercher des mises à jour
 
+# es: Marcado: 
+en: Checked: 
+tr: Coché : 
+
+# es: Mirando cuánto hay…
+en: Checking how much there is…
+tr: Calcul de l'espace concerné…
+
+# es: Elige un disco o una carpeta
+en: Choose a drive or a folder
+tr: Choisissez un disque ou un dossier
+
+# es: Elegir otro programa…
+en: Choose another app…
+tr: Choisir une autre application…
+
 # es: Elige dónde extraer
 en: Choose where to extract
 tr: Choisir où extraire
+
+# es: Limpiar
+en: Clean up
+tr: Nettoyer
+
+# es: Limpiar el disco
+en: Clean up the disk
+tr: Nettoyer le disque
+
+# es: Limpiar el disco…
+en: Clean up the disk…
+tr: Nettoyer le disque…
+
+# es: Limpiando: {name}…
+en: Cleaning: {name}…
+tr: Nettoyage : {name}…
 
 # es: Cerrar
 en: Close
@@ -249,21 +297,53 @@ tr: Copié. Suppression des originaux…
 en: Copies
 tr: Copies
 
+# es: Copias de imágenes y páginas que el programa vuelve a descargar
+en: Copies of images and pages the program downloads again
+tr: Copies d'images et de pages que le programme téléchargera à nouveau
+
+# es: Copias de páginas ya vistas. No borra contraseñas, historial ni sesiones
+en: Copies of pages already seen. Doesn't delete passwords, history or sign-ins
+tr: Copies de pages déjà vues. Ne supprime ni mots de passe, ni historique, ni connexions
+
 # es: Copiar
 en: Copy
 tr: Copier
+
+# es: Copiar\tCtrl+C
+en: Copy\tCtrl+C
+tr: Copier\tCtrl+C
 
 # es: Copiar (Ctrl+C)
 en: Copy (Ctrl+C)
 tr: Copier (Ctrl+C)
 
+# es: Copiar la ruta
+en: Copy path
+tr: Copier le chemin
+
+# es: Copiar la ruta\tCtrl+Mayús+C
+en: Copy path\tCtrl+Shift+C
+tr: Copier le chemin\tCtrl+Maj+C
+
+# es: Copia parada: se han copiado {files} archivos
+en: Copy stopped: {files} files were copied
+tr: Copie arrêtée : {files} fichiers copiés
+
 # es: Copiar al otro lado
 en: Copy to the other side
 tr: Copier de l'autre côté
 
+# es: Copiando
+en: Copying
+tr: Copie
+
 # es: Copiando {what} a «{target}»
 en: Copying {what} to “{target}”
 tr: Copie de {what} vers « {target} »
+
+# es: Copiando…
+en: Copying…
+tr: Copie en cours…
 
 # es: No se pudo acceder a la unidad para expulsarla
 en: Couldn't access the drive to eject it
@@ -321,6 +401,10 @@ tr: Impossible d'ouvrir l'image pour la démonter
 en: Couldn't open the terminal
 tr: Impossible d'ouvrir le terminal
 
+# es: No se pudo abrir el desinstalador de {name}
+en: Couldn't open the uninstaller for {name}
+tr: Impossible d'ouvrir le programme de désinstallation de {name}
+
 # es: No se pudo abrir «{name}»
 en: Couldn't open “{name}”
 tr: Impossible d'ouvrir « {name} »
@@ -377,6 +461,10 @@ tr: Créer une image ISO
 en: Create a desktop shortcut
 tr: Créer un raccourci sur le bureau
 
+# es: Creada
+en: Created
+tr: Créé le
+
 # es: Creando imagen ISO…
 en: Creating ISO image…
 tr: Création de l'image ISO…
@@ -384,6 +472,10 @@ tr: Création de l'image ISO…
 # es: Cortar
 en: Cut
 tr: Couper
+
+# es: Cortar\tCtrl+X
+en: Cut\tCtrl+X
+tr: Couper\tCtrl+X
 
 # es: Cortar (Ctrl+X)
 en: Cut (Ctrl+X)
@@ -405,6 +497,10 @@ tr: décembre
 en: Delete
 tr: Supprimer
 
+# es: Eliminar\tSupr
+en: Delete\tDel
+tr: Supprimer\tSuppr
+
 # es: Eliminar (Supr)
 en: Delete (Del)
 tr: Supprimer (Suppr)
@@ -424,6 +520,14 @@ tr: Suppression
 # es: Escritorio
 en: Desktop
 tr: Bureau
+
+# es: Destino: {folder}
+en: Destination: {folder}
+tr: Destination : {folder}
+
+# es: Descargas de programación
+en: Developer downloads
+tr: Téléchargements de développement
 
 # es: No entiendo «{w}»: no se ha tenido en cuenta
 en: Didn't understand “{w}”, so it was ignored
@@ -472,6 +576,14 @@ tr: Éjecter
 # es: Vaciar la papelera…
 en: Empty Recycle Bin…
 tr: Vider la corbeille…
+
+# es: Carpeta vacía
+en: Empty folder
+tr: Dossier vide
+
+# es: Informes de errores
+en: Error reports
+tr: Rapports d'erreurs
 
 # es: Extraer aquí
 en: Extract here
@@ -529,6 +641,10 @@ tr: Filtres
 en: Find
 tr: Rechercher
 
+# es: Buscar un programa
+en: Find a program
+tr: Rechercher un programme
+
 # es: Buscar duplicados
 en: Find duplicates
 tr: Rechercher les doublons
@@ -561,6 +677,10 @@ tr: Libre
 en: Free space
 tr: Espace libre
 
+# es: Liberar {size}
+en: Free up {size}
+tr: Libérer {size}
+
 # es: viernes
 en: Friday
 tr: vendredi
@@ -576,6 +696,10 @@ tr: Général
 # es: Preparando la búsqueda…
 en: Getting search ready…
 tr: Préparation de la recherche…
+
+# es: Caché gráfica
+en: Graphics cache
+tr: Cache graphique
 
 # es: Grupo
 en: Group
@@ -617,6 +741,10 @@ tr: Image montée sur {drive}
 en: Image unmounted
 tr: Image démontée
 
+# es: En esta carpeta solo se puede mirar y copiar
+en: In this folder you can only look and copy
+tr: Dans ce dossier, vous pouvez seulement consulter et copier
+
 # es: Instalar
 en: Install
 tr: Installer
@@ -637,6 +765,10 @@ tr: Dossier d'installation de votre utilisateur
 en: Install this one
 tr: Installer celle-ci
 
+# es: Programas instalados
+en: Installed programs
+tr: Programmes installés
+
 # es: Unidad no válida
 en: Invalid drive
 tr: Lecteur non valide
@@ -656,6 +788,10 @@ tr: Il a changé pendant la copie, l'original a donc été laissé à sa place
 # es: No se le pudo poner su nombre. {reason}
 en: It couldn't be given its name. {reason}
 tr: Impossible de lui donner son nom. {reason}
+
+# es: No se pudo entrar ni como administrador
+en: It couldn't be opened, even as an administrator
+tr: Impossible à ouvrir, même en administrateur
 
 # es: No se pudo leer entero
 en: It couldn't be read completely
@@ -729,9 +865,17 @@ tr: Il n'est plus là
 en: It's only in the cloud: open it to download it
 tr: Il est seulement dans le cloud : ouvrez-le pour le télécharger
 
+# es: Está abierto: ciérralo para poder limpiarlo
+en: It's open: close it to clean it
+tr: Il est ouvert : fermez-le pour le nettoyer
+
 # es: Está protegido con contraseña
 en: It's password protected
 tr: Il est protégé par mot de passe
+
+# es: Se rehace sola, pero los juegos pueden ir a tirones la primera vez
+en: It's rebuilt on its own, but games may stutter the first time
+tr: Il se recrée tout seul, mais les jeux peuvent saccader la première fois
 
 # es: Es demasiado grande para el formato de ese disco
 en: It's too large for that drive's format
@@ -769,6 +913,10 @@ tr: Langue
 en: Large view or panel (F)
 tr: Grande vue ou volet (F)
 
+# es: Primero los más grandes
+en: Largest first
+tr: Les plus gros d'abord
+
 # es: Últimos 12 meses
 en: Last 12 months
 tr: 12 derniers mois
@@ -793,6 +941,10 @@ tr: Resté inachevé la dernière fois
 en: Local disk
 tr: Disque local
 
+# es: Está en
+en: Location
+tr: Emplacement
+
 # es: Buscando duplicados…
 en: Looking for duplicates…
 tr: Recherche de doublons…
@@ -800,6 +952,10 @@ tr: Recherche de doublons…
 # es: Buscando duplicados… {files} archivos
 en: Looking for duplicates… {files} files
 tr: Recherche de doublons… {files} fichiers
+
+# es: Buscando programas…
+en: Looking for programs…
+tr: Recherche des programmes…
 
 # es: marzo
 en: March
@@ -817,9 +973,21 @@ tr: Mesure… {files} fichiers
 en: Measuring… {size} in {files} files
 tr: Mesure… {size} dans {files} fichiers
 
+# es: Copias de memoria de programas que se cerraron solos
+en: Memory dumps from programs that crashed
+tr: Copies de la mémoire de programmes qui ont planté
+
+# es: Modificada
+en: Modified
+tr: Modifié le
+
 # es: lunes
 en: Monday
 tr: lundi
+
+# es: Más opciones de Windows…\tMayús+clic derecho
+en: More Windows options…\tShift+right-click
+tr: Plus d'options Windows…\tMaj+clic droit
 
 # es: Montar
 en: Mount
@@ -881,6 +1049,10 @@ tr: Nouvel onglet
 en: New tab (Ctrl+T)
 tr: Nouvel onglet (Ctrl+T)
 
+# es: Primero los más nuevos
+en: Newest first
+tr: Les plus récents d'abord
+
 # es: Sin nombre
 en: No name
 tr: Sans nom
@@ -889,9 +1061,21 @@ tr: Sans nom
 en: No name contains those words.
 tr: Aucun nom ne contient ces mots.
 
+# es: Sin permiso
+en: No permission
+tr: Sans accès
+
+# es: Sin permiso para «{name}»
+en: No permission for “{name}”
+tr: Pas d'autorisation pour « {name} »
+
 # es: Sin vista previa para este tipo de archivo
 en: No preview for this type of file
 tr: Pas d'aperçu pour ce type de fichier
+
+# es: Sin marcar: 
+en: Not checked: 
+tr: Non coché : 
 
 # es: No se ha deshecho del todo: {what}
 en: Not completely undone: {what}
@@ -908,6 +1092,18 @@ tr: Pas assez de place : il manque {size} sur le disque de destination
 # es: Ahora no
 en: Not now
 tr: Pas maintenant
+
+# es: No se ha entrado: no se dio el permiso
+en: Not opened: permission wasn't given
+tr: Non ouvert : l'autorisation n'a pas été accordée
+
+# es: Nada
+en: Nothing
+tr: Rien
+
+# es: No se pudo borrar nada: está en uso
+en: Nothing could be deleted: it's in use
+tr: Rien n'a pu être supprimé : en cours d'utilisation
 
 # es: No hay nada elegido
 en: Nothing is selected
@@ -928,6 +1124,10 @@ tr: Numéroter à partir de
 # es: octubre
 en: October
 tr: octobre
+
+# es: En disco
+en: On disk
+tr: Sur le disque
 
 # es: Un grupo repetido: se pueden liberar {size}. Clic derecho › «Elegir las copias» deja uno
 en: One group of duplicates: {size} can be freed. Right-click › “Select the copies” keeps one
@@ -965,9 +1165,29 @@ tr: L'un d'eux est trop long
 en: One of them would have no name
 tr: L'un d'eux se retrouverait sans nom
 
+# es: Solo en la nube
+en: Only in the cloud
+tr: Seulement dans le cloud
+
+# es: Solo cosas que los programas vuelven a crear. Tus documentos no se tocan.
+en: Only things that programs create again. Your documents aren't touched.
+tr: Uniquement ce que les programmes recréent. Vos documents ne sont pas touchés.
+
+# es: Abrir
+en: Open
+tr: Ouvrir
+
+# es: Abrir\tEntrar
+en: Open\tEnter
+tr: Ouvrir\tEntrée
+
 # es: Abrir Rastro
 en: Open Rastro
 tr: Ouvrir Rastro
+
+# es: Entrar como administrador
+en: Open as administrator
+tr: Ouvrir en administrateur
 
 # es: ¿Abrir las carpetas con Rastro?
 en: Open folders with Rastro?
@@ -988,6 +1208,10 @@ tr: Ouvrir le terminal ici
 # es: Abrir el panel al seleccionar un archivo compatible
 en: Open the pane when a supported file is selected
 tr: Ouvrir le volet quand un fichier compatible est sélectionné
+
+# es: Abrir con
+en: Open with
+tr: Ouvrir avec
 
 # es: Abriendo «{name}»…
 en: Opening “{name}”…
@@ -1037,6 +1261,10 @@ tr: Coller\tCtrl+V
 en: Paste (Ctrl+V)
 tr: Coller (Ctrl+V)
 
+# es: Pegar dentro
+en: Paste into it
+tr: Coller dedans
+
 # es: Pausar
 en: Pause
 tr: Suspendre
@@ -1061,6 +1289,10 @@ tr: Photos
 en: Pictures
 tr: Images
 
+# es: Sitios
+en: Places
+tr: Emplacements
+
 # es: Reproducir (Espacio)
 en: Play (Space)
 tr: Lecture (Espace)
@@ -1084,6 +1316,10 @@ tr: Volet d'aperçu (Alt+P). Espace : grande vue
 # es: Programas
 en: Programs
 tr: Programmes
+
+# es: Propiedades
+en: Properties
+tr: Propriétés
 
 # es: Propiedades\tAlt+Entrar
 en: Properties\tAlt+Enter
@@ -1141,6 +1377,10 @@ tr: Lecture de votre dossier personnel pour la recherche…
 en: Reading {drives}…
 tr: Lecture de {drives}…
 
+# es: Papelera
+en: Recycle Bin
+tr: Corbeille
+
 # es: Papelera vaciada
 en: Recycle Bin emptied
 tr: Corbeille vidée
@@ -1189,13 +1429,13 @@ tr: Retirer des favoris
 en: Rename
 tr: Renommer
 
+# es: Cambiar nombre\tF2
+en: Rename\tF2
+tr: Renommer\tF2
+
 # es: Cambiar nombre (F2)
 en: Rename (F2)
 tr: Renommer (F2)
-
-# es: Cambiar nombre a varios…
-en: Rename several…
-tr: Renommer plusieurs…
 
 # es: Cambiar nombre a {items}
 en: Rename {items}
@@ -1232,6 +1472,10 @@ tr: Résultats
 # es: Reanudar
 en: Resume
 tr: Reprendre
+
+# es: Ejecutar como administrador
+en: Run as administrator
+tr: Exécuter en tant qu'administrateur
 
 # es: Mismo tamaño y fecha: parecen iguales. ¿Qué hago?
 en: Same size and date: they look identical. What now?
@@ -1333,6 +1577,10 @@ tr: Vitesse
 en: Stop seeing what takes up space
 tr: Ne plus voir ce qui prend de la place
 
+# es: Apps de la Store…
+en: Store apps…
+tr: Applis du Store…
+
 # es: domingo
 en: Sunday
 tr: dimanche
@@ -1357,6 +1605,14 @@ tr: Ce fichier n'est plus là
 en: That folder can't be searched yet: press “Search all drives”
 tr: Impossible de chercher dans ce dossier pour l'instant : cliquez sur « Chercher sur tous les disques »
 
+# es: Esa carpeta ya no está ahí
+en: That folder is no longer there
+tr: Ce dossier n'est plus là
+
+# es: Ese nombre no vale
+en: That name can't be used
+tr: Ce nom ne peut pas être utilisé
+
 # es: La papelera está vacía
 en: The Recycle Bin is empty
 tr: La corbeille est vide
@@ -1372,6 +1628,10 @@ tr: La copie ne correspondait pas à l'original et a été supprimée
 # es: El disco de destino se ha llenado
 en: The destination drive is full
 tr: Le lecteur de destination est plein
+
+# es: El disco está lleno: se han copiado {files} archivos
+en: The disk is full: {files} files were copied
+tr: Le disque est plein : {files} fichiers copiés
 
 # es: El disco no pudo leerlo o escribirlo
 en: The drive couldn't read or write it
@@ -1392,6 +1652,10 @@ tr: Le dossier où vous étiez n'existe plus
 # es: El instalador salió con el código {code}
 en: The installer exited with code {code}
 tr: Le programme d'installation s'est arrêté avec le code {code}
+
+# es: Los restos van a la papelera
+en: The leftovers go to the Recycle Bin
+tr: Les restes vont à la corbeille
 
 # es: Los nombres están como antes
 en: The names are back as they were
@@ -1416,6 +1680,14 @@ tr: La source et la destination sont le même fichier
 # es: El origen y el destino son la misma carpeta
 en: The source and the destination are the same folder
 tr: La source et la destination sont le même dossier
+
+# es: Se abrirá el desinstalador de cada uno, en orden:\n\n{names}\n\n¿Seguir?
+en: The uninstaller for each one will open, in order:\n\n{names}\n\nContinue?
+tr: Le programme de désinstallation de chacun s'ouvrira, dans l'ordre :\n\n{names}\n\nContinuer ?
+
+# es: Se abrirá el desinstalador de {name}. ¿Seguir?
+en: The uninstaller for {name} will open. Continue?
+tr: Le programme de désinstallation de {name} va s'ouvrir. Continuer ?
 
 # es: El visor de este tipo de archivo no pudo abrirlo
 en: The viewer for this type of file couldn't open it
@@ -1457,6 +1729,10 @@ tr: La corbeille contient un élément ({size}). Le supprimer définitivement ? 
 en: There's nothing inside
 tr: Il n'y a rien dedans
 
+# es: Han quedado estas carpetas:\n\n{names}\n\nPueden tener ajustes o partidas guardadas. ¿Llevarlas a la papelera?
+en: These folders were left behind:\n\n{names}\n\nThey may contain settings or saved games. Move them to the Recycle Bin?
+tr: Ces dossiers sont restés :\n\n{names}\n\nIls peuvent contenir des réglages ou des parties enregistrées. Les mettre à la corbeille ?
+
 # es: Este equipo
 en: This PC
 tr: Ce PC
@@ -1477,6 +1753,10 @@ tr: Ce fichier semble endommagé
 en: This folder is empty.
 tr: Ce dossier est vide.
 
+# es: Se borrará para siempre ({size}):\n\n{names}\n\nNo se puede deshacer. ¿Seguir?
+en: This will be deleted forever ({size}):\n\n{names}\n\nThis can't be undone. Continue?
+tr: Ceci sera supprimé définitivement ({size}) :\n\n{names}\n\nC'est irréversible. Continuer ?
+
 # es: Miniaturas
 en: Thumbnails
 tr: Miniatures
@@ -1488,6 +1768,10 @@ tr: Miniatures ou liste (Ctrl+Maj+2 et Ctrl+Maj+6)
 # es: jueves
 en: Thursday
 tr: jeudi
+
+# es: Para abrirlo, cópialo antes a otra carpeta
+en: To open it, copy it to another folder first
+tr: Pour l'ouvrir, copiez-le d'abord dans un autre dossier
 
 # es: Hoy
 en: Today
@@ -1529,6 +1813,10 @@ tr: Type
 en: Type a name, or something to find and replace
 tr: Saisissez un nom, ou un texte à remplacer
 
+# es: Escribe una ruta o elige abajo
+en: Type a path or choose below
+tr: Saisissez un chemin ou choisissez ci-dessous
+
 # es: Menos de 1 MB
 en: Under 1 MB
 tr: Moins de 1 Mo
@@ -1568,6 +1856,22 @@ tr: Désinstaller
 # es: Desinstalar Rastro
 en: Uninstall Rastro
 tr: Désinstaller Rastro
+
+# es: Desinstalar programas
+en: Uninstall programs
+tr: Désinstaller des programmes
+
+# es: Desinstalar programas…
+en: Uninstall programs…
+tr: Désinstaller des programmes…
+
+# es: Desinstalar {n}
+en: Uninstall {n}
+tr: Désinstaller {n}
+
+# es: Desinstalando {name}…
+en: Uninstalling {name}…
+tr: Désinstallation de {name}…
 
 # es: Desmontar
 en: Unmount
@@ -1661,6 +1965,14 @@ tr: En attente : une autre tâche utilise le même disque
 en: Wednesday
 tr: mercredi
 
+# es: Qué se puede borrar
+en: What can be deleted
+tr: Ce qui peut être supprimé
+
+# es: Lo que los programas dejaron atrás hace más de un día
+en: What programs left behind more than a day ago
+tr: Ce que les programmes ont laissé il y a plus d'un jour
+
 # es: ¿Qué hago con lo que ya existe?
 en: What should happen to what's already there?
 tr: Que faire de ce qui existe déjà ?
@@ -1668,6 +1980,10 @@ tr: Que faire de ce qui existe déjà ?
 # es: Qué ocupa espacio
 en: What takes up space
 tr: Ce qui occupe l’espace
+
+# es: Lo que ya eliminaste, de todos los discos
+en: What you already deleted, from every drive
+tr: Ce que vous avez déjà supprimé, sur tous les disques
 
 # es: Lo que ibas a pegar ya no está
 en: What you were going to paste is no longer there
@@ -1680,6 +1996,10 @@ tr: Quand une nouvelle version sortira, il vous préviendra dans sa propre fenê
 # es: Quedará
 en: Will be
 tr: Deviendra
+
+# es: Limpieza de Windows…
+en: Windows cleanup…
+tr: Nettoyage de Windows…
 
 # es: Windows no pudo copiarlo
 en: Windows couldn't copy it
@@ -1705,6 +2025,10 @@ tr: Windows ne vous donne pas l'autorisation
 en: Windows doesn't give you permission to open “{name}”
 tr: Windows ne vous autorise pas à ouvrir « {name} »
 
+# es: Windows no te deja entrar en esa carpeta
+en: Windows doesn't let you open that folder
+tr: Windows ne vous permet pas d'ouvrir ce dossier
+
 # es: Windows no te deja guardar nada en esta carpeta
 en: Windows doesn't let you save anything in this folder
 tr: Windows ne vous laisse rien enregistrer dans ce dossier
@@ -1716,6 +2040,10 @@ tr: Windows n'a rien pour lire ce fichier
 # es: Integración con Windows
 en: Windows integration
 tr: Intégration à Windows
+
+# es: Windows te pide permiso para entrar en la carpeta
+en: Windows is asking for permission to open the folder
+tr: Windows demande l'autorisation d'ouvrir le dossier
 
 # es: Windows te pide permiso para leer los nombres de tus discos
 en: Windows is asking for permission to read the names on your drives
@@ -1749,6 +2077,10 @@ tr: Vous pouvez fermer cette fenêtre.
 en: You can try again now or later.
 tr: Vous pouvez réessayer maintenant ou plus tard.
 
+# es: Aquí no se puede arrastrar: usa Copiar y Pegar
+en: You can't drag from here: use Copy and Paste
+tr: Impossible de glisser d'ici : utilisez Copier et Coller
+
 # es: Tienes una versión más nueva: la {v}
 en: You have a newer version: {v}
 tr: Vous avez une version plus récente : {v}
@@ -1760,6 +2092,10 @@ tr: Vous avez la dernière version
 # es: Lo encontrarás en el menú Inicio.
 en: You'll find it in the Start menu.
 tr: Vous le trouverez dans le menu Démarrer.
+
+# es: Aquí has entrado como administrador: solo puedes mirar y copiar
+en: You're here as an administrator: you can only look and copy
+tr: Vous êtes ici en administrateur : consultation et copie seulement
 
 # es: El antivirus lo ha bloqueado
 en: Your antivirus blocked it
@@ -1785,6 +2121,10 @@ tr: archives
 en: compress
 tr: la compression
 
+# es: comprimida
+en: compressed
+tr: compressé
+
 # es: copiar
 en: copy
 tr: la copie
@@ -1801,6 +2141,10 @@ tr: la suppression
 en: documents
 tr: documents
 
+# es: cifrada
+en: encrypted
+tr: chiffré
+
 # es: extraer
 en: extract
 tr: l'extraction
@@ -1816,6 +2160,10 @@ tr: {PAGES} premières {unit}
 # es: carpetas
 en: folders
 tr: dossiers
+
+# es: oculta
+en: hidden
+tr: masqué
 
 # es: elemento
 en: item
@@ -1852,6 +2200,10 @@ tr: musique
 # es: crear la carpeta
 en: new folder
 tr: la création du dossier
+
+# es: Paquetes de npm, pip, Yarn y NuGet: se vuelven a descargar cuando hagan falta
+en: npm, pip, Yarn and NuGet packages: downloaded again when needed
+tr: Paquets npm, pip, Yarn et NuGet : téléchargés à nouveau si besoin
 
 # es: bajo lluvia y frío.
 en: over the lazy dog.
@@ -1929,6 +2281,10 @@ tr: {alike} ont la même taille et la même date. Que faire de ce qui existe dé
 en: {all} sheets
 tr: {all} feuilles
 
+# es: Caché de {app}
+en: {app} cache
+tr: Cache de {app}
+
 # es: {count} de {total} resultados
 en: {count} of {total} results
 tr: {count} sur {total} résultats
@@ -1945,6 +2301,18 @@ tr: {done} éléments sur {all}
 en: {drive} Properties
 tr: Propriétés de {drive}
 
+# es: {files} archivos
+en: {files} files
+tr: {files} fichiers
+
+# es: Copiados {files} archivos
+en: {files} files copied
+tr: {files} fichiers copiés
+
+# es: Copiados {files} archivos. {missed} elementos no se dejaron leer o son enlaces
+en: {files} files copied. {missed} items couldn't be read or are links
+tr: {files} fichiers copiés. {missed} éléments illisibles ou qui sont des liens
+
 # es: {files} archivos en {seconds} s
 en: {files} files in {seconds} s
 tr: {files} fichiers en {seconds} s
@@ -1960,6 +2328,18 @@ tr: {many} éléments
 # es: quedan {minutes} min
 en: {minutes} min left
 tr: {minutes} min restantes
+
+# es: {name} sigue instalado
+en: {name} is still installed
+tr: {name} est toujours installé
+
+# es: {name}: desinstalado
+en: {name}: uninstalled
+tr: {name} : désinstallé
+
+# es: {n} archivos copiados
+en: {n} files copied
+tr: {n} fichiers copiés
 
 # es: {n} grupos repetidos: se pueden liberar {size}. Clic derecho › «Elegir las copias» deja uno de cada
 en: {n} groups of duplicates: {size} can be freed. Right-click › “Select the copies” keeps one of each
@@ -1989,6 +2369,10 @@ tr: {n} éléments n'ont pas été déplacés correctement
 en: {n} names will change
 tr: {n} noms vont changer
 
+# es: {n} programas
+en: {n} programs
+tr: {n} programmes
+
 # es: {n} diapositivas
 en: {n} slides
 tr: {n} diapositives
@@ -2017,6 +2401,18 @@ tr: {same_name} fichiers existent déjà dans « {target} »
 en: {seconds} s left
 tr: {seconds} s restantes
 
+# es: {size} libres
+en: {size} free
+tr: {size} libres
+
+# es: Se han liberado {size}
+en: {size} freed up
+tr: {size} libérés
+
+# es: Hay {size} en total
+en: {size} in total
+tr: {size} au total
+
 # es: Ocupa {size} en total{closed}
 en: {size} in total{closed}
 tr: {size} au total{closed}
@@ -2033,10 +2429,18 @@ tr: {total} fichiers
 en: {total} sheets
 tr: {total} feuilles
 
+# es: Ya existe «{name}»
+en: “{name}” already exists
+tr: « {name} » existe déjà
+
+# es: No se puede entrar en «{name}» ni como administrador
+en: “{name}” can't be opened, even as an administrator
+tr: Impossible d'ouvrir « {name} », même en administrateur
+
 # es: No se encuentra «{name}»
 en: “{name}” wasn't found
 tr: « {name} » est introuvable
 
 # ya no se usa
-en: Recycle Bin
-tr: Corbeille
+en: Rename several…
+tr: Renommer plusieurs…

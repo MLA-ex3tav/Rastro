@@ -38,10 +38,12 @@ use windows_sys::{
 use crate::{
     lang::Text,
     archive, filter,
+    chores::{self, Chore},
     app::{App, Event, Listing, Phase, Query, ThumbKey, Watch},
     copier, copy, disk, drop,
     folder::{self, History, Key, Move, Place, Row, crumbs, wide},
-    install, mount, rename,
+    guard,
+    install, mount, picker, rename,
     shell::{self, Chosen},
     preview::{Preview, WM_VIEW},
     settings::{self, Action},
@@ -128,6 +130,13 @@ const UNMOUNT: usize = 50;
 const EJECT: usize = 51;
 const MAKE_ISO: usize = 52;
 const EMPTY_BIN: usize = 53;
+/// El menú de Windows, con lo que añaden los demás programas.
+const MORE: usize = 54;
+const OPEN_WITH: usize = 55;
+const AS_ADMIN: usize = 56;
+const PASTE_INTO: usize = 57;
+const CLEAN: usize = 58;
+const PROGRAMS: usize = 59;
 
 struct Button {
     id: usize,
@@ -171,6 +180,8 @@ enum Notice {
     Offer,
     Working,
     Failed(&'static str),
+    /// No es una versión: Windows no deja entrar en una carpeta.
+    Locked,
 }
 
 struct Column {
@@ -280,6 +291,38 @@ type Viewed = (String, Option<u64>, Option<u64>);
 const LET_GO: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// Una ruta es una de esas, o está dentro de una.
+/// Lo que no se puede hacer donde se ha entrado como administrador: solo se mira y se copia.
+fn needs_more(command: usize) -> bool {
+    matches!(command, NEW_FOLDER | PASTE | CUT | DELETE | DELETE_FOREVER | RENAME | RENAME_MANY | MOVE_ACROSS | PACK | UNPACK | UNPACK_TO | MAKE_ISO | MOUNT | UNMOUNT | SIZES | TWINS | TERMINAL | PROPERTIES)
+}
+
+/// El disco de Windows, donde están los programas y los temporales.
+fn is_system(drive: &str) -> bool {
+    std::env::var("SystemDrive").is_ok_and(|d| drive.trim_end_matches('\\').eq_ignore_ascii_case(&d))
+}
+
+fn can_paste() -> bool {
+    unsafe { IsClipboardFormatAvailable(CF_HDROP) != 0 || IsClipboardFormatAvailable(RegisterClipboardFormatW(w!("FileGroupDescriptorW"))) != 0 }
+}
+
+/// Las entradas que tocan, sin rayas al principio, al final ni seguidas.
+pub fn tidy<'a>(entries: &[(bool, usize, &'a str)]) -> Vec<(usize, &'a str)> {
+    let mut out: Vec<(usize, &str)> = Vec::new();
+    for &(_, id, text) in entries.iter().filter(|e| e.0) {
+        if id != 0 || out.last().is_some_and(|e| e.0 != 0) {
+            out.push((id, text));
+        }
+    }
+    if out.last().is_some_and(|e| e.0 == 0) {
+        out.pop();
+    }
+    out
+}
+
+fn only_look() -> &'static str {
+    t!("Aquí has entrado como administrador: solo puedes mirar y copiar", "You're here as an administrator: you can only look and copy")
+}
+
 fn within(path: &str, folders: &[String]) -> bool {
     let path = path.to_lowercase();
     folders.iter().any(|f| path.strip_prefix(f.to_lowercase().trim_end_matches('\\')).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\')))
@@ -457,6 +500,8 @@ struct Ui {
     /// Dónde se abrió solo el panel, y dónde se cerró a mano.
     auto: RefCell<Option<Place>>,
     dismissed: RefCell<Option<Place>>,
+    /// Lo que quedó elegido solo al llegar a una carpeta, hasta que se elige otra cosa.
+    arrived: RefCell<Option<String>>,
     /// Lo que se está viendo.
     viewed: RefCell<Option<Viewed>>,
     viewed_row: Cell<usize>,
@@ -491,6 +536,10 @@ struct Ui {
     newer: RefCell<Option<String>>,
     updating: Cell<bool>,
     notice: Cell<Option<Notice>>,
+    /// La ventanita con la ayuda de cada botón.
+    tip: Cell<HWND>,
+    /// La carpeta en la que no dejan entrar, en qué lista, y el aviso que había antes.
+    locked: RefCell<Option<(usize, String, Option<Notice>)>>,
 
     nodes: RefCell<Vec<Option<Node>>>,
     computer: Cell<usize>,
@@ -526,13 +575,13 @@ fn pressed(key: u16) -> bool {
 }
 
 /// Sin carpeta, sigue donde se dejó, salvo que ya haya otra ventana abierta. `resume` lo hace de todas formas.
-pub fn run(start: Option<&str>, resume: bool) {
+pub fn run(start: Option<&str>, choose: Option<&str>, resume: bool) {
     unsafe {
         let alone = FindWindowW(wide(CLASS).as_ptr(), null()).is_null();
         shell::start();
         // Mientras se crea la ventana: los iconos de Windows y la carpeta tardan más que ella.
         thread::spawn(warm_icons);
-        if let Some(Place::Folder(path)) = start.map(|p| Place::of(&folder::typed_path(p))) {
+        if let Some(Place::Folder(path)) = start.filter(|p| !p.is_empty()).map(|p| Place::of(&folder::typed_path(p))) {
             folder::read_ahead(path);
         }
         style::allow_dark_menus();
@@ -545,10 +594,14 @@ pub fn run(start: Option<&str>, resume: bool) {
         if resume && !settings::resumes() {
             settings::keep_session("");
         }
-        create(start.map_or(Place::Computer, |p| Place::of(&folder::typed_path(p))), &session, start.is_none());
+        let place = match start {
+            None | Some("") => Place::Computer,
+            Some(p) => Place::of(&folder::typed_path(p)),
+        };
+        create(place, choose.map(str::to_owned), &session, start.is_none());
         let mut message: MSG = zeroed();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
-            if !settings::takes(&message) && !rename::takes(&message) && !disk::takes(&message) && !ui().is_some_and(|ui| ui.key(&message)) {
+            if !settings::takes(&message) && !rename::takes(&message) && !disk::takes(&message) && !chores::takes(&message) && !picker::takes(&message) && !ui().is_some_and(|ui| ui.key(&message)) {
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
@@ -557,7 +610,7 @@ pub fn run(start: Option<&str>, resume: bool) {
     }
 }
 
-unsafe fn create(start: Place, session: &str, keeps: bool) {
+unsafe fn create(start: Place, choose: Option<String>, session: &str, keeps: bool) {
     unsafe {
         let instance = GetModuleHandleW(null());
         let name = wide(CLASS);
@@ -647,6 +700,7 @@ unsafe fn create(start: Place, session: &str, keeps: bool) {
             large: Cell::new(false),
             auto: RefCell::default(),
             dismissed: RefCell::default(),
+            arrived: RefCell::default(),
             viewed: RefCell::default(),
             viewed_row: Cell::new(0),
             thumbs: RefCell::default(),
@@ -670,6 +724,8 @@ unsafe fn create(start: Place, session: &str, keeps: bool) {
             newer: RefCell::default(),
             updating: Cell::new(false),
             notice: Cell::new(None),
+            tip: Cell::new(null_mut()),
+            locked: RefCell::default(),
             nodes: RefCell::default(),
             computer: Cell::new(0),
             kinds: RefCell::default(),
@@ -696,7 +752,7 @@ unsafe fn create(start: Place, session: &str, keeps: bool) {
             ui.each(|| ui.show_thumbs(true));
         }
         match read_session(session) {
-            (visits, _) if visits.is_empty() => ui.navigate(start, Move::New, None),
+            (visits, _) if visits.is_empty() => ui.navigate(start, Move::New, choose),
             (visits, active) => ui.resume(visits, active),
         }
         ui.wait_list();
@@ -1050,20 +1106,25 @@ impl Ui {
         self.buttons[id - BACK]
     }
 
+    fn set_tip(&self, id: usize, text: &str, how: u32) {
+        let mut text = wide(text);
+        let tool = TTTOOLINFOW {
+            cbSize: size_of::<TTTOOLINFOW>() as u32,
+            uFlags: TTF_IDISHWND | TTF_SUBCLASS,
+            hwnd: self.window,
+            uId: self.button(id) as usize,
+            lpszText: text.as_mut_ptr(),
+            ..unsafe { zeroed() }
+        };
+        unsafe { SendMessageW(self.tip.get(), how, 0, &tool as *const _ as isize) };
+    }
+
     unsafe fn tooltips(&self) {
         unsafe {
             let tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, null(), WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, 0, 0, 0, 0, self.window, null_mut(), null_mut(), null());
-            for (button, info) in self.buttons.iter().zip(&BUTTONS) {
-                let mut text = wide(&info.tip);
-                let tool = TTTOOLINFOW {
-                    cbSize: size_of::<TTTOOLINFOW>() as u32,
-                    uFlags: TTF_IDISHWND | TTF_SUBCLASS,
-                    hwnd: self.window,
-                    uId: *button as usize,
-                    lpszText: text.as_mut_ptr(),
-                    ..zeroed()
-                };
-                SendMessageW(tip, TTM_ADDTOOLW, 0, &tool as *const _ as isize);
+            self.tip.set(tip);
+            for info in &BUTTONS {
+                self.set_tip(info.id, &info.tip, TTM_ADDTOOLW);
             }
             style::dress(tip, self.theme.get().dark, (w!("DarkMode_Explorer"), w!("Explorer")));
         }
@@ -1303,17 +1364,24 @@ impl Ui {
         let asks = notice.is_some_and(|n| n != Notice::Working);
         let (tall, top) = (self.px(32), y + height - self.px(48));
         // El último queda delante, y es el primero al que llega la tecla Tab.
-        show(self.button(LATER), asks, x + self.px(172), top, self.px(110), tall);
-        show(self.button(NOW), asks, x + self.px(16), top, self.px(148), tall);
+        let wide = self.px(if notice == Some(Notice::Locked) { 200 } else { 148 });
+        show(self.button(LATER), asks, x + self.px(24) + wide, top, self.px(110), tall);
+        show(self.button(NOW), asks, x + self.px(16), top, wide, tall);
     }
 
     fn set_notice(&self, notice: Option<Notice>) {
         self.notice.set(notice);
         let (title, detail) = self.notice_text();
+        // Los mismos dos botones sirven para los dos avisos. El de la carpeta ya lo explica todo.
+        for id in [NOW, LATER] {
+            let tip = BUTTONS.iter().find(|b| b.id == id).filter(|_| notice != Some(Notice::Locked));
+            self.set_tip(id, tip.map_or("", |b| &b.tip), TTM_UPDATETIPTEXTW);
+        }
         unsafe {
             // Para los lectores de pantalla.
             SetWindowTextW(self.card, wide(&format!("{title}. {detail}")).as_ptr());
             SetWindowTextW(self.button(NOW), wide(self.now_name()).as_ptr());
+            SetWindowTextW(self.button(LATER), wide(self.later_name()).as_ptr());
             if notice.is_none_or(|n| n == Notice::Working) && [self.button(NOW), self.button(LATER)].contains(&GetFocus()) {
                 SetFocus(self.list);
             }
@@ -1322,7 +1390,37 @@ impl Ui {
     }
 
     fn now_name(&self) -> &'static str {
-        if matches!(self.notice.get(), Some(Notice::Failed(_))) { t!("Reintentar", "Try again") } else { t!("Actualizar ahora", "Update now") }
+        match self.notice.get() {
+            Some(Notice::Failed(_)) => t!("Reintentar", "Try again"),
+            Some(Notice::Locked) => t!("Entrar como administrador", "Open as administrator"),
+            _ => t!("Actualizar ahora", "Update now"),
+        }
+    }
+
+    fn later_name(&self) -> &'static str {
+        if self.notice.get() == Some(Notice::Locked) { t!("Ahora no", "Not now") } else { t!("Más tarde", "Later") }
+    }
+
+    /// Ofrece entrar como administrador, sin perder el aviso que hubiera.
+    fn offer_entry(&self, path: String) {
+        let before = match self.locked.take() {
+            Some((.., before)) => before,
+            None => self.notice.get(),
+        };
+        if before == Some(Notice::Working) {
+            return;
+        }
+        *self.locked.borrow_mut() = Some((self.at.get(), path, before));
+        self.set_notice(Some(Notice::Locked));
+    }
+
+    /// Retira ese aviso y devuelve de qué carpeta era.
+    fn close_offer(&self) -> Option<(usize, String)> {
+        let (pane, path, before) = self.locked.take()?;
+        if self.notice.get() == Some(Notice::Locked) {
+            self.set_notice(before);
+        }
+        Some((pane, path))
     }
 
     fn notice_text(&self) -> (String, &'static str) {
@@ -1331,6 +1429,10 @@ impl Ui {
             None => (String::new(), ""),
             Some(Notice::Offer) => (tf!("Ya está disponible Rastro {version}", "Rastro {version} is now available", version = version), t!("Tarda unos segundos y vuelve a abrir esta carpeta.", "It takes a few seconds and reopens this folder.")),
             Some(Notice::Working) => (tf!("Actualizando a Rastro {version}…", "Updating to Rastro {version}…", version = version), t!("Se volverá a abrir solo en cuanto termine.", "It will reopen by itself when it's done.")),
+            Some(Notice::Locked) => {
+                let name = self.locked.borrow().as_ref().map(|l| Place::of(&l.1).title()).unwrap_or_default();
+                (tf!("Sin permiso para «{name}»", "No permission for “{name}”", name = name), t!("Como administrador podrás mirar y copiar.", "As an administrator you can look and copy."))
+            }
             Some(Notice::Failed(problem)) => (problem.into(), t!("Puedes volver a intentarlo ahora o más tarde.", "You can try again now or later.")),
         }
     }
@@ -1346,7 +1448,7 @@ impl Ui {
             round(dc, &area, self.px(8), t.card, t.line);
             let (title, detail) = self.notice_text();
             let line = |top: i32| RECT { left: self.px(48), top: self.px(top), right: area.right - self.px(12), bottom: self.px(top + 24) };
-            draw(dc, fonts.glyph, t.accent, "\u{E896}", RECT { left: self.px(14), right: self.px(42), ..line(14) }, DT_CENTER);
+            draw(dc, fonts.glyph, t.accent, if self.notice.get() == Some(Notice::Locked) { "\u{E72E}" } else { "\u{E896}" }, RECT { left: self.px(14), right: self.px(42), ..line(14) }, DT_CENTER);
             draw(dc, fonts.text, t.text, &title, line(14), DT_END_ELLIPSIS);
             draw(dc, fonts.text, t.quiet, detail, line(38), DT_END_ELLIPSIS);
             EndPaint(self.card, &paint);
@@ -1413,6 +1515,7 @@ impl Ui {
         draw(dc, fonts.text, if note.is_empty() { t.quiet } else { t.text }, &left, foot, DT_END_ELLIPSIS);
         let status = self.app.status();
         let right = match status.phase {
+            _ if guard::covers(self.now().folder()) => t!("Como administrador: solo mirar y copiar", "As administrator: look and copy only").into(),
             Phase::Idle => String::new(),
             Phase::Asking => t!("Windows te pide permiso para leer los nombres de tus discos", "Windows is asking for permission to read the names on your drives").into(),
             Phase::Reading if status.reading.is_empty() => t!("Leyendo tu carpeta personal para buscar…", "Reading your personal folder for searching…").into(),
@@ -1481,7 +1584,7 @@ impl Ui {
             };
             fill(dc, &area, t.card);
             round(dc, &area, self.px(4), back, if is(CDIS_FOCUS) { t.text } else { border });
-            return draw(dc, fonts.text, color, if info.id == NOW { self.now_name() } else { &info.name }, area, DT_CENTER);
+            return draw(dc, fonts.text, color, if info.id == NOW { self.now_name() } else { self.later_name() }, area, DT_CENTER);
         }
         let floor = if info.id == FILTER { t.field } else { t.bar };
         fill(dc, &area, floor);
@@ -1698,7 +1801,7 @@ impl Ui {
                 });
             }
             // Lo de una lista se atiende como si solo existiera ella.
-            Event::Listed { turn, .. } | Event::Details { turn, .. } | Event::Changed { turn } | Event::Note { turn, .. } => {
+            Event::Listed { turn, .. } | Event::Details { turn, .. } | Event::Changed { turn } | Event::Note { turn, .. } | Event::Elsewhere { turn, .. } => {
                 if let Some(pane) = self.pane_with(turn) {
                     self.within(pane, || self.pane_event(event));
                 }
@@ -1725,6 +1828,11 @@ impl Ui {
                 }
             }
             Event::Opened { problem: Some(problem) } => self.say(problem),
+            Event::Unlocked { pane, path, opened } => match opened {
+                Ok(true) => self.within(pane, || self.navigate(Place::Folder(path), Move::New, None)),
+                Ok(false) => self.say(t!("No se ha entrado: no se dio el permiso", "Not opened: permission wasn't given")),
+                Err(_) => self.say(t!("No se pudo entrar ni como administrador", "It couldn't be opened, even as an administrator")),
+            },
             Event::Update(news) => self.update_news(news),
             Event::Did(undo) => {
                 undo.into_iter().for_each(|u| self.did(u));
@@ -1771,6 +1879,7 @@ impl Ui {
                 }
             }
             Event::Details { turn, rows, gone } if turn == self.turn.get() => self.details(rows, gone),
+            Event::Elsewhere { turn, step, to } if turn == self.turn.get() => self.navigate(Place::Folder(to), step, None),
             Event::Changed { .. } => self.refresh(None),
             Event::Note { turn, text } if turn == self.turn.get() => {
                 self.say(&text);
@@ -1853,13 +1962,16 @@ impl Ui {
 
         self.heading.take();
         self.history.borrow_mut().commit(step, place.clone());
+        if step != Move::Stay && place != Place::Computer {
+            self.close_offer();
+        }
         if step != Move::Stay {
             *self.watch.borrow_mut() = self.next_watch.take();
             self.watched.set(turn);
         }
         self.size_watch.take();
         let pending_dirs: Vec<Row> = match &place {
-            Place::Folder(p) if !p.starts_with(r"\\") => rows.iter().filter(|r| r.dir).cloned().collect(),
+            Place::Folder(p) if !p.starts_with(r"\\") && !guard::covers(p) => rows.iter().filter(|r| r.dir).cloned().collect(),
             _ => Vec::new(),
         };
         let count = rows.len();
@@ -1874,6 +1986,9 @@ impl Ui {
             }
             let flags = if same { LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL } else { 0 };
             SendMessageW(self.list, LVM_SETITEMCOUNT, count, flags as isize);
+            if !same {
+                *self.arrived.borrow_mut() = choose.clone();
+            }
             self.restore(kept, choose.as_deref(), !same);
             InvalidateRect(self.list, null(), 0);
         }
@@ -1906,11 +2021,17 @@ impl Ui {
                 if step != Move::Stay && self.now() == Place::Computer && self.rows.borrow().is_empty() {
                     self.navigate(Place::Computer, Move::New, None);
                 }
+                let denied = error.kind() == io::ErrorKind::PermissionDenied && !place.folder().is_empty();
+                let asked = denied && guard::covers(place.folder());
                 self.say(&match error.kind() {
+                    io::ErrorKind::PermissionDenied if asked => tf!("No se puede entrar en «{name}» ni como administrador", "“{name}” can't be opened, even as an administrator", name = name),
                     io::ErrorKind::PermissionDenied => tf!("Windows no te da permiso para entrar en «{name}»", "Windows doesn't give you permission to open “{name}”", name = name),
                     io::ErrorKind::NotFound => tf!("No se encuentra «{name}»", "“{name}” wasn't found", name = name),
                     _ => tf!("No se pudo abrir «{name}»", "Couldn't open “{name}”", name = name),
                 });
+                if denied && !asked {
+                    self.offer_entry(place.folder().to_owned());
+                }
                 if self.leads() {
                     let now = self.now();
                     self.set_search_text(&now);
@@ -2155,14 +2276,16 @@ impl Ui {
     fn allowed(&self, command: usize) -> bool {
         let history = self.history.borrow();
         let files = history.now != Place::Computer;
+        if needs_more(command) && guard::covers(history.now.folder()) {
+            return false;
+        }
         match command {
             BACK => history.peek(Move::Back).is_some(),
             FORWARD => history.peek(Move::Forward).is_some(),
             UP => history.now.up().is_some(),
             NEW_FOLDER | TERMINAL => matches!(history.now, Place::Folder(_)),
             PASTE => {
-                let ready = unsafe { IsClipboardFormatAvailable(CF_HDROP) != 0 || IsClipboardFormatAvailable(RegisterClipboardFormatW(w!("FileGroupDescriptorW"))) != 0 };
-                matches!(history.now, Place::Folder(_)) && ready
+                matches!(history.now, Place::Folder(_)) && can_paste()
             }
             CUT | DELETE | DELETE_FOREVER | RENAME => files && unsafe { SendMessageW(self.list, LVM_GETSELECTEDCOUNT, 0, 0) } > 0,
             UPDATE | NOW => !self.updating.get(),
@@ -2202,6 +2325,9 @@ impl Ui {
 impl Ui {
     fn command(&self, command: usize) {
         if !self.allowed(command) {
+            if needs_more(command) && guard::covers(self.now().folder()) {
+                self.say(only_look());
+            }
             return;
         }
         let window = self.window as isize;
@@ -2233,7 +2359,7 @@ impl Ui {
             }
             CUT | COPY => {
                 let paths = self.chosen_paths();
-                let done = shell::verb(window, &paths, if command == CUT { "cut" } else { "copy" }, false);
+                let done = if paths.iter().any(|p| guard::covers(p)) { command == COPY && shell::offer(&paths, false) } else { shell::verb(window, &paths, if command == CUT { "cut" } else { "copy" }, false) };
                 let cut = if done && command == CUT { paths.into_iter().collect() } else { HashSet::new() };
                 *self.cut.borrow_mut() = (unsafe { GetClipboardSequenceNumber() }, cut);
                 self.repaint_lists();
@@ -2242,6 +2368,9 @@ impl Ui {
                 }
             }
             PASTE => self.paste(self.now().folder().to_owned()),
+            COPY_PATH if guard::covers(self.now().folder()) => {
+                shell::offer(&self.chosen_paths(), true);
+            }
             COPY_PATH => {
                 shell::verb(window, &self.chosen_paths(), "copyaspath", false);
             }
@@ -2257,6 +2386,8 @@ impl Ui {
                 }
             }
             EMPTY_BIN => self.empty_bin(None),
+            CLEAN => chores::open(self.window, Chore::Clean),
+            PROGRAMS => chores::open(self.window, Chore::Programs),
             THUMBS => self.show_thumbs(!self.as_thumbs.get()),
             PANEL if self.large.get() => self.show_large(false),
             PANEL => self.toggle_panel(),
@@ -2265,11 +2396,11 @@ impl Ui {
                 if paths.is_empty() && !self.now().folder().is_empty() {
                     paths.push(self.now().folder().to_owned());
                 }
-                match paths.as_slice() {
-                    [] => {}
-                    // Las de un disco son nuestras: Windows tarda mucho en decir qué lo llena.
-                    [one] if disk::handles(one) => disk::open(self.window, self.app, one),
-                    _ => drop(shell::verb(window, &paths, "properties", false)),
+                // Windows tarda mucho en contar lo que hay dentro. Las de un solo archivo son las suyas.
+                if self.own_properties() {
+                    disk::open(self.window, self.app, &paths);
+                } else if !paths.is_empty() {
+                    shell::verb(window, &paths, "properties", false);
                 }
             }
             RENAME if self.selected().len() > 1 => self.rename_many(),
@@ -2302,27 +2433,25 @@ impl Ui {
             FILTER => self.filter_menu(),
             PACK | UNPACK | UNPACK_TO => {
                 let (app, paths) = (self.app, self.chosen_paths());
-                let folder = if command == UNPACK_TO {
-                    let Some(picked) = mount::pick_folder(self.window, t!("Elige dónde extraer", "Choose where to extract")) else { return };
-                    picked
-                } else {
-                    match self.now() {
-                        Place::Folder(folder) => folder,
-                        // Lo elegido puede venir de varias carpetas: va con lo primero.
-                        _ => Path::new(&paths[0]).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
-                    }
+                let folder = match self.now() {
+                    Place::Folder(folder) => folder,
+                    // Lo elegido puede venir de varias carpetas: va con lo primero.
+                    _ => Path::new(&paths[0]).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
                 };
+                let tell = move |done: Result<String, &'static str>, what| {
+                    app.send(match done {
+                        Ok(id) => Event::Did(Some(Undo { what, deed: Deed::Job(id) })),
+                        Err(problem) => Event::Opened { problem: Some(problem) },
+                    });
+                };
+                if command == UNPACK_TO {
+                    return picker::open(self.window, app, t!("Elige dónde extraer", "Choose where to extract"), t!("Extraer aquí", "Extract here"), &folder, move |folder| {
+                        thread::spawn(move || paths.iter().for_each(|path| tell(copier::unpack_to(path, &folder), t!("extraer", "extract"))));
+                    });
+                }
                 thread::spawn(move || {
-                    let tell = |done: Result<String, &'static str>, what| {
-                        app.send(match done {
-                            Ok(id) => Event::Did(Some(Undo { what, deed: Deed::Job(id) })),
-                            Err(problem) => Event::Opened { problem: Some(problem) },
-                        });
-                    };
                     if command == PACK {
                         tell(copier::pack(&paths, &folder), t!("comprimir", "compress"));
-                    } else if command == UNPACK_TO {
-                        paths.iter().for_each(|path| tell(copier::unpack_to(path, &folder), t!("extraer", "extract")));
                     } else {
                         paths.iter().for_each(|path| tell(copier::unpack(path), t!("extraer", "extract")));
                     }
@@ -2358,11 +2487,7 @@ impl Ui {
             }
             EJECT => {
                 if let [path] = self.chosen_paths().as_slice() {
-                    let (app, path) = (self.app, path.clone());
-                    thread::spawn(move || match mount::eject(&path) {
-                        Ok(()) => app.send(Event::Mounted { drive: None, note: tf!("Unidad {path} expulsada", "Drive {path} ejected", path = path) }),
-                        Err(problem) => app.send(Event::Opened { problem: Some(problem) }),
-                    });
+                    self.eject(path.clone());
                 }
             }
             MAKE_ISO => {
@@ -2399,6 +2524,13 @@ impl Ui {
                 });
             }
             EVERYWHERE => self.app.index_everything(),
+            NOW if self.notice.get() == Some(Notice::Locked) => {
+                if let Some((pane, path)) = self.close_offer() {
+                    self.say(t!("Windows te pide permiso para entrar en la carpeta", "Windows is asking for permission to open the folder"));
+                    self.app.unlock(pane, path);
+                }
+            }
+            LATER if self.notice.get() == Some(Notice::Locked) => drop(self.close_offer()),
             UPDATE | NOW => {
                 self.updating.set(true);
                 self.update_buttons();
@@ -2427,6 +2559,24 @@ impl Ui {
         }
     }
 
+    fn eject(&self, path: String) {
+        let app = self.app;
+        thread::spawn(move || match mount::eject(&path) {
+            Ok(()) => app.send(Event::Mounted { drive: None, note: tf!("Unidad {path} expulsada", "Drive {path} ejected", path = path) }),
+            Err(problem) => app.send(Event::Opened { problem: Some(problem) }),
+        });
+    }
+
+    /// Si las propiedades de lo elegido, o de la carpeta a la vista, son las de Rastro.
+    fn own_properties(&self) -> bool {
+        match self.chosen().as_slice() {
+            [] => self.now().folder().len() > 3 || disk::handles(self.now().folder()),
+            [one] if self.now() == Place::Computer => disk::handles(&one.path()),
+            [one] => one.dir,
+            _ => self.now() != Place::Computer,
+        }
+    }
+
     fn paste(&self, folder: String) {
         let sequence = unsafe { GetClipboardSequenceNumber() };
         let Some((paths, cut)) = shell::clipboard_files() else {
@@ -2446,6 +2596,12 @@ impl Ui {
 
     /// Copia o mueve a una carpeta, con el motor propio o con el de Windows.
     fn transfer(&self, folder: String, paths: Vec<String>, cut: bool, then: impl FnOnce() + Send + 'static) {
+        if guard::covers(&folder) {
+            return self.say(only_look());
+        }
+        if paths.iter().any(|p| guard::covers(p)) {
+            return self.fetch(folder, paths);
+        }
         let (app, window, fast) = (self.app, self.window as isize, settings::fast_copy());
         let what = if cut { t!("mover", "move") } else { t!("copiar", "copy") };
         let held = cut && self.release_for(&paths);
@@ -2468,6 +2624,24 @@ impl Ui {
                 }
                 Err(problem) => app.send(Event::Opened { problem: Some(problem) }),
             }
+        });
+    }
+
+    /// Copia lo que solo ve un administrador. El original no se toca, aunque se pidiera mover.
+    fn fetch(&self, folder: String, paths: Vec<String>) {
+        let (app, window) = (self.app, self.window as isize);
+        self.say(t!("Copiando…", "Copying…"));
+        undo::apart(move || {
+            let done = guard::fetch(window, &paths, &folder);
+            let (files, missed) = (thousands(done.files), thousands(done.missed));
+            let text = match () {
+                _ if done.full => tf!("El disco está lleno: se han copiado {files} archivos", "The disk is full: {files} files were copied", files = files),
+                _ if done.stopped => tf!("Copia parada: se han copiado {files} archivos", "Copy stopped: {files} files were copied", files = files),
+                _ if done.missed > 0 => tf!("Copiados {files} archivos. {missed} elementos no se dejaron leer o son enlaces", "{files} files copied. {missed} items couldn't be read or are links", files = files, missed = missed),
+                _ => tf!("Copiados {files} archivos", "{files} files copied", files = files),
+            };
+            let steps = done.made.into_iter().map(undo::Step::Remove).collect();
+            app.send(Event::Undone { text, again: Undo::of(t!("copiar", "copy"), steps) });
         });
     }
 
@@ -2689,7 +2863,8 @@ impl Ui {
             [one] => self.rows.borrow().get(*one).cloned(),
             _ => None,
         };
-        let wanted = row.as_ref().map(|r| (r.path(), r.modified, r.size)).or(Some((String::new(), None, None)));
+        // Lo que ocupa una carpeta llega más tarde: volver a leerla por eso la devolvería al principio.
+        let wanted = row.as_ref().map(|r| (r.path(), r.modified, r.size.filter(|_| !r.dir))).or(Some((String::new(), None, None)));
         if *self.viewed.borrow() == wanted {
             return;
         }
@@ -2771,6 +2946,10 @@ impl Ui {
     /// Doble clic, Intro y «Abrir»: una foto se ve en grande aquí. Con «Abrir con» sigue saliendo a otro programa.
     fn open_chosen(&self) {
         let rows = self.chosen();
+        // Otro programa no podría leerlo, ni otra ventana entrar.
+        if guard::covers(self.now().folder()) && !matches!(rows.as_slice(), [one] if one.dir) {
+            return self.say(t!("Para abrirlo, cópialo antes a otra carpeta", "To open it, copy it to another folder first"));
+        }
         if matches!(rows.as_slice(), [one] if !one.dir && crate::preview::is_picture(&one.extension())) {
             return self.show_large(true);
         }
@@ -2844,34 +3023,15 @@ impl Ui {
     unsafe fn context_menu(&self, from: HWND, at: LPARAM) {
         unsafe {
             let mut point = POINT { x: at as i16 as i32, y: (at >> 16) as i16 as i32 };
-            let shift = pressed(VK_SHIFT);
+            // Desde el teclado, Mayús es parte de la propia tecla: Mayús+F10.
+            let shift = at != -1 && pressed(VK_SHIFT);
             if from == self.tree {
                 let mut hit = TVHITTESTINFO { pt: point, ..zeroed() };
                 ScreenToClient(self.tree, &mut hit.pt);
                 SendMessageW(self.tree, TVM_HITTEST, 0, &mut hit as *mut _ as isize);
                 let path = self.nodes.borrow().iter().flatten().find(|n| n.item == hit.hItem && hit.hItem != 0).map(|n| n.path.clone());
                 let Some(path) = path.filter(|p| !p.is_empty()) else { return };
-                let mut extras = vec![(OPEN_TAB, t!("Abrir en otra pestaña", "Open in another tab")), (SIZES, t!("Ver qué ocupa espacio", "See what takes up space")), (TWINS, t!("Buscar duplicados", "Find duplicates"))];
-                extras.extend(self.pin_text(&path).map(|text| (PIN, text)));
-                let own: &[&str] = if disk::handles(&path) { &["open", "properties", OWN_VERB] } else { &["open", OWN_VERB] };
-                match shell::popup(self.window as isize, std::slice::from_ref(&path), point.x, point.y, shift, own, &extras) {
-                    Chosen::Verb(verb) if verb == "properties" => disk::open(self.window, self.app, &path),
-                    Chosen::Verb(_) => self.navigate(Place::of(&path), Move::New, None),
-                    Chosen::Extra(OPEN_TAB) => self.new_tab(Place::of(&path)),
-                    Chosen::Extra(SIZES) => self.navigate(Place::Sizes(path), Move::New, None),
-                    Chosen::Extra(PIN) => self.turn_pin(&path),
-                    // Una favorita que ya no existe también se tiene que poder quitar.
-                    Chosen::Missing if self.pinned(&path) == Some(true) => {
-                        let menu = CreatePopupMenu();
-                        AppendMenuW(menu, MF_STRING, PIN, tw!("Quitar de favoritos", "Remove from favorites"));
-                        if TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, self.window, null()) as usize == PIN {
-                            self.turn_pin(&path);
-                        }
-                        DestroyMenu(menu);
-                    }
-                    Chosen::Extra(_) => self.navigate(Place::Twins(path), Move::New, None),
-                    Chosen::Handled | Chosen::Missing => {}
-                }
+                self.tree_menu(point, path, shift);
                 return;
             }
             let rows = self.chosen();
@@ -2894,55 +3054,165 @@ impl Ui {
             if rows.is_empty() {
                 return self.background_menu(point);
             }
-            let paths: Vec<String> = rows.iter().map(Row::path).collect();
-            // El menú sobre el vídeo que se está viendo no lo para: eliminar y cambiar el nombre ya lo sueltan. Con Mayús, elimina Windows.
-            let same = matches!(paths.as_slice(), [one] if self.viewed.borrow().as_ref().is_some_and(|v| v.0 == *one));
-            if shift || !same || !self.preview.plays() {
-                self.release_for(&paths);
+            if guard::covers(self.now().folder()) {
+                return self.guarded_menu(point, matches!(rows.as_slice(), [one] if one.dir));
             }
-            let one_disk = matches!(paths.as_slice(), [one] if disk::handles(one));
-            let mine: &[&str] = if one_disk { &["open", "properties", OWN_VERB] } else if self.now() == Place::Computer { &["open", OWN_VERB] } else if shift { &["rename", "open", OWN_VERB] } else { &["rename", "open", "delete", OWN_VERB] };
-            let one_folder = matches!(rows.as_slice(), [one] if one.dir);
-            let one_image = matches!(rows.as_slice(), [one] if !one.dir && mount::is_mountable(&one.extension()));
-            let image_mounted = one_image && mount::is_mounted(&paths[0]);
-            let one_eject = self.now() == Place::Computer && matches!(rows.as_slice(), [one] if one.dir && mount::can_eject(&one.path()));
-            let pin = if one_folder { self.pin_text(&paths[0]) } else { None };
-            let extras: Vec<(usize, &str)> = [
-                (one_image && !image_mounted, MOUNT, t!("Montar", "Mount")),
-                (image_mounted, UNMOUNT, t!("Desmontar", "Unmount")),
-                (one_eject, EJECT, t!("Expulsar", "Eject")),
-                (self.allowed(UNPACK), UNPACK, t!("Extraer aquí", "Extract here")),
-                (self.allowed(UNPACK_TO), UNPACK_TO, t!("Extraer en…", "Extract to…")),
-                (self.allowed(PACK), PACK, t!("Comprimir en ZIP", "Compress to ZIP")),
-                (self.allowed(MAKE_ISO), MAKE_ISO, t!("Crear imagen ISO", "Create ISO image")),
-                (one_folder, OPEN_TAB, t!("Abrir en otra pestaña", "Open in another tab")),
-                (pin.is_some(), PIN, pin.unwrap_or_default()),
-                (one_folder, SIZES, t!("Ver qué ocupa espacio", "See what takes up space")),
-                (one_folder, TWINS, t!("Buscar duplicados", "Find duplicates")),
-                (self.allowed(PICK_COPIES), PICK_COPIES, t!("Elegir las copias", "Select the copies")),
-                (rows.len() > 1 && self.now() != Place::Computer, RENAME_MANY, t!("Cambiar nombre a varios…", "Rename several…")),
-                (self.allowed(COPY_ACROSS), COPY_ACROSS, t!("Copiar al otro lado", "Copy to the other side")),
-                (self.allowed(MOVE_ACROSS), MOVE_ACROSS, t!("Mover al otro lado", "Move to the other side")),
-            ]
-            .into_iter()
-            .filter(|e| e.0)
-            .map(|e| (e.1, e.2))
-            .collect();
-            match shell::popup(self.window as isize, &paths, point.x, point.y, shift, mine, &extras) {
-                Chosen::Extra(command) => self.command(command),
-                Chosen::Verb(verb) if verb == "rename" && rows.len() > 1 => self.rename_many(),
-                Chosen::Verb(verb) if verb == "rename" => self.start_rename(),
-                Chosen::Verb(verb) if verb == "delete" => self.command(DELETE),
-                Chosen::Verb(verb) if verb == "properties" => self.command(PROPERTIES),
-                Chosen::Verb(_) => self.open_chosen(),
-                Chosen::Handled | Chosen::Missing => self.search_again(),
-            }
+            self.list_menu(point, rows, shift);
         }
+    }
+
+    /// El menú de lo elegido. Sale al momento: no espera a lo que añaden otros programas, que queda en «Más opciones».
+    fn list_menu(&self, at: POINT, rows: Vec<Row>, shift: bool) {
+        let computer = self.now() == Place::Computer;
+        let one = if let [one] = rows.as_slice() { Some((one, one.path(), one.extension())) } else { None };
+        let folder = one.as_ref().filter(|o| o.0.dir).map(|o| o.1.as_str());
+        let file = one.as_ref().filter(|o| !o.0.dir).map(|o| (o.1.as_str(), o.2.as_str()));
+        let image = file.filter(|f| mount::is_mountable(f.1)).map(|f| f.0);
+        let mounted = image.is_some_and(mount::is_mounted);
+        let pin = folder.and_then(|f| self.pin_text(f));
+        let entries = tidy(&[
+            (true, OPEN, t!("Abrir\tEntrar", "Open\tEnter")),
+            (file.is_some(), OPEN_WITH, t!("Abrir con", "Open with")),
+            (file.is_some_and(|f| matches!(f.1, "exe" | "bat" | "cmd")), AS_ADMIN, t!("Ejecutar como administrador", "Run as administrator")),
+            (folder.is_some(), OPEN_TAB, t!("Abrir en otra pestaña", "Open in another tab")),
+            (true, 0, ""),
+            (image.is_some() && !mounted, MOUNT, t!("Montar", "Mount")),
+            (mounted, UNMOUNT, t!("Desmontar", "Unmount")),
+            (computer && folder.is_some_and(mount::can_eject), EJECT, t!("Expulsar", "Eject")),
+            (computer && folder.is_some_and(is_system), CLEAN, t!("Limpiar el disco…", "Clean up the disk…")),
+            (computer && folder.is_some_and(is_system), PROGRAMS, t!("Desinstalar programas…", "Uninstall programs…")),
+            (self.allowed(UNPACK), UNPACK, t!("Extraer aquí", "Extract here")),
+            (self.allowed(UNPACK_TO), UNPACK_TO, t!("Extraer en…", "Extract to…")),
+            (true, 0, ""),
+            (!computer, CUT, t!("Cortar\tCtrl+X", "Cut\tCtrl+X")),
+            (!computer, COPY, t!("Copiar\tCtrl+C", "Copy\tCtrl+C")),
+            (folder.is_some() && can_paste(), PASTE_INTO, t!("Pegar dentro", "Paste into it")),
+            (true, COPY_PATH, t!("Copiar la ruta\tCtrl+Mayús+C", "Copy path\tCtrl+Shift+C")),
+            (self.allowed(COPY_ACROSS), COPY_ACROSS, t!("Copiar al otro lado", "Copy to the other side")),
+            (self.allowed(MOVE_ACROSS), MOVE_ACROSS, t!("Mover al otro lado", "Move to the other side")),
+            (true, 0, ""),
+            (!computer, RENAME, t!("Cambiar nombre\tF2", "Rename\tF2")),
+            (!computer, DELETE, t!("Eliminar\tSupr", "Delete\tDel")),
+            (true, 0, ""),
+            (self.allowed(PACK), PACK, t!("Comprimir en ZIP", "Compress to ZIP")),
+            (self.allowed(MAKE_ISO), MAKE_ISO, t!("Crear imagen ISO", "Create ISO image")),
+            (folder.is_some(), SIZES, t!("Ver qué ocupa espacio", "See what takes up space")),
+            (folder.is_some(), TWINS, t!("Buscar duplicados", "Find duplicates")),
+            (self.allowed(PICK_COPIES), PICK_COPIES, t!("Elegir las copias", "Select the copies")),
+            (pin.is_some(), PIN, pin.unwrap_or_default()),
+            (true, 0, ""),
+            (true, PROPERTIES, t!("Propiedades\tAlt+Entrar", "Properties\tAlt+Enter")),
+            (true, MORE, t!("Más opciones de Windows…\tMayús+clic derecho", "More Windows options…\tShift+right-click")),
+        ]);
+        if shift {
+            // Lo que ya trae el de Windows no se repite.
+            let ours = |id| !matches!(id, 0 | OPEN | OPEN_WITH | AS_ADMIN | CUT | COPY | PASTE_INTO | COPY_PATH | RENAME | DELETE | PROPERTIES | MORE);
+            let extras: Vec<(usize, &str)> = entries.into_iter().filter(|e| ours(e.0)).collect();
+            return self.windows_menu(at, &rows, true, &extras);
+        }
+        match self.pick_from(at, &entries, file.map(|f| f.0), &|_| true) {
+            0 => {}
+            MORE => self.windows_menu(at, &rows, false, &[]),
+            PASTE_INTO => self.paste(folder.unwrap_or_default().to_owned()),
+            AS_ADMIN => {
+                let path = file.unwrap_or_default().0.to_owned();
+                // Windows pide permiso: la ventana no espera.
+                thread::spawn(move || {
+                    let folder = Path::new(&path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+                    unsafe { ShellExecuteW(null_mut(), w!("runas"), wide(&path).as_ptr(), null(), wide(&folder).as_ptr(), SW_SHOWNORMAL) };
+                });
+            }
+            id if id >= shell::APPS => {
+                if !shell::open_with(self.window as isize, id, file.unwrap_or_default().0) {
+                    self.say(t!("Windows no pudo abrirlo", "Windows couldn't open it"));
+                }
+            }
+            command => self.command(command),
+        }
+    }
+
+    fn tree_menu(&self, at: POINT, path: String, shift: bool) {
+        // Un disco de red o un CD no se miden: las suyas son las de Windows.
+        let measured = path.len() > 3 || disk::handles(&path);
+        let (pin, looks) = (self.pin_text(&path), guard::covers(&path));
+        let entries = tidy(&[
+            (true, OPEN, t!("Abrir", "Open")),
+            (true, OPEN_TAB, t!("Abrir en otra pestaña", "Open in another tab")),
+            (true, 0, ""),
+            (path.len() == 3 && mount::can_eject(&path), EJECT, t!("Expulsar", "Eject")),
+            (!looks && can_paste(), PASTE_INTO, t!("Pegar dentro", "Paste into it")),
+            (true, COPY_PATH, t!("Copiar la ruta", "Copy path")),
+            (true, 0, ""),
+            (!looks, SIZES, t!("Ver qué ocupa espacio", "See what takes up space")),
+            (!looks, TWINS, t!("Buscar duplicados", "Find duplicates")),
+            // Una favorita que ya no existe también se tiene que poder quitar.
+            (pin.is_some(), PIN, pin.unwrap_or_default()),
+            (true, 0, ""),
+            (!looks, PROPERTIES, t!("Propiedades", "Properties")),
+            (!looks, MORE, t!("Más opciones de Windows…\tMayús+clic derecho", "More Windows options…\tShift+right-click")),
+        ]);
+        let mut chosen = if shift && !looks { MORE } else { self.pick_from(at, &entries, None, &|_| true) };
+        if chosen == MORE {
+            let extras: Vec<(usize, &str)> = if shift { entries.into_iter().filter(|e| matches!(e.0, OPEN_TAB | SIZES | TWINS | PIN)).collect() } else { vec![] };
+            let own: &[&str] = if measured { &["open", "properties", OWN_VERB] } else { &["open", OWN_VERB] };
+            chosen = match shell::popup(self.window as isize, std::slice::from_ref(&path), at.x, at.y, shift, own, &extras) {
+                Chosen::Verb(verb) if verb == "properties" => PROPERTIES,
+                Chosen::Verb(_) => OPEN,
+                Chosen::Extra(id) => id,
+                Chosen::Handled => 0,
+                Chosen::Missing => return self.say(t!("Esa carpeta ya no está ahí", "That folder is no longer there")),
+            };
+        }
+        match chosen {
+            OPEN => self.navigate(Place::of(&path), Move::New, None),
+            OPEN_TAB => self.new_tab(Place::of(&path)),
+            EJECT => self.eject(path),
+            PASTE_INTO => self.paste(path),
+            COPY_PATH => drop(shell::offer(&[path], true)),
+            SIZES => self.navigate(Place::Sizes(path), Move::New, None),
+            TWINS => self.navigate(Place::Twins(path), Move::New, None),
+            PIN => self.turn_pin(&path),
+            PROPERTIES if measured => disk::open(self.window, self.app, &[path]),
+            PROPERTIES => drop(shell::verb(self.window as isize, &[path], "properties", false)),
+            _ => {}
+        }
+    }
+
+    /// El menú completo de Windows. Tarda lo que tarden los programas que se añaden a él.
+    fn windows_menu(&self, at: POINT, rows: &[Row], shift: bool, extras: &[(usize, &str)]) {
+        let paths: Vec<String> = rows.iter().map(Row::path).collect();
+        // El menú sobre el vídeo que se está viendo no lo para: eliminar y cambiar el nombre ya lo sueltan. Con Mayús, elimina Windows.
+        let same = matches!(paths.as_slice(), [one] if self.viewed.borrow().as_ref().is_some_and(|v| v.0 == *one));
+        if shift || !same || !self.preview.plays() {
+            self.release_for(&paths);
+        }
+        let computer = self.now() == Place::Computer;
+        let mine: Vec<&str> = [("open", true), (OWN_VERB, true), ("rename", !computer), ("delete", !computer && !shift), ("properties", self.own_properties())].into_iter().filter(|v| v.1).map(|v| v.0).collect();
+        match shell::popup(self.window as isize, &paths, at.x, at.y, shift, &mine, extras) {
+            Chosen::Extra(command) => self.command(command),
+            Chosen::Verb(verb) if verb == "rename" => self.command(RENAME),
+            Chosen::Verb(verb) if verb == "delete" => self.command(DELETE),
+            Chosen::Verb(verb) if verb == "properties" => self.command(PROPERTIES),
+            Chosen::Verb(_) => self.open_chosen(),
+            Chosen::Handled | Chosen::Missing => self.search_again(),
+        }
+    }
+
+    /// Windows no puede preparar su menú de algo que no ve: sale uno con lo que sí se puede.
+    unsafe fn guarded_menu(&self, at: POINT, folder: bool) {
+        let entries = [
+            (folder, OPEN, t!("Abrir", "Open")),
+            (folder, OPEN_TAB, t!("Abrir en otra pestaña", "Open in another tab")),
+            (true, COPY, t!("Copiar\tCtrl+C", "Copy\tCtrl+C")),
+            (self.allowed(COPY_ACROSS), COPY_ACROSS, t!("Copiar al otro lado", "Copy to the other side")),
+            (true, COPY_PATH, t!("Copiar la ruta\tCtrl+Mayús+C", "Copy path\tCtrl+Shift+C")),
+        ];
+        let entries: Vec<(usize, &str)> = entries.into_iter().filter(|e| e.0).map(|e| (e.1, e.2)).collect();
+        unsafe { self.own_menu(at, &entries) };
     }
 
     unsafe fn background_menu(&self, at: POINT) {
         unsafe {
-            let menu = CreatePopupMenu();
             let undo = self.undo.borrow().last().map_or(t!("Deshacer\tCtrl+Z", "Undo\tCtrl+Z").into(), |u| tf!("Deshacer {what}\tCtrl+Z", "Undo {what}\tCtrl+Z", what = u.what));
             let entries = [
                 (NEW_FOLDER, t!("Nueva carpeta\tCtrl+Mayús+N", "New folder\tCtrl+Shift+N")),
@@ -2956,18 +3226,38 @@ impl Ui {
                 (TWINS, t!("Buscar duplicados", "Find duplicates")),
                 (0, ""),
                 (EMPTY_BIN, t!("Vaciar la papelera…", "Empty Recycle Bin…")),
+                (CLEAN, t!("Limpiar el disco…", "Clean up the disk…")),
+                (PROGRAMS, t!("Desinstalar programas…", "Uninstall programs…")),
                 (0, ""),
                 (PROPERTIES, t!("Propiedades\tAlt+Entrar", "Properties\tAlt+Enter")),
                 (0, ""),
                 (SETTINGS, t!("Ajustes de Rastro\tCtrl+,", "Rastro settings\tCtrl+,")),
             ];
-            for (id, text) in entries {
-                let grey = if id == 0 || self.allowed(id) { 0 } else { MF_GRAYED };
-                AppendMenuW(menu, if id == 0 { MF_SEPARATOR } else { MF_STRING | grey }, id, wide(text).as_ptr());
+            self.own_menu(at, &entries);
+        }
+    }
+
+    unsafe fn own_menu(&self, at: POINT, entries: &[(usize, &str)]) {
+        let command = self.pick_from(at, entries, None, &|id| self.allowed(id));
+        self.command(command);
+    }
+
+    /// Enseña un menú y devuelve lo elegido, o 0. `file`: de qué archivo es «Abrir con».
+    fn pick_from(&self, at: POINT, entries: &[(usize, &str)], file: Option<&str>, on: &dyn Fn(usize) -> bool) -> usize {
+        unsafe {
+            let menu = CreatePopupMenu();
+            for &(id, text) in entries {
+                let (how, id) = match id {
+                    0 => (MF_SEPARATOR, 0),
+                    // Se llena al abrirlo, que es cuando hace falta.
+                    OPEN_WITH => (MF_POPUP, shell::apps_menu(file.unwrap_or_default()) as usize),
+                    id => (MF_STRING | if on(id) { 0 } else { MF_GRAYED }, id),
+                };
+                AppendMenuW(menu, how, id, wide(text).as_ptr());
             }
-            let command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, 0, self.window, null()) as usize;
+            let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, 0, self.window, null()) as usize;
             DestroyMenu(menu);
-            self.command(command);
+            chosen
         }
     }
 
@@ -3417,7 +3707,7 @@ impl Ui {
                 }
                 LVN_BEGINLABELEDITW => {
                     let item = &(*(header as *const NMLVDISPINFOW)).item;
-                    let row = self.rows.borrow().get(item.iItem as usize).filter(|r| !r.folder.is_empty()).cloned();
+                    let row = self.rows.borrow().get(item.iItem as usize).filter(|r| !r.folder.is_empty() && !guard::covers(&r.folder)).cloned();
                     let refused = row.is_none();
                     *self.renaming.borrow_mut() = row;
                     PostMessageW(self.window, WM_STEM, 0, 0);
@@ -3436,6 +3726,8 @@ impl Ui {
                     PostMessageW(self.window, WM_TASK, 0, 0);
                 }
                 LVN_BEGINDRAG if self.sweep_takes_drag() => {}
+                // Quien lo recibiera no podría leerlo.
+                LVN_BEGINDRAG if guard::covers(self.now().folder()) => self.say(t!("Aquí no se puede arrastrar: usa Copiar y Pegar", "You can't drag from here: use Copy and Paste")),
                 LVN_BEGINDRAG => {
                     let paths = self.chosen_paths();
                     if self.now() != Place::Computer && !paths.is_empty() {
@@ -3957,12 +4249,12 @@ pub fn drop_folder(pane: usize, x: i32, y: i32, keys: u32) -> Option<String> {
         unsafe { InvalidateRect(list, null(), 0) };
     }
     if let Some(row) = row {
-        return ui.panes[pane].rows.borrow().get(row).map(Row::path);
+        return ui.panes[pane].rows.borrow().get(row).map(Row::path).filter(|path| !guard::covers(path));
     }
     let Place::Folder(folder) = ui.panes[pane].history.borrow().now.clone() else { return None };
     // Soltar donde ya estaba no hace nada, salvo que se pida una copia con Control.
     let same = ui.drag_from.borrow().as_ref().is_some_and(|from| from.eq_ignore_ascii_case(&folder));
-    (!same || pressed(VK_CONTROL)).then_some(folder)
+    ((!same || pressed(VK_CONTROL)) && !guard::covers(&folder)).then_some(folder)
 }
 
 /// Lo arrastrado ya no está encima.
@@ -4004,6 +4296,14 @@ pub fn use_panel(on: bool) {
 pub fn show_sizes(folder: String) {
     if let Some(ui) = ui() {
         ui.navigate(Place::Sizes(folder), Move::New, None);
+    }
+}
+
+/// Enseña un archivo en su carpeta, elegido.
+pub fn reveal(path: String) {
+    if let Some(ui) = ui() {
+        let above = Path::new(&path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        ui.navigate(Place::of(&above), Move::New, Some(path));
     }
 }
 
@@ -4066,7 +4366,7 @@ fn warm_icons() {
     }
 }
 
-fn desktop_icon() -> Option<i32> {
+pub fn desktop_icon() -> Option<i32> {
     unsafe {
         let mut id = null_mut();
         if SHGetKnownFolderIDList(&FOLDERID_Desktop, 0, null_mut(), &mut id) < 0 {
@@ -4113,6 +4413,14 @@ mod tests {
         assert_eq!(read_session(&write_session(&visits, 1)), (visits, 1));
         assert_eq!(read_session("basura\n1|0|9|a|b\n1|2"), (vec![visit("a", "b", false, 0)], 0));
         assert!(read_session("").0.is_empty());
+    }
+
+    #[test]
+    fn menus_have_no_loose_lines() {
+        let line = (true, 0, "");
+        let left = tidy(&[line, (false, 1, "a"), line, (true, 2, "b"), line, (false, 3, "c"), line, (true, 4, "d"), line]);
+        assert_eq!(left, [(2, "b"), (0, ""), (4, "d")]);
+        assert!(tidy(&[line, line]).is_empty());
     }
 
     #[test]

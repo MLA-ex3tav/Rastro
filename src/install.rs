@@ -186,17 +186,20 @@ fn set_menu_for(exe: &Path, on: bool) -> io::Result<()> {
 }
 
 /// Lo que hace que Windows abra carpetas, discos y Win+E con Rastro. Las órdenes van antes que quien las usa.
-fn takeover(exe: &Path) -> [(&'static str, &'static str, String); 6] {
+fn takeover(exe: &Path) -> [(&'static str, &'static str, String); 9] {
     const WIN_E: &str = r"CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow\command";
     let open = format!("\"{}\" \"%1\"", exe.display());
     [
         (r"Directory\shell\open\command", "", open.clone()),
-        (r"Drive\shell\open\command", "", open),
+        (r"Drive\shell\open\command", "", open.clone()),
         (r"Directory\shell", "", "open".into()),
         (r"Drive\shell", "", "open".into()),
         (WIN_E, "", format!("\"{}\"", exe.display())),
         // Vacío: tapa el de Windows, que manda más que la orden.
         (WIN_E, "DelegateExecute", String::new()),
+        (r"Folder\shell\open\command", "", open),
+        (r"Folder\shell\open\command", "DelegateExecute", String::new()),
+        (r"Folder\shell", "", "open".into()),
     ]
 }
 
@@ -604,7 +607,7 @@ mod tests {
         assert_eq!(all(), start);
         assert_eq!(read_text(&at(r"Drive\shell\Otro"), "").as_deref(), Some("Otro"));
         // No quedan claves nuestras vacías: borrarlas daría «no existe».
-        for key in [r"CLSID", r"Drive\shell\open"] {
+        for key in [r"CLSID", r"Drive\shell\open", r"Folder\shell\open"] {
             assert_eq!(unsafe { SHDeleteEmptyKeyW(HKEY_CURRENT_USER, wide(&at(key)).as_ptr()) }, 2, "{key}");
         }
         // Lo que otro programa cambie después se respeta.

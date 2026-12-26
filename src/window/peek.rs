@@ -23,7 +23,9 @@ impl Ui {
     }
 
     fn worth_seeing(&self) -> bool {
-        matches!(self.selected().as_slice(), [one] if self.rows.borrow().get(*one).is_some_and(|r| !r.dir && preview::viewable(&r.extension())))
+        // La carpeta de la que se acaba de salir queda elegida sola: subir no abre el panel.
+        let chosen = |r: &Row| if r.dir { r.label.is_empty() && self.arrived.borrow().as_ref() != Some(&r.path()) } else { preview::viewable(&r.extension()) };
+        matches!(self.selected().as_slice(), [one] if self.rows.borrow().get(*one).is_some_and(chosen))
     }
 
     fn may_peek(&self) -> bool {
@@ -32,6 +34,10 @@ impl Ui {
 
     /// Lo elegido ha cambiado: el que salió solo se recoge, o se prepara para salir.
     pub fn peek(&self) {
+        let left = matches!(self.selected().as_slice(), [one] if self.rows.borrow().get(*one).is_some_and(|r| self.arrived.borrow().as_ref() != Some(&r.path())));
+        if left {
+            self.arrived.take();
+        }
         let opened = self.auto.borrow().clone();
         if let Some(place) = opened {
             // Con algo puesto, el panel sigue al ir a otra carpeta; al elegir allí un archivo, pasa a ser de esa.

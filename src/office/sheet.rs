@@ -548,21 +548,6 @@ pub fn table(text: &str, title: &str) -> Option<Document> {
     Some(simple(title, rows, cut, "", 0))
 }
 
-/// Lo que hay dentro de un ZIP, sin descomprimir nada.
-pub fn listing(path: &str) -> Option<Document> {
-    let mut package = Package::open(path)?;
-    let count = package.zip.len();
-    let mut rows = vec![vec![t!("Nombre", "Name").to_owned(), t!("Tamaño", "Size").into(), t!("Comprimido", "Compressed").into(), t!("Fecha", "Date").into()]];
-    for at in 0..count.min(ROWS - 1) {
-        let Ok(file) = package.zip.by_index_raw(at) else { continue };
-        let sizes = if file.is_dir() { [String::new(), String::new()] } else { [file.size(), file.compressed_size()].map(style::short_size) };
-        let when = file.last_modified().map(|d| format!("{:02}/{:02}/{} {}:{:02}", d.day(), d.month(), d.year(), d.hour(), d.minute())).unwrap_or_default();
-        let [size, packed] = sizes;
-        rows.push(vec![file.name().map(|n| n.into_owned()).unwrap_or_default(), size, packed, when]);
-    }
-    Some(contents(rows, count, false))
-}
-
 /// La lista de lo que hay en un archivo comprimido. La primera fila son los títulos.
 pub fn contents(mut rows: Vec<Vec<String>>, count: usize, cut: bool) -> Document {
     rows.truncate(ROWS);

@@ -50,7 +50,7 @@ const BINS: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucke
 /// Segundos entre 1601, donde empiezan las fechas de Windows, y 1970.
 const EPOCH: u64 = 11_644_473_600;
 /// Lo que se haga antes de esto no necesita ventana.
-const PATIENCE: Duration = Duration::from_millis(700);
+pub const PATIENCE: Duration = Duration::from_millis(700);
 
 /// `CLSID_ProgressDialog`.
 const DIALOG: GUID = GUID::from_u128(0xF8383852_FCD3_11D1_A6B9_006097DF5BD4);
@@ -316,13 +316,27 @@ impl Wipe {
 }
 
 /// La ventana de avance de Windows, solo si tarda.
-fn show(window: isize) -> Option<IProgressDialog> {
+pub fn show(window: isize, title: &str) -> Option<IProgressDialog> {
     unsafe {
         let dialog: IProgressDialog = CoCreateInstance(&DIALOG, None, CLSCTX_ALL).ok()?;
-        dialog.SetTitle(&HSTRING::from(t!("Eliminando", "Deleting"))).ok()?;
+        dialog.SetTitle(&HSTRING::from(title)).ok()?;
         dialog.StartProgressDialog(Some(HWND(window as _)), None, PROGDLG_NORMAL | PROGDLG_AUTOTIME, None).ok()?;
         Some(dialog)
     }
+}
+
+/// Pone por dónde va. Devuelve `false` si la persona lo ha cancelado.
+pub fn progress(dialog: &IProgressDialog, count: &str, now: &str, done: u64, all: u64) -> bool {
+    unsafe {
+        let _ = dialog.SetLine(1, &HSTRING::from(count), false, None);
+        let _ = dialog.SetLine(2, &HSTRING::from(now), true, None);
+        let _ = dialog.SetProgress64(done, all.max(1));
+        !dialog.HasUserCancelled().as_bool()
+    }
+}
+
+pub fn hide(dialog: &IProgressDialog) {
+    let _ = unsafe { dialog.StopProgressDialog() };
 }
 
 /// Borra para siempre. Quien llama ya ha preguntado. Devuelve lo que no se dejó, o nada si la persona lo paró.
@@ -343,21 +357,17 @@ pub fn wipe(window: isize, paths: &[PathBuf]) -> Option<Vec<PathBuf>> {
         let (start, mut dialog, mut tried) = (Instant::now(), None, false);
         while matches!(over_rx.recv_timeout(Duration::from_millis(100)), Err(mpsc::RecvTimeoutError::Timeout)) {
             if !tried && start.elapsed() > PATIENCE {
-                (dialog, tried) = (show(window), true);
+                (dialog, tried) = (show(window, t!("Eliminando", "Deleting")), true);
             }
             let Some(dialog) = &dialog else { continue };
             let (done, all) = (work.done.load(Relaxed), work.all.load(Relaxed));
-            unsafe {
-                if dialog.HasUserCancelled().as_bool() {
-                    work.stop.store(true, Relaxed);
-                }
-                let _ = dialog.SetLine(1, &HSTRING::from(tf!("{done} de {all} elementos", "{done} of {all} items", done = thousands(done), all = thousands(all))), false, None);
-                let _ = dialog.SetLine(2, &HSTRING::from(work.now.lock().unwrap().as_str()), true, None);
-                let _ = dialog.SetProgress64(done as u64, all.max(1) as u64);
+            let count = tf!("{done} de {all} elementos", "{done} of {all} items", done = thousands(done), all = thousands(all));
+            if !progress(dialog, &count, &work.now.lock().unwrap(), done as u64, all as u64) {
+                work.stop.store(true, Relaxed);
             }
         }
         if let Some(dialog) = dialog {
-            let _ = unsafe { dialog.StopProgressDialog() };
+            hide(&dialog);
         }
         hand.join().unwrap()
     });

@@ -14,7 +14,7 @@ use std::{
 use rayon::prelude::*;
 use windows_sys::Win32::{
     Foundation::{ERROR_CANCELLED, ERROR_PIPE_CONNECTED, GetLastError, INVALID_HANDLE_VALUE, WAIT_TIMEOUT},
-    Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND},
+    Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, PIPE_ACCESS_INBOUND},
     System::{
         Pipes::{
             ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_NOWAIT, PIPE_REJECT_REMOTE_CLIENTS, PIPE_WAIT,
@@ -40,6 +40,11 @@ fn wide(text: &str) -> Vec<u16> {
 
 /// Arranca el lector elevado. Devuelve `None` si la persona rechaza el permiso.
 pub fn launch_reader() -> io::Result<Option<File>> {
+    launch(false, |name| format!("--indexer {name}"))
+}
+
+/// Una tubería con un nombre que nadie puede adivinar.
+pub fn door(both: bool) -> io::Result<(String, File)> {
     let mut random = [0u8; 16];
     random[..8].copy_from_slice(&std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 1).to_le_bytes());
     random[8..].copy_from_slice(&std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 2).to_le_bytes());
@@ -47,7 +52,7 @@ pub fn launch_reader() -> io::Result<Option<File>> {
     let pipe = unsafe {
         CreateNamedPipeW(
             wide(&name).as_ptr(),
-            PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            if both { PIPE_ACCESS_DUPLEX } else { PIPE_ACCESS_INBOUND } | FILE_FLAG_FIRST_PIPE_INSTANCE,
             PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
             1,
             0,
@@ -59,10 +64,20 @@ pub fn launch_reader() -> io::Result<Option<File>> {
     if pipe == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
     }
-    let pipe = unsafe { File::from_raw_handle(pipe) };
+    Ok((name, unsafe { File::from_raw_handle(pipe) }))
+}
 
+/// Ya hay alguien al otro lado: desde ahora se espera a lo que diga.
+pub fn wait_for_data(pipe: &File) -> io::Result<()> {
+    let mode = PIPE_WAIT;
+    if unsafe { SetNamedPipeHandleState(pipe.as_raw_handle(), &mode, null(), null()) } == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// Arranca este mismo programa elevado, unido por una tubería. `both`: también se le puede preguntar.
+pub fn launch(both: bool, parameters: impl FnOnce(&str) -> String) -> io::Result<Option<File>> {
+    let (name, pipe) = door(both)?;
     let exe = std::env::current_exe()?;
-    let (verb, file, args) = (wide("runas"), wide(&exe.to_string_lossy()), wide(&format!("--indexer {name}")));
+    let (verb, file, args) = (wide("runas"), wide(&exe.to_string_lossy()), wide(&parameters(&name)));
     let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
     info.fMask = SEE_MASK_NOCLOSEPROCESS;
@@ -83,16 +98,14 @@ pub fn launch_reader() -> io::Result<Option<File>> {
         }
         thread::sleep(Duration::from_millis(20));
     }
-    let (mut client, mode) = (0, PIPE_WAIT);
+    let mut client = 0;
     let trusted = unsafe {
         GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut client) != 0 && client == GetProcessId(process.as_raw_handle())
     };
     if !trusted {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    if unsafe { SetNamedPipeHandleState(pipe.as_raw_handle(), &mode, null(), null()) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
+    wait_for_data(&pipe)?;
     Ok(Some(pipe))
 }
 

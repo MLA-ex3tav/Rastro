@@ -561,6 +561,41 @@ fn extract_zip_500() {
     emit("extract_zip_500", "Extraer ZIP (500 archivos)", "io", samples, "500 archivos");
 }
 
+/// Extrae el comprimido que se le diga, para compararse con otros programas:
+/// `RASTRO_BENCH=C:\\cosas.7z cargo test --release extract_any -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn extract_any() {
+    let Some(source) = std::env::var("RASTRO_BENCH").ok().filter(|p| Path::new(p).is_file()) else { return };
+    let tmp = TempDir::new("unpack-any");
+    let jobs = tmp.join("jobs");
+    fs::create_dir_all(&jobs).unwrap();
+    let mut samples = Vec::new();
+    for run in 0..4 {
+        let out = tmp.join(&format!("out_{run}"));
+        fs::create_dir_all(&out).unwrap();
+        let start = Instant::now();
+        run_job(Order::unpack_to(&source, &out.to_string_lossy()).unwrap(), &jobs);
+        samples.push(start.elapsed().as_secs_f64() * 1000.0);
+        let files = files_in(&out);
+        println!("{} archivos, {} bytes", files.len(), files.iter().map(|f| f.metadata().unwrap().len()).sum::<u64>());
+        // `RASTRO_SAME`: la carpeta de la que salió, para comprobar que es lo mismo.
+        if let (0, Some(same)) = (run, std::env::var_os("RASTRO_SAME")) {
+            let root = fs::read_dir(&out).unwrap().next().unwrap().unwrap().path();
+            assert_eq!(files.len(), files_in(Path::new(&same)).len());
+            for file in &files {
+                let from = Path::new(&same).join(file.strip_prefix(&root).unwrap());
+                assert!(fs::read(file).unwrap() == fs::read(&from).unwrap(), "{file:?}");
+                let time = |p: &Path| p.metadata().unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+                assert_eq!(time(file), time(&from), "{file:?}");
+            }
+            println!("todo igual");
+        }
+        fs::remove_dir_all(&out).unwrap();
+    }
+    emit("extract_any", "Extraer un comprimido", "io", samples, &source);
+}
+
 #[test]
 #[ignore]
 fn measure_sizes_1000() {

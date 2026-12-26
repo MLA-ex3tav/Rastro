@@ -26,6 +26,7 @@ use crate::{
     feed,
     filter::Filter,
     folder::{self, Move, Place, Row, wide},
+    guard,
     index::{Group, Index},
     measure,
     picture::{self, Picture},
@@ -86,6 +87,10 @@ pub enum Event {
     Did(Option<Undo>),
     /// Se ha deshecho, y si hay que poder volver a intentarlo.
     Undone { text: String, again: Option<Undo> },
+    /// Donde no dejan entrar es un enlace antiguo: esta es la carpeta de verdad.
+    Elsewhere { turn: u64, step: Move, to: String },
+    /// Respuesta a entrar como administrador; `false` si se ha dicho que no.
+    Unlocked { pane: usize, path: String, opened: io::Result<bool> },
     /// Se montó una imagen de disco y apareció esa unidad (o `None` si solo hay que refrescar).
     Mounted { drive: Option<String>, note: String },
 }
@@ -221,6 +226,11 @@ impl App {
                 });
             };
             let mut rows = folder::take_ahead(path).unwrap_or_else(|| folder::read(path, folder::shows_hidden()));
+            if rows.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
+                && let Some(to) = guard::leads_to(path)
+            {
+                return self.send(Event::Elsewhere { turn, step, to });
+            }
             if let Ok(list) = &mut rows {
                 let known = self.known.lock().unwrap();
                 for row in list.iter_mut().filter(|r| r.dir && r.size.is_none()) {
@@ -233,6 +243,14 @@ impl App {
             }
             let total = rows.as_ref().map_or(0, Vec::len);
             self.send(Event::Listed { turn, listing: Listing { place, step, choose, rows, total } });
+        });
+    }
+
+    /// Pide entrar en una carpeta como administrador.
+    pub fn unlock(&'static self, pane: usize, path: String) {
+        thread::spawn(move || {
+            let opened = guard::unlock(&path);
+            self.send(Event::Unlocked { pane, path, opened });
         });
     }
 

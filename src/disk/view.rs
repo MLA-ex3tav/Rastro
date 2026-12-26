@@ -1,9 +1,10 @@
-//! La ventana de propiedades de un disco: lo que dice Windows a la izquierda y qué lo llena a la derecha.
+//! La ventana de propiedades de un disco, una carpeta o varias cosas: los datos a la izquierda y qué pesa más a la derecha.
 
 use std::{
     cell::{Cell, RefCell},
     ffi::c_void,
     mem::{size_of, zeroed},
+    os::windows::fs::MetadataExt,
     ptr::{null, null_mut},
     rc::Rc,
     sync::{Arc, atomic::Ordering::Relaxed},
@@ -21,7 +22,7 @@ use windows_sys::{
     w,
 };
 
-use super::{Kind, Part, Usage, before};
+use super::{FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_HIDDEN, Kind, Part, Usage, before, handles, load::Load};
 use crate::{
     app::App,
     folder::wide,
@@ -57,11 +58,56 @@ struct Fonts {
     drive: HFONT,
 }
 
+/// De qué son las propiedades.
+enum Subject {
+    Disk(Arc<Usage>),
+    Load(Arc<Load>),
+}
+
+impl Subject {
+    fn paths(&self) -> &[String] {
+        match self {
+            Subject::Disk(usage) => std::slice::from_ref(&usage.root),
+            Subject::Load(load) => &load.paths,
+        }
+    }
+
+    fn stop(&self) {
+        match self {
+            Subject::Disk(usage) => &usage.stop,
+            Subject::Load(load) => &load.stop,
+        }
+        .store(true, Relaxed);
+    }
+
+    fn took(&self) -> Option<std::time::Duration> {
+        match self {
+            Subject::Disk(usage) => usage.done.get().copied(),
+            Subject::Load(load) => load.done.get().copied(),
+        }
+    }
+
+    fn files(&self) -> usize {
+        match self {
+            Subject::Disk(usage) => usage.files.load(Relaxed),
+            Subject::Load(load) => load.files.load(Relaxed),
+        }
+    }
+
+    /// Lo que llenaría la barra entera.
+    fn whole(&self) -> u64 {
+        match self {
+            Subject::Disk(usage) => usage.facts.get().map_or(0, |f| f.used()),
+            Subject::Load(load) => load.size(),
+        }
+    }
+}
+
 struct View {
     window: HWND,
     name: HWND,
     buttons: [HWND; 2],
-    usage: Arc<Usage>,
+    subject: Subject,
     before: Vec<Part>,
     parts: RefCell<Vec<Part>>,
     /// El nombre que tiene ahora, cuando ya se sabe.
@@ -84,7 +130,7 @@ fn current() -> Option<Rc<View>> {
 
 fn name_of(part: &Part) -> &str {
     match part.kind {
-        Kind::Folder => &part.path,
+        Kind::Folder | Kind::File => &part.path,
         Kind::Apps => t!("Aplicaciones", "Apps"),
         Kind::AppData => t!("Datos de aplicaciones", "App data"),
         Kind::System => t!("Sistema", "System"),
@@ -121,6 +167,7 @@ fn icon_of(kind: Kind) -> &'static str {
         Kind::People => "\u{E716}",
         Kind::Other => "\u{E712}",
         Kind::Closed => "\u{E72E}",
+        Kind::File => "\u{E7C3}",
     }
 }
 
@@ -142,10 +189,17 @@ fn ring(side: usize, used: f64, on: COLORREF, off: COLORREF) -> Picture {
     Picture { width: side, height: side, pixels: (0..side * side).map(pixel).collect(), original: (side as u32, side as u32) }
 }
 
-/// Abre las propiedades de un disco ("C:\"), o las trae delante si ya lo están.
-pub fn open(owner: HWND, app: &'static App, root: &str) {
+/// El nombre de algo, sin su ruta.
+fn short_name(path: &str) -> &str {
+    path.trim_end_matches('\\').rsplit('\\').next().unwrap_or(path)
+}
+
+/// Abre las propiedades de un disco ("C:\"), una carpeta o varias cosas, o las trae delante si ya lo están.
+pub fn open(owner: HWND, app: &'static App, paths: &[String]) {
+    let Some(root) = paths.first() else { return };
+    let disk = paths.len() == 1 && handles(root);
     if let Some(view) = current() {
-        if view.usage.root.eq_ignore_ascii_case(root) {
+        if view.subject.paths() == paths {
             unsafe { SetForegroundWindow(view.window) };
             return;
         }
@@ -165,7 +219,12 @@ pub fn open(owner: HWND, app: &'static App, root: &str) {
         // Las siguientes veces ya existe, y no pasa nada.
         RegisterClassExW(&class);
         let style = WS_CAPTION | WS_SYSMENU | WS_POPUP | WS_CLIPCHILDREN | WS_VSCROLL;
-        let title = tf!("Propiedades de {drive}", "{drive} Properties", drive = &root[..2]);
+        let name = match paths {
+            [_] if disk => root[..2].to_owned(),
+            [one] => short_name(one).to_owned(),
+            all => tf!("{n} elementos", "{n} items", n = thousands(all.len())),
+        };
+        let title = tf!("Propiedades de {drive}", "{drive} Properties", drive = name);
         let window = CreateWindowExW(0, class.lpszClassName, wide(&title).as_ptr(), style, 0, 0, 100, 100, owner, null_mut(), instance, null());
         if window.is_null() {
             return;
@@ -173,20 +232,25 @@ pub fn open(owner: HWND, app: &'static App, root: &str) {
         let child = |class, text: &str, style: u32, id: usize| {
             CreateWindowExW(0, class, wide(text).as_ptr(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | style, 0, 0, 0, 0, window, id as HMENU, instance, null())
         };
-        let name = child(w!("EDIT"), "", ES_AUTOHSCROLL as u32 | WS_DISABLED, NAME);
+        // El de un disco se puede cambiar aquí, cuando se sepa. Los demás, solo copiar.
+        let name = child(w!("EDIT"), if disk { "" } else { &name }, ES_AUTOHSCROLL as u32 | if disk { WS_DISABLED } else { ES_READONLY as u32 }, NAME);
         SendMessageW(name, EM_SETLIMITTEXT, 32, 0);
         SendMessageW(name, EM_SETCUEBANNER, 1, tw!("Sin nombre", "No name") as LPARAM);
         let buttons = [
-            child(w!("BUTTON"), t!("Ver todas las carpetas", "See all folders"), BS_PUSHBUTTON as u32, FOLDERS),
+            child(w!("BUTTON"), if disk { t!("Ver todas las carpetas", "See all folders") } else { t!("Ver qué ocupa espacio", "See what takes up space") }, BS_PUSHBUTTON as u32, FOLDERS),
             child(w!("BUTTON"), t!("Propiedades de Windows…", "Windows properties…"), BS_PUSHBUTTON as u32, MORE),
         ];
         let dpi = GetDpiForWindow(owner);
-        let before = before(root);
+        if paths.len() > 1 {
+            // Son de varias carpetas: no hay una donde verlo.
+            ShowWindow(buttons[0], SW_HIDE);
+        }
+        let before = if disk { before(root) } else { vec![] };
         let view = Rc::new(View {
             window,
             name,
             buttons,
-            usage: Usage::start(app, root),
+            subject: if disk { Subject::Disk(Usage::start(app, root)) } else { Subject::Load(Load::start(app, paths)) },
             parts: RefCell::new(before.clone()),
             before,
             label: RefCell::default(),
@@ -214,7 +278,8 @@ pub fn open(owner: HWND, app: &'static App, root: &str) {
         let y = ((over.top + over.bottom - tall) / 2).min(work.bottom - tall).max(work.top);
         SetWindowPos(window, null_mut(), x, y, wide, tall, SWP_NOZORDER);
         view.measure_scroll();
-        SetTimer(window, TICK, 100, None);
+        // Una carpeta corriente ya está medida para entonces.
+        SetTimer(window, TICK, 20, None);
         ShowWindow(window, SW_SHOWNORMAL);
         SetFocus(window);
     }
@@ -297,8 +362,9 @@ impl View {
 
     /// Mira cómo va la medición.
     fn tick(&self) {
-        let done = self.usage.done.get().is_some();
-        if let Some(facts) = self.usage.facts.get()
+        let done = self.subject.took().is_some();
+        if let Subject::Disk(usage) = &self.subject
+            && let Some(facts) = usage.facts.get()
             && self.label.borrow().is_none()
         {
             *self.label.borrow_mut() = Some(facts.label.clone());
@@ -309,11 +375,14 @@ impl View {
         }
         // Una línea que se mueve no debe llevarse la elección a otra.
         let chosen = self.hot.get().and_then(|at| self.parts.borrow().get(at).map(|p| (p.kind, p.path.clone())));
-        let parts = self.usage.parts(&self.before);
+        let parts = match &self.subject {
+            Subject::Disk(usage) => usage.parts(&self.before),
+            Subject::Load(load) => load.parts(),
+        };
         self.hot.set(chosen.and_then(|(kind, path)| parts.iter().position(|p| p.kind == kind && p.path == path)));
         self.parts.replace(parts);
-        if done {
-            unsafe { KillTimer(self.window, TICK) };
+        unsafe {
+            if done { KillTimer(self.window, TICK) } else { SetTimer(self.window, TICK, 100, None) as i32 };
         }
         self.measure_scroll();
         self.repaint();
@@ -360,7 +429,11 @@ impl View {
             // Por dentro solo hay nombres raros: lo útil es vaciarla.
             Some(part) if part.kind == Kind::Bin => {
                 unsafe { DestroyWindow(self.window) };
-                window::empty_bin(self.usage.root.clone());
+                window::empty_bin(part.path[..3].to_owned());
+            }
+            Some(part) if part.kind == Kind::File => {
+                unsafe { DestroyWindow(self.window) };
+                window::reveal(part.path);
             }
             Some(part) => self.leave_to(part.path),
             None => {}
@@ -374,6 +447,7 @@ impl View {
 
     /// Windows puede pedir permiso: se espera en otro hilo.
     fn rename(&self) {
+        let Subject::Disk(usage) = &self.subject else { return };
         let name = window::text_in(self.name).trim().to_owned();
         if self.label.borrow().as_ref().is_none_or(|had| *had == name) {
             return;
@@ -381,7 +455,7 @@ impl View {
         *self.note.borrow_mut() = t!("Cambiando el nombre…", "Renaming…").into();
         unsafe { EnableWindow(self.name, 0) };
         self.repaint();
-        let (window, drive) = (self.window as isize, self.usage.root[..2].to_owned());
+        let (window, drive) = (self.window as isize, usage.root[..2].to_owned());
         thread::spawn(move || {
             let code = super::rename(&drive, &name);
             unsafe { PostMessageW(window as HWND, WM_NAMED, code as WPARAM, 0) };
@@ -412,7 +486,11 @@ impl View {
             let canvas = CreateCompatibleBitmap(screen, all.right, all.bottom);
             let old = SelectObject(dc, canvas);
             self.paint_list(dc, all);
-            self.paint_side(dc, RECT { right: self.px(SIDE), ..all });
+            let side = RECT { right: self.px(SIDE), ..all };
+            match &self.subject {
+                Subject::Disk(usage) => self.paint_disk(dc, side, usage),
+                Subject::Load(load) => self.paint_load(dc, side, load),
+            }
             BitBlt(screen, 0, 0, all.right, all.bottom, dc, 0, 0, SRCCOPY);
             SelectObject(dc, old);
             DeleteObject(canvas);
@@ -421,43 +499,107 @@ impl View {
         }
     }
 
-    fn paint_side(&self, dc: HDC, all: RECT) {
+    fn side_line(&self, y: i32, tall: i32) -> RECT {
+        RECT { left: self.px(MARGIN), top: self.px(y), right: self.px(SIDE - MARGIN), bottom: self.px(y + tall) }
+    }
+
+    fn paint_pair(&self, dc: HDC, y: i32, name: &str, value: &str) {
+        let (t, font, line) = (self.theme.get(), self.fonts.get().text, self.side_line(y, 20));
+        draw(dc, font, t.quiet, name, line, DT_END_ELLIPSIS);
+        draw(dc, font, t.text, value, RECT { left: line.left + self.px(76), ..line }, DT_RIGHT | DT_END_ELLIPSIS);
+    }
+
+    /// Un tamaño, con sus bytes debajo.
+    fn paint_size(&self, dc: HDC, y: i32, name: &str, size: u64, color: Option<COLORREF>, indent: i32) {
+        let (t, fonts, row) = (self.theme.get(), self.fonts.get(), self.side_line(y, 20));
+        let left = row.left + self.px(indent);
+        if let Some(color) = color {
+            let top = row.top + self.px(5);
+            round(dc, &RECT { left: row.left, top, right: row.left + self.px(10), bottom: top + self.px(10) }, self.px(2), color, color);
+        }
+        draw(dc, fonts.text, t.text, name, RECT { left, ..row }, DT_END_ELLIPSIS);
+        draw(dc, fonts.title, t.text, &short_size(size), row, DT_RIGHT);
+        let bytes = format!("{} bytes", thousands(size as usize));
+        draw(dc, fonts.small, t.quiet, &bytes, RECT { left, top: row.bottom - self.px(2), bottom: row.bottom + self.px(16), ..row }, DT_END_ELLIPSIS);
+    }
+
+    fn paint_head(&self, dc: HDC, all: RECT, icon: &str) {
         let (t, fonts) = (self.theme.get(), self.fonts.get());
         fill(dc, &all, t.bar);
         fill(dc, &RECT { left: all.right - 1, ..all }, t.line);
-        let line = |y: i32, tall: i32| RECT { left: self.px(MARGIN), top: self.px(y), right: self.px(SIDE - MARGIN), bottom: self.px(y + tall) };
-        let head = line(20, 30);
-        draw(dc, fonts.drive, t.accent, "\u{EDA2}", RECT { right: head.left + self.px(26), ..head }, DT_CENTER);
+        let head = self.side_line(20, 30);
+        draw(dc, fonts.drive, t.accent, icon, RECT { right: head.left + self.px(26), ..head }, DT_CENTER);
         let typing = unsafe { GetFocus() } == self.name;
         round(dc, &RECT { left: head.left + self.px(36), ..head }, self.px(4), t.field, if typing { t.accent } else { t.line });
         let hint = match self.note.borrow().as_str() {
-            "" if typing => t!("Entrar para cambiar el nombre", "Press Enter to rename").to_owned(),
+            "" if typing && matches!(self.subject, Subject::Disk(_)) => t!("Entrar para cambiar el nombre", "Press Enter to rename").to_owned(),
             note => note.to_owned(),
         };
-        draw(dc, fonts.small, t.quiet, &hint, RECT { left: head.left + self.px(36), ..line(52, 18) }, DT_END_ELLIPSIS);
+        draw(dc, fonts.small, t.quiet, &hint, RECT { left: head.left + self.px(36), ..self.side_line(52, 18) }, DT_END_ELLIPSIS);
+    }
 
-        let pair = |y: i32, name: &str, value: &str| {
-            draw(dc, fonts.text, t.quiet, name, line(y, 20), DT_END_ELLIPSIS);
-            draw(dc, fonts.text, t.text, value, line(y, 20), DT_RIGHT);
+    /// Los datos de una carpeta o de varias cosas. El tamaño, arriba: es a lo que se suele venir.
+    fn paint_load(&self, dc: HDC, all: RECT, load: &Load) {
+        let t = self.theme.get();
+        self.paint_head(dc, all, if load.paths.len() == 1 { "\u{E8B7}" } else { "\u{E8B3}" });
+        let done = load.done.get().is_some();
+        let mut y = 72;
+        self.paint_size(dc, y, t!("Tamaño", "Size"), load.size(), None, 0);
+        y += 42;
+        // Lo de antes no se sabe: contarlo a medias junto a un tamaño entero confunde.
+        if done || !load.from_before() {
+            self.paint_size(dc, y, t!("En disco", "On disk"), load.taken.load(Relaxed), None, 0);
+        } else {
+            self.paint_pair(dc, y, t!("En disco", "On disk"), "…");
+        }
+        y += 42;
+        let cloud = load.cloud.load(Relaxed);
+        if cloud > 0 {
+            self.paint_size(dc, y, t!("Solo en la nube", "Only in the cloud"), cloud, None, 0);
+            y += 42;
+        }
+        fill(dc, &RECT { bottom: self.px(y) + 1, ..self.side_line(y, 0) }, t.line);
+        y += 12;
+        let mut pair = |name: &str, value: &str| {
+            self.paint_pair(dc, y, name, value);
+            y += 24;
         };
-        let kind = if unsafe { GetDriveTypeW(wide(&self.usage.root).as_ptr()) } == 2 { t!("Disco extraíble", "Removable drive") } else { t!("Disco local", "Local disk") };
-        pair(80, t!("Tipo", "Type"), kind);
-        let Some(facts) = self.usage.facts.get() else { return };
-        pair(104, t!("Sistema de archivos", "File system"), &facts.system);
-        fill(dc, &RECT { bottom: self.px(135) + 1, ..line(135, 0) }, t.line);
+        pair(t!("Archivos", "Files"), &thousands(load.files.load(Relaxed)));
+        pair(t!("Carpetas", "Folders"), &thousands(load.folders.load(Relaxed)));
+        let closed = load.closed.load(Relaxed);
+        if closed > 0 {
+            pair(t!("Sin permiso", "No permission"), &thousands(closed));
+        }
+        if let Some(about) = load.about.get() {
+            pair(t!("Creada", "Created"), &style::date(about.creation_time()));
+            pair(t!("Modificada", "Modified"), &style::date(about.last_write_time()));
+            let marks = [(FILE_ATTRIBUTE_HIDDEN, t!("oculta", "hidden")), (FILE_ATTRIBUTE_COMPRESSED, t!("comprimida", "compressed")), (FILE_ATTRIBUTE_ENCRYPTED, t!("cifrada", "encrypted"))];
+            let marks: Vec<&str> = marks.into_iter().filter(|m| about.file_attributes() & m.0 != 0).map(|m| m.1).collect();
+            if !marks.is_empty() {
+                pair(t!("Atributos", "Attributes"), &marks.join(", "));
+            }
+        }
+        if let [one] = load.paths.as_slice() {
+            let line = self.side_line(y, 20);
+            draw(dc, self.fonts.get().text, t.quiet, t!("Está en", "Location"), line, DT_END_ELLIPSIS);
+            let above = one.trim_end_matches('\\').rsplit_once('\\').map_or("", |(above, _)| above);
+            let above = if above.ends_with(':') { format!("{above}\\") } else { above.to_owned() };
+            draw(dc, self.fonts.get().text, t.text, &above, self.side_line(y + 20, 20), DT_PATH_ELLIPSIS);
+        }
+    }
+
+    fn paint_disk(&self, dc: HDC, all: RECT, usage: &Usage) {
+        let (t, fonts) = (self.theme.get(), self.fonts.get());
+        self.paint_head(dc, all, "\u{EDA2}");
+        let kind = if unsafe { GetDriveTypeW(wide(&usage.root).as_ptr()) } == 2 { t!("Disco extraíble", "Removable drive") } else { t!("Disco local", "Local disk") };
+        self.paint_pair(dc, 80, t!("Tipo", "Type"), kind);
+        let Some(facts) = usage.facts.get() else { return };
+        self.paint_pair(dc, 104, t!("Sistema de archivos", "File system"), &facts.system);
+        fill(dc, &RECT { bottom: self.px(135) + 1, ..self.side_line(135, 0) }, t.line);
         let used = facts.used();
         let sizes = [(t!("Usado", "Used"), used, Some(t.accent)), (t!("Libre", "Free"), facts.free, Some(t.disabled)), (t!("Capacidad", "Capacity"), facts.total, None)];
         for (i, (name, size, color)) in sizes.into_iter().enumerate() {
-            let row = line(146 + 42 * i as i32, 20);
-            let left = row.left + self.px(18);
-            if let Some(color) = color {
-                let top = row.top + self.px(5);
-                round(dc, &RECT { left: row.left, top, right: row.left + self.px(10), bottom: top + self.px(10) }, self.px(2), color, color);
-            }
-            draw(dc, fonts.text, t.text, name, RECT { left, ..row }, DT_END_ELLIPSIS);
-            draw(dc, fonts.title, t.text, &short_size(size), row, DT_RIGHT);
-            let bytes = format!("{} bytes", thousands(size as usize));
-            draw(dc, fonts.small, t.quiet, &bytes, RECT { left, top: row.bottom - self.px(2), bottom: row.bottom + self.px(16), ..row }, DT_END_ELLIPSIS);
+            self.paint_size(dc, 146 + 42 * i as i32, name, size, color, 18);
         }
         let share = used as f64 / facts.total.max(1) as f64;
         let side = self.px(RING);
@@ -477,7 +619,8 @@ impl View {
         fill(dc, &all, t.content);
         let (left, right) = (self.px(SIDE + 20), all.right - self.px(20));
         // Lo mayor llena la barra solo si llena el disco: así se ve cuánto pesa cada cosa.
-        let whole = self.usage.facts.get().map_or(0, |f| f.used()).max(1);
+        let whole = self.subject.whole().max(1);
+        let short = matches!(&self.subject, Subject::Load(load) if load.paths.len() == 1);
         for (i, part) in parts.iter().enumerate() {
             let top = self.px(TOP) + i as i32 * self.px(ROW) - self.scroll.get();
             if top + self.px(ROW) < self.px(TOP) || top > all.bottom {
@@ -490,7 +633,8 @@ impl View {
             let row = RECT { left, top: top + self.px(5), right, bottom: top + self.px(27) };
             let text = left + self.px(32);
             draw(dc, fonts.icon, if opens { t.accent } else { t.quiet }, icon_of(part.kind), RECT { right: left + self.px(20), bottom: row.bottom + self.px(8), ..row }, DT_CENTER);
-            draw(dc, fonts.text, t.text, name_of(part), RECT { left: text, right: right - self.px(84), ..row }, if part.kind == Kind::Folder { DT_PATH_ELLIPSIS } else { DT_END_ELLIPSIS });
+            let name = if short { short_name(name_of(part)) } else { name_of(part) };
+            draw(dc, fonts.text, t.text, name, RECT { left: text, right: right - self.px(84), ..row }, if !short && matches!(part.kind, Kind::Folder | Kind::File) { DT_PATH_ELLIPSIS } else { DT_END_ELLIPSIS });
             draw(dc, fonts.text, t.text, &short_size(part.size), row, DT_RIGHT);
             let bar = RECT { left: text, top: row.bottom + self.px(3), right, bottom: row.bottom + self.px(7) };
             fill(dc, &bar, t.line);
@@ -501,10 +645,15 @@ impl View {
         fill(dc, &RECT { left: self.px(SIDE), bottom: self.px(TOP) - self.px(4), ..all }, t.content);
         let head = RECT { left, top: self.px(16), right, bottom: self.px(44) };
         draw(dc, fonts.title, t.text, t!("Qué ocupa espacio", "What takes up space"), head, DT_END_ELLIPSIS);
-        let files = thousands(self.usage.files.load(Relaxed));
-        let note = match self.usage.done.get() {
+        let files = thousands(self.subject.files());
+        let before = match &self.subject {
+            Subject::Disk(_) => !self.before.is_empty(),
+            Subject::Load(load) => load.from_before(),
+        };
+        let note = match self.subject.took() {
+            Some(took) if took.as_millis() < 1000 => tf!("{files} archivos", "{files} files", files = files),
             Some(took) => tf!("{files} archivos en {seconds} s", "{files} files in {seconds} s", files = files, seconds = took.as_secs().max(1)),
-            None if self.before.is_empty() => tf!("Midiendo… {files} archivos", "Measuring… {files} files", files = files),
+            None if !before => tf!("Midiendo… {files} archivos", "Measuring… {files} files", files = files),
             None => tf!("De la última vez. Actualizando… {files} archivos", "From last time. Updating… {files} files", files = files),
         };
         draw(dc, fonts.small, t.quiet, &note, head, DT_RIGHT);
@@ -573,8 +722,8 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             }
             WM_COMMAND => match wparam & 0xFFFF {
                 CLOSE => drop(DestroyWindow(window)),
-                FOLDERS => view.leave_to(view.usage.root.clone()),
-                MORE => drop(shell::verb(GetWindow(window, GW_OWNER) as isize, std::slice::from_ref(&view.usage.root), "properties", false)),
+                FOLDERS => view.leave_to(view.subject.paths()[0].clone()),
+                MORE => drop(shell::verb(GetWindow(window, GW_OWNER) as isize, view.subject.paths(), "properties", false)),
                 NAME if matches!((wparam >> 16) as u32, EN_SETFOCUS | EN_KILLFOCUS) => view.repaint(),
                 _ => {}
             },
@@ -600,7 +749,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 view.repaint();
             }
             WM_DESTROY => {
-                view.usage.stop.store(true, Relaxed);
+                view.subject.stop();
                 OPEN.with(|o| o.borrow_mut().take());
                 view.fonts.get().free();
             }

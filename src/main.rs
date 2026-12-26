@@ -4,6 +4,7 @@
 mod lang;
 mod app;
 mod archive;
+mod chores;
 mod copier;
 mod copy;
 mod disk;
@@ -12,11 +13,13 @@ mod drop;
 mod feed;
 mod filter;
 mod folder;
+mod guard;
 mod index;
 mod measure;
 mod media;
 mod mount;
 mod pdf;
+mod picker;
 mod picture;
 mod office;
 mod preview;
@@ -45,6 +48,12 @@ fn main() {
     {
         std::process::exit(reader::run(pipe));
     }
+    // O enseña una sola carpeta de las que piden permiso.
+    if let [_, flag, pipe, root] = args.as_slice()
+        && flag == guard::FLAG
+    {
+        std::process::exit(guard::run(pipe, root));
+    }
     // Y sin permisos, de lector de PDF.
     if let [_, flag] = args.as_slice()
         && flag == "--pdf"
@@ -63,7 +72,7 @@ fn main() {
         // Elevado, solo para cambiar el nombre de un disco.
         ["--label", drive, name] => std::process::exit(disk::set_label(drive, name)),
         // Al actualizarse, vuelve con las mismas pestañas.
-        ["--resume"] => window::run(None, true),
+        ["--resume"] => window::run(None, None, true),
         ["--install"] => setup::run(false),
         ["--uninstall"] => {
             // La copia de todos los usuarios solo se quita elevado, con su ventana.
@@ -84,6 +93,11 @@ fn main() {
             shell::start();
             std::process::exit(install::install(install::options()).is_err() as i32);
         }
+        ["--install", "--silent", "--default"] => {
+            shell::start();
+            let ok = install::install(install::options()).and_then(|()| install::set_opens_folders(true)).is_ok();
+            std::process::exit(!ok as i32);
+        }
         ["--install", "--silent", "--all-users"] => install_machine_cli(),
         ["--install", "--all-users"] => install_machine_cli(),
         ["--uninstall", "--silent"] => {
@@ -99,7 +113,80 @@ fn main() {
         }
         // El instalador publicado es este mismo programa con otro nombre.
         [] if is_installer() => setup::run(false),
-        words => window::run(words.first().copied(), false),
+        words => open_from_args(words),
+    }
+}
+
+/// Interpreta rutas normales, `/select,<archivo>` y carpetas virtuales del sistema.
+fn open_from_args(words: &[&str]) {
+    let (target, select) = parse_open_args(words);
+    if let Some(raw) = target {
+        let lower = raw.to_ascii_lowercase();
+        // «Este equipo» lo abre Rastro directamente.
+        if lower == "::{20d04fe0-3aea-1069-a2d8-08002b30309d}" || lower == "shell:mycomputerfolder" {
+            return window::run(Some(""), None, false);
+        }
+        // Panel de control, Papelera, Red u otras carpetas virtuales: las abre Windows para no romper nada.
+        if raw.starts_with("::") || lower.starts_with("shell:") {
+            let _ = std::process::Command::new("explorer.exe").arg(raw).spawn();
+            return;
+        }
+        let path = folder::typed_path(raw);
+        if select {
+            let p = std::path::Path::new(&path);
+            let parent = p.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone());
+            return window::run(Some(&parent), Some(&path), false);
+        }
+        return window::run(Some(&path), None, false);
+    }
+    window::run(None, None, false);
+}
+
+fn parse_open_args<'a>(words: &[&'a str]) -> (Option<&'a str>, bool) {
+    let mut select = false;
+    for &word in words {
+        let trimmed = word.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("/select,") {
+            let rest = &trimmed[trimmed.len() - rest.len()..];
+            let rest = rest.trim().trim_matches('"');
+            if !rest.is_empty() {
+                return (Some(rest), true);
+            }
+            select = true;
+            continue;
+        }
+        if lower == "/select" {
+            select = true;
+            continue;
+        }
+        if let Some(rest) = lower.strip_prefix("/e,").or_else(|| lower.strip_prefix("/n,")).or_else(|| lower.strip_prefix("/root,")) {
+            let rest = &trimmed[trimmed.len() - rest.len()..];
+            let rest = rest.trim().trim_matches('"');
+            if !rest.is_empty() {
+                return (Some(rest), select);
+            }
+            continue;
+        }
+        if matches!(lower.as_str(), "/e" | "/n" | "/separate") {
+            continue;
+        }
+        return (Some(trimmed), select);
+    }
+    (None, select)
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::parse_open_args;
+
+    #[test]
+    fn parses_explorer_style_select_and_folder_args() {
+        assert_eq!(parse_open_args(&[r"C:\Users\ana"]), (Some(r"C:\Users\ana"), false));
+        assert_eq!(parse_open_args(&[r"/select,C:\Users\ana\foto.jpg"]), (Some(r"C:\Users\ana\foto.jpg"), true));
+        assert_eq!(parse_open_args(&["/select", r"C:\Users\ana\foto.jpg"]), (Some(r"C:\Users\ana\foto.jpg"), true));
+        assert_eq!(parse_open_args(&["/e,", r"C:\Users\ana"]), (Some(r"C:\Users\ana"), false));
+        assert_eq!(parse_open_args(&["::{645FF040-5081-101B-9F08-00AA002F954E}"]), (Some("::{645FF040-5081-101B-9F08-00AA002F954E}"), false));
     }
 }
 

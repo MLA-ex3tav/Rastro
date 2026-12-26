@@ -2,7 +2,6 @@
 
 use std::{
     cmp::Ordering,
-    collections::{HashMap, HashSet},
     io,
     os::windows::fs::MetadataExt,
     path::Path,
@@ -16,6 +15,7 @@ use std::{
 };
 
 use rayon::prelude::*;
+use rustc_hash::{FxHashMap, FxHashSet};
 use windows_sys::Win32::{
     Foundation::{HANDLE, INVALID_HANDLE_VALUE},
     Storage::FileSystem::{
@@ -24,6 +24,8 @@ use windows_sys::Win32::{
     },
     UI::Shell::StrCmpLogicalW,
 };
+
+use crate::guard;
 
 pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
@@ -167,6 +169,16 @@ pub fn take_ahead(folder: &str) -> Option<io::Result<Vec<Row>>> {
     (rows.is_err() || before.is_some() && before == changed(folder)).then_some(rows)
 }
 
+/// La fila de algo que hay en una carpeta, si se enseña. Lo oculto del sistema, nunca.
+pub fn entry(base: &str, name: String, attributes: u32, size: u64, modified: u64, seq: u32, show_hidden: bool) -> Option<Row> {
+    let (hidden, system) = (attributes & FILE_ATTRIBUTE_HIDDEN != 0, attributes & FILE_ATTRIBUTE_SYSTEM != 0);
+    if hidden && (system || !show_hidden) {
+        return None;
+    }
+    let dir = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+    Some(Row { name, folder: base.to_owned(), dir, size: (!dir).then_some(size), modified: Some(modified), hidden, seq, ..Default::default() })
+}
+
 pub fn read(folder: &str, show_hidden: bool) -> io::Result<Vec<Row>> {
     struct Find(HANDLE);
     impl Drop for Find {
@@ -181,7 +193,9 @@ pub fn read(folder: &str, show_hidden: bool) -> io::Result<Vec<Row>> {
         FindFirstFileExW(pattern.as_ptr(), FindExInfoBasic, (&raw mut data).cast(), FindExSearchNameMatch, null_mut(), FIND_FIRST_EX_LARGE_FETCH)
     };
     if handle == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
+        let error = io::Error::last_os_error();
+        let allowed = if error.kind() == io::ErrorKind::PermissionDenied { guard::list(folder, show_hidden) } else { None };
+        return allowed.unwrap_or(Err(error));
     }
     let _guard = Find(handle);
     let mut rows = Vec::with_capacity(64);
@@ -190,16 +204,9 @@ pub fn read(folder: &str, show_hidden: bool) -> io::Result<Vec<Row>> {
         let len = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
         let dots = (len == 1 && raw[0] == b'.' as u16) || (len == 2 && raw[0] == b'.' as u16 && raw[1] == b'.' as u16);
         if !dots {
-            let attributes = data.dwFileAttributes;
-            let system = attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) == FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
-            if !system && (show_hidden || attributes & FILE_ATTRIBUTE_HIDDEN == 0) {
-                let dir = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
-                let size = (!dir).then_some(((data.nFileSizeHigh as u64) << 32) | data.nFileSizeLow as u64);
-                let modified = Some(((data.ftLastWriteTime.dwHighDateTime as u64) << 32) | data.ftLastWriteTime.dwLowDateTime as u64);
-                let hidden = attributes & FILE_ATTRIBUTE_HIDDEN != 0;
-                let name = String::from_utf16_lossy(&raw[..len]);
-                rows.push(Row { name, folder: base.clone(), dir, size, modified, hidden, seq: rows.len() as u32, ..Default::default() });
-            }
+            let size = ((data.nFileSizeHigh as u64) << 32) | data.nFileSizeLow as u64;
+            let modified = ((data.ftLastWriteTime.dwHighDateTime as u64) << 32) | data.ftLastWriteTime.dwLowDateTime as u64;
+            rows.extend(entry(&base, String::from_utf16_lossy(&raw[..len]), data.dwFileAttributes, size, modified, rows.len() as u32, show_hidden));
         }
         if unsafe { FindNextFileW(handle, &mut data) } == 0 {
             break;
@@ -389,24 +396,54 @@ pub fn sort(rows: &mut Vec<Row>, key: Key, descending: bool) {
 pub fn merge(rows: &mut Vec<Row>, fresh: Vec<Row>, gone: &[u32], key: Key) -> bool {
     let mut moves = false;
     if !fresh.is_empty() {
-        let mut fresh: HashMap<u32, Row> = fresh.into_iter().map(|r| (r.seq, r)).collect();
-        for row in rows.iter_mut() {
-            if let Some(new) = fresh.remove(&row.seq) {
+        let mut leftover = Vec::new();
+        for new in fresh {
+            if let Some(row) = rows.get_mut(new.seq as usize)
+                && row.seq == new.seq
+            {
                 moves |= match key {
                     Key::Modified => new.modified != row.modified,
                     Key::Size => new.size != row.size,
                     _ => false,
                 };
                 *row = new;
-                if fresh.is_empty() {
-                    break;
+            } else {
+                leftover.push(new);
+            }
+        }
+        if !leftover.is_empty() {
+            let (mut min_seq, mut max_seq) = (u32::MAX, 0u32);
+            let mut map = FxHashMap::with_capacity_and_hasher(leftover.len(), Default::default());
+            for row in leftover {
+                min_seq = min_seq.min(row.seq);
+                max_seq = max_seq.max(row.seq);
+                map.insert(row.seq, row);
+            }
+            for row in rows.iter_mut() {
+                if row.seq < min_seq || row.seq > max_seq {
+                    continue;
+                }
+                if let Some(new) = map.remove(&row.seq) {
+                    moves |= match key {
+                        Key::Modified => new.modified != row.modified,
+                        Key::Size => new.size != row.size,
+                        _ => false,
+                    };
+                    *row = new;
+                    if map.is_empty() {
+                        break;
+                    }
                 }
             }
         }
     }
     if !gone.is_empty() {
-        let gone: HashSet<u32> = gone.iter().copied().collect();
-        rows.retain(|r| !gone.contains(&r.seq));
+        if gone.len() <= 8 {
+            rows.retain(|r| !gone.contains(&r.seq));
+        } else {
+            let gone: FxHashSet<u32> = gone.iter().copied().collect();
+            rows.retain(|r| !gone.contains(&r.seq));
+        }
     }
     moves || !gone.is_empty()
 }

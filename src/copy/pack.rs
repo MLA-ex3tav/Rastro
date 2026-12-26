@@ -26,6 +26,8 @@ mod zipped;
 
 /// Hasta aquí se prepara en memoria, y varios a la vez.
 const SMALL: u64 = 8 << 20;
+/// Lo extraído que puede estar esperando a que se escriba.
+const WAITING: usize = 128 << 20;
 /// Lo que se comprime de una tanda.
 const LOAD: u64 = 32 << 20;
 /// Los trozos en que se parte uno grande.
@@ -612,8 +614,8 @@ impl Job {
         // Si vino de Internet, lo de dentro también.
         let mark = fs::read(format!("{}:Zone.Identifier", source.display())).ok().filter(|m| m.len() < 64 << 10);
         let mark = mark.as_deref();
-        let (send, small) = sync_channel::<Small>(64);
-        let small = Mutex::new(small);
+        let (send, small) = channel::<Small>();
+        let (small, room_left) = (Mutex::new(small), (Mutex::new(WAITING), Condvar::new()));
         let over = AtomicBool::new(false);
         let hands = if disk_of(room).solid { SOLID_HANDS } else { MOVING_HANDS };
         thread::scope(|scope| {
@@ -623,6 +625,8 @@ impl Job {
                         let next = small.lock().unwrap().recv();
                         let Ok(Small { name, to, bytes, modified }) = next else { return };
                         let _ = self.keep(&name, &to, modified, mark, |out| out.write_all(&bytes).map(|()| true));
+                        *room_left.0.lock().unwrap() += bytes.len();
+                        room_left.1.notify_one();
                     }
                 });
             }
@@ -637,14 +641,18 @@ impl Job {
                     thread::sleep(Duration::from_millis(50));
                 }
             });
-            let result = self.receive(&mut reading, source, room, stem, mark, &send);
+            let result = self.receive(&mut reading, source, room, stem, mark, |small: Small| {
+                let mut left = room_left.1.wait_while(room_left.0.lock().unwrap(), |left| *left < small.bytes.len()).unwrap();
+                *left -= small.bytes.len();
+                let _ = send.send(small);
+            });
             over.store(true, Relaxed);
             drop(send);
             result
         })
     }
 
-    fn receive(&self, reading: &mut Reading, source: &Path, room: &Path, stem: &str, mark: Option<&[u8]>, send: &std::sync::mpsc::SyncSender<Small>) -> Result<bool, Trouble> {
+    fn receive(&self, reading: &mut Reading, source: &Path, room: &Path, stem: &str, mark: Option<&[u8]>, send: impl Fn(Small)) -> Result<bool, Trouble> {
         let len = self.bytes.load(Relaxed);
         let broken = || self.fail(source, t!("Está dañado o incompleto, o Windows no sabe abrirlo", "It's damaged or incomplete, or Windows can't open it").into());
         let mut made = HashSet::new();
@@ -711,10 +719,10 @@ impl Job {
                 }
             };
             let mut bytes = Vec::new();
-            let state = match (to, read(None, &mut bytes, 1 << 20)) {
+            let state = match (to, read(None, &mut bytes, SMALL as usize)) {
                 (_, Err(_)) => None,
                 (Some(to), Ok(Some(State::Fine))) => {
-                    let _ = send.send(Small { name, to, bytes, modified });
+                    send(Small { name, to, bytes, modified });
                     continue;
                 }
                 (_, Ok(Some(state))) => Some(state),

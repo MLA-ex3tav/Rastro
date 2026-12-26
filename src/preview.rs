@@ -54,6 +54,7 @@ use crate::{
 };
 
 mod deck;
+mod listing;
 
 /// Aviso a la ventana principal: 0 cerrar la vista grande, 1 cambiar entre panel y vista grande, 2 cerrar el reproductor.
 pub const WM_VIEW: u32 = WM_APP + 3;
@@ -95,6 +96,7 @@ struct Pages {
     painter: Painter,
     /// A su tamaño, aunque no quepa a lo ancho.
     natural: bool,
+    listing: Option<listing::Listing>,
     /// Las páginas de un PDF llegan de una en una.
     pdf: Option<Requests>,
     ready: RefCell<HashMap<usize, (u32, Bitmap)>>,
@@ -104,7 +106,7 @@ struct Pages {
 impl Pages {
     fn new(sizes: Vec<(f32, f32)>) -> Pages {
         Pages {
-            sizes, drawn: Vec::new(), images: Vec::new(), painter: Painter::new(), natural: false, pdf: None, ready: RefCell::default(), asked: RefCell::default(),
+            sizes, drawn: Vec::new(), images: Vec::new(), painter: Painter::new(), natural: false, listing: None, pdf: None, ready: RefCell::default(), asked: RefCell::default(),
         }
     }
 }
@@ -121,6 +123,7 @@ enum Found {
     Badge(Option<Picture>, String),
     Text(String),
     Document(Document),
+    Listing(listing::Listing),
     Pdf(Pdf),
     Handler(GUID, Vec<u8>),
     Media(Option<Picture>),
@@ -397,7 +400,18 @@ fn load(row: &Row) -> Loaded {
     let badge = |note: &str| Found::Badge(picture::thumbnail(&path, 256, true).ok(), note.to_owned());
     let found = (|| {
         if row.dir {
-            return badge("");
+            // Un disco se deja como está: mirarlo despertaría a uno dormido.
+            if !row.label.is_empty() {
+                return badge("");
+            }
+            return match listing::Listing::folder(&path) {
+                Ok(list) => {
+                    info = format!("{}   {info}", list.summary);
+                    Found::Listing(list)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => badge(t!("Windows no te deja entrar en esa carpeta", "Windows doesn't let you open that folder")),
+                Err(_) => badge(""),
+            };
         }
         let Ok(meta) = std::fs::metadata(&path) else { return badge(t!("No se puede leer este archivo", "This file can't be read")) };
         // Leerlo lo descargaría entero. 0x400000 es FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.
@@ -454,7 +468,13 @@ fn load(row: &Row) -> Loaded {
         let title = row.shown();
         let document = match extension.as_str() {
             "csv" | "tsv" => read_text(&path, TABLE_LIMIT, false).and_then(|text| office::table(&text, title)),
-            "zip" | "jar" | "apk" | "cbz" | "nupkg" | "vsix" | "whl" => office::listing(&path),
+            "zip" | "jar" | "apk" | "cbz" | "nupkg" | "vsix" | "whl" => {
+                if let Some(list) = listing::Listing::read(&path) {
+                    info = format!("{}   {info}", list.summary);
+                    return Found::Listing(list);
+                }
+                None
+            }
             "md" | "markdown" | "mkd" => read_text(&path, TEXT_LIMIT, true).and_then(|text| office::markdown(&text.replace("\r\n", "\n"))),
             "fb2" => read_text(&path, 32 << 20, false).and_then(|text| office::fiction(&text)),
             extension if archive::is_archive(extension) => archive::listing(&path),
@@ -667,6 +687,11 @@ impl View {
                         unsafe { SetWindowTextW(self.text, wide(&text).as_ptr()) };
                         self.set(Content::Text);
                     }
+                    Found::Listing(list) => {
+                        let mut pages = Pages::new(Vec::new());
+                        pages.listing = Some(list);
+                        self.set(Content::Pages(Box::new(pages)));
+                    }
                     Found::Document(document) => {
                         let mut pages = Pages::new(document.pages.iter().map(|p| (p.width, p.height)).collect());
                         pages.images = document.images.iter().map(Bitmap::new).collect();
@@ -764,6 +789,10 @@ impl View {
     /// Escala de un documento y lo que ocupa entero.
     fn extent(&self, pages: &Pages) -> (f64, f64, f64) {
         let (area, gap, base) = (self.area(), self.px(12) as f64, self.dpi.get() as f64 / 96.0);
+        if let Some(list) = &pages.listing {
+            let scale = base * self.zoom.get();
+            return (scale, (area.right as f64).max(300.0 * scale), list.height(scale));
+        }
         let widest = pages.sizes.iter().map(|s| s.0).fold(1.0, f32::max) as f64;
         let fit = if pages.natural { base } else { ((area.right as f64 - gap * 2.0).max(20.0) / widest).min(base * 1.35) };
         let scale = fit * self.zoom.get();
@@ -848,6 +877,10 @@ impl View {
         let (scale, wide, _) = self.extent(pages);
         let gap = self.px(12) as f64;
         let at = self.scroll.get();
+        if let Some(list) = &pages.listing {
+            list.paint(self, dc, area, scale, wide as i32, at);
+            return 0;
+        }
         let middle = if wide < area.right as f64 { area.right as f64 / 2.0 } else { wide / 2.0 - at.0 };
         fill(dc, area, if self.theme.get().dark { style::rgb(0x202020) } else { style::rgb(0xE8E8E8) });
         let (mut y, mut wanted, mut current) = (gap - at.1, Vec::new(), 0);

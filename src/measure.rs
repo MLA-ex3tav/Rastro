@@ -1,11 +1,15 @@
 //! Qué ocupa espacio y qué está repetido. Solo lee: borrar es cosa de la persona.
 
 use std::{
+    cell::RefCell,
     cmp::Reverse,
     collections::HashMap,
     fs,
-    io::Read,
-    os::windows::fs::{MetadataExt, OpenOptionsExt},
+    io::{Read, Seek, SeekFrom},
+    os::windows::{
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    },
     path::{Path, PathBuf},
     ptr::null_mut,
     sync::{
@@ -18,6 +22,7 @@ use std::{
 };
 
 use rayon::prelude::*;
+use rustc_hash::{FxHashMap, FxHashSet};
 use windows_sys::Win32::{Security::Cryptography::*, Storage::FileSystem::*, System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN}, UI::Shell::*};
 
 use crate::{
@@ -97,6 +102,11 @@ fn hands(folder: &Path) -> rayon::ThreadPool {
 /// Está en la nube y no en el disco: ni ocupa ni hay que descargarlo.
 pub fn elsewhere(attributes: u32) -> bool {
     attributes & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN) != 0
+}
+
+/// Lo que medía una carpeta la última vez, aunque sea de otro día.
+pub fn had(known: &Known, folder: &str) -> Option<u64> {
+    known.lock().unwrap().get(&folder.to_lowercase()).map(|w| w.size)
 }
 
 /// Apunta lo que mide una carpeta, si merece la pena.
@@ -292,7 +302,14 @@ struct Candidate {
     path: PathBuf,
     size: u64,
     modified: u64,
+    disk_pos: u64,
+    id: Option<(u32, u64)>,
 }
+
+/// A partir de este tamaño, la pasada rápida también mira el medio y el final para descartar falsos positivos antes de leer gigas.
+const SAMPLE_ENDS: u64 = 4 << 20;
+const END_SAMPLE: usize = 4096;
+const HASH_BUF: usize = 4 << 20;
 
 /// Carpetas donde lo repetido hace falta: programas y el propio Windows.
 fn untouchable() -> Vec<String> {
@@ -304,20 +321,20 @@ fn untouchable() -> Vec<String> {
 }
 
 fn gather(folder: &Path, hidden: bool, avoid: &[String], stop: &AtomicBool, seen: &AtomicUsize, out: &Mutex<Vec<Candidate>>) {
-    if stop.load(Relaxed) || avoid.contains(&folder.to_string_lossy().to_lowercase()) {
+    if stop.load(Relaxed) || (!avoid.is_empty() && avoid.contains(&folder.to_string_lossy().to_lowercase())) {
         return;
     }
     let (mut found, mut inside) = (Vec::new(), Vec::new());
     for item in fs::read_dir(folder).into_iter().flatten().flatten() {
         let Ok(meta) = item.metadata() else { continue };
         let attributes = meta.file_attributes();
-        if meta.is_symlink() || elsewhere(attributes) || attributes & FILE_ATTRIBUTE_SYSTEM != 0 || (!hidden && attributes & FILE_ATTRIBUTE_HIDDEN != 0) {
+        if meta.is_symlink() || attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || elsewhere(attributes) || attributes & FILE_ATTRIBUTE_SYSTEM != 0 || (!hidden && attributes & FILE_ATTRIBUTE_HIDDEN != 0) {
             continue;
         }
         if meta.is_dir() {
             inside.push(item.path());
         } else if meta.file_size() >= SMALLEST {
-            found.push(Candidate { path: item.path(), size: meta.file_size(), modified: meta.last_write_time() });
+            found.push(Candidate { path: item.path(), size: meta.file_size(), modified: meta.last_write_time(), disk_pos: 0, id: None });
         }
     }
     seen.fetch_add(found.len(), Relaxed);
@@ -325,123 +342,118 @@ fn gather(folder: &Path, hidden: bool, avoid: &[String], stop: &AtomicBool, seen
     inside.par_iter().for_each(|f| gather(f, hidden, avoid, stop, seen, out));
 }
 
-/// La huella de un archivo, o solo la de su principio.
-fn print_of(path: &Path, whole: bool, stop: &AtomicBool, read: &AtomicU64) -> Option<[u8; 32]> {
+fn file_id_of(file: &fs::File) -> Option<(u32, u64)> {
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    (unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0)
+        .then_some((info.dwVolumeSerialNumber, (info.nFileIndexHigh as u64) << 32 | info.nFileIndexLow as u64))
+}
+
+fn read_up_to(file: &mut fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut got = 0;
+    while got < buf.len() {
+        match file.read(&mut buf[got..])? {
+            0 => break,
+            n => got += n,
+        }
+    }
+    Ok(got)
+}
+
+thread_local! {
+    static HASH_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// La huella de un archivo, o solo la de su principio (y medio/final si es grande).
+fn print_of(path: &Path, size: u64, whole: bool, stop: &AtomicBool, read: &AtomicU64) -> Option<([u8; 32], Option<(u32, u64)>)> {
+    if stop.load(Relaxed) {
+        return None;
+    }
     struct Hash(BCRYPT_HASH_HANDLE);
     impl Drop for Hash {
         fn drop(&mut self) {
             unsafe { BCryptDestroyHash(self.0) };
         }
     }
-    let mut file = fs::OpenOptions::new().read(true).share_mode(7).custom_flags(FILE_FLAG_SEQUENTIAL_SCAN).open(path).ok()?;
+    // En archivos <= 4 MB conviene leer secuencialmente para que Windows precargue el resto.
+    // En archivos > 4 MB solo miramos 3 muestras en la pasada 1, sin precargar gigas.
+    let flags = if whole || size <= SAMPLE_ENDS { FILE_FLAG_SEQUENTIAL_SCAN } else { 0 };
+    let mut file = fs::OpenOptions::new().read(true).share_mode(7).custom_flags(flags).open(path).ok()?;
+    let id = if whole { None } else { file_id_of(&file) };
     let mut hash = Hash(null_mut());
     if unsafe { BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &mut hash.0, null_mut(), 0, null_mut(), 0, 0) } != 0 {
         return None;
     }
-    let mut piece = vec![0u8; if whole { 1 << 20 } else { FIRST_PIECE }];
-    loop {
-        let got = file.read(&mut piece).ok()?;
-        read.fetch_add(got as u64, Relaxed);
-        if stop.load(Relaxed) || unsafe { BCryptHashData(hash.0, piece.as_ptr(), got as u32, 0) } != 0 {
-            return None;
-        }
-        if got == 0 || !whole {
-            break;
-        }
-    }
-    let mut out = [0u8; 32];
-    (unsafe { BCryptFinishHash(hash.0, out.as_mut_ptr(), 32, 0) } == 0).then_some(out)
-}
-
-/// Separa cada grupo por lo que diga `key` y se queda con los que siguen acompañados.
-fn split<K: std::hash::Hash + Eq + Send>(groups: Vec<Vec<Candidate>>, key: impl Fn(&Candidate) -> Option<K> + Sync) -> Vec<Vec<Candidate>> {
-    split_known(groups, |_, _, c| key(c))
-}
-
-/// Lo mismo leyendo los archivos en el orden en que están en el disco: el cabezal no va y viene.
-fn split_in_order<K: std::hash::Hash + Eq + Send + Copy + Sync>(groups: Vec<Vec<Candidate>>, key: impl Fn(&Candidate) -> Option<K>) -> Vec<Vec<Candidate>> {
-    let mut order: Vec<(usize, usize)> = groups.iter().enumerate().flat_map(|(g, all)| (0..all.len()).map(move |i| (g, i))).collect();
-    order.sort_by_cached_key(|(g, i)| place(&groups[*g][*i].path));
-    let mut keys: Vec<Vec<Option<K>>> = groups.iter().map(|g| vec![None; g.len()]).collect();
-    order.into_iter().for_each(|(g, i)| keys[g][i] = key(&groups[g][i]));
-    split_known(groups, |g, i, _| keys[g][i])
-}
-
-fn split_known<K: std::hash::Hash + Eq + Send>(groups: Vec<Vec<Candidate>>, key: impl Fn(usize, usize, &Candidate) -> Option<K> + Sync) -> Vec<Vec<Candidate>> {
-    groups
-        .into_par_iter()
-        .enumerate()
-        .flat_map_iter(|(g, group)| {
-            let keys: Vec<_> = group.par_iter().enumerate().map(|(i, c)| key(g, i, c)).collect();
-            let mut parts: HashMap<K, Vec<Candidate>> = HashMap::new();
-            for (key, one) in keys.into_iter().zip(group) {
-                if let Some(key) = key {
-                    parts.entry(key).or_default().push(one);
+    let ok = HASH_SCRATCH.with(|cell| {
+        let mut piece = cell.borrow_mut();
+        if whole {
+            let want = (size as usize).clamp(FIRST_PIECE, HASH_BUF);
+            if piece.len() < want {
+                piece.resize(want, 0);
+            }
+            loop {
+                let Ok(got) = file.read(&mut piece[..want]) else { return false };
+                read.fetch_add(got as u64, Relaxed);
+                if stop.load(Relaxed) || unsafe { BCryptHashData(hash.0, piece.as_ptr(), got as u32, 0) } != 0 {
+                    return false;
+                }
+                if got == 0 {
+                    break;
                 }
             }
-            parts.into_values().filter(|p| p.len() > 1)
-        })
-        .collect()
-}
-
-/// Archivos idénticos byte a byte, en grupos: primero los que más espacio gastan.
-pub fn twins(folder: &str, hidden: bool, stop: &AtomicBool, mut tell: impl FnMut(Vec<Row>, String)) {
-    let root = long(folder);
-    let pool = hands(&root);
-    let (seen, read, goal) = (AtomicUsize::new(0), AtomicU64::new(0), AtomicU64::new(0));
-    let (done_tx, done_rx) = mpsc::channel::<()>();
-    let groups = thread::scope(|scope| {
-        let work = scope.spawn(|| {
-            let out = pool.install(|| {
-                let found = Mutex::new(Vec::new());
-                let mut avoid = untouchable();
-                // Si se pide dentro de una de ellas, es que se quiere.
-                let inside = format!("{}\\", root.to_string_lossy().trim_end_matches('\\').to_lowercase());
-                avoid.retain(|a| !inside.starts_with(&format!("{a}\\")));
-                gather(&root, hidden, &avoid, stop, &seen, &found);
-                let groups = split(vec![found.into_inner().unwrap()], |c| Some(c.size));
-                let solid = disk_of(&root).solid;
-                let first = |c: &Candidate| print_of(&c.path, false, stop, &AtomicU64::new(0));
-                let groups = if solid { split(groups, first) } else { split_in_order(groups, first) };
-                goal.store(groups.iter().flatten().map(|c| c.size).sum::<u64>().max(1), Relaxed);
-                // Si cabe entero en el primer trozo, ya se ha visto todo.
-                let (small, big): (Vec<_>, Vec<_>) = groups.into_iter().partition(|g| g[0].size <= FIRST_PIECE as u64);
-                let whole = |c: &Candidate| print_of(&c.path, true, stop, &read);
-                let mut groups = if solid { split(big, whole) } else { split_in_order(big, whole) };
-                groups.extend(small);
-                // Dos nombres del mismo archivo no gastan el doble.
-                groups.iter_mut().for_each(|g| {
-                    let mut ids = std::collections::HashSet::new();
-                    g.retain(|c| crate::copy::file_id(&c.path).is_none_or(|id| ids.insert(id)));
-                });
-                groups.retain(|g| g.len() > 1);
-                groups
-            });
-            drop(done_tx);
-            out
-        });
-        while matches!(done_rx.recv_timeout(Duration::from_millis(300)), Err(mpsc::RecvTimeoutError::Timeout)) {
-            if !stop.load(Relaxed) {
-                tell(vec![], match (read.load(Relaxed) * 100).checked_div(goal.load(Relaxed)) {
-                    None => tf!("Buscando duplicados… {files} archivos", "Looking for duplicates… {files} files", files = thousands(seen.load(Relaxed))),
-                    Some(part) => tf!("Comparando el contenido… {percent} %", "Comparing contents… {percent}%", percent = part.min(99)),
-                });
+        } else {
+            if piece.len() < FIRST_PIECE {
+                piece.resize(FIRST_PIECE, 0);
+            }
+            let Ok(got) = read_up_to(&mut file, &mut piece[..FIRST_PIECE]) else { return false };
+            if stop.load(Relaxed) || unsafe { BCryptHashData(hash.0, piece.as_ptr(), got as u32, 0) } != 0 {
+                return false;
+            }
+            if size > SAMPLE_ENDS {
+                for pos in [size / 2, size - END_SAMPLE as u64] {
+                    if stop.load(Relaxed) || file.seek(SeekFrom::Start(pos)).is_err() {
+                        return false;
+                    }
+                    let Ok(got) = read_up_to(&mut file, &mut piece[..END_SAMPLE]) else { return false };
+                    if unsafe { BCryptHashData(hash.0, piece.as_ptr(), got as u32, 0) } != 0 {
+                        return false;
+                    }
+                }
             }
         }
-        work.join().unwrap()
+        true
     });
-    if stop.load(Relaxed) {
-        return;
+    if !ok {
+        return None;
     }
-    let mut groups = groups;
+    let mut out = [0u8; 32];
+    (unsafe { BCryptFinishHash(hash.0, out.as_mut_ptr(), 32, 0) } == 0).then_some((out, id))
+}
+
+fn dedup_hardlinks(group: &mut Vec<Candidate>) {
+    let mut ids = FxHashSet::default();
+    group.retain(|c| c.id.is_none_or(|id| ids.insert(id)));
+}
+
+fn split_by_keys<K: std::hash::Hash + Eq>(group: Vec<Candidate>, keys: Vec<Option<K>>) -> Vec<Vec<Candidate>> {
+    let mut parts: FxHashMap<K, Vec<Candidate>> = FxHashMap::default();
+    for (key, one) in keys.into_iter().zip(group) {
+        if let Some(key) = key {
+            parts.entry(key).or_default().push(one);
+        }
+    }
+    parts.into_values().filter(|p| p.len() > 1).collect()
+}
+
+fn build_twin_rows(groups: &[Vec<Candidate>]) -> (Vec<Row>, usize, u64) {
     let spare = |g: &Vec<Candidate>| g[0].size * (g.len() as u64 - 1);
-    groups.sort_by_key(|g| Reverse(spare(g)));
+    let mut order: Vec<usize> = (0..groups.len()).collect();
+    order.sort_unstable_by_key(|&i| Reverse(spare(&groups[i])));
     let total: u64 = groups.iter().map(spare).sum();
-    let count = groups.len();
     let mut rows = Vec::new();
-    for (number, mut group) in groups.into_iter().enumerate() {
+    for (number, gi) in order.into_iter().enumerate() {
+        let mut group: Vec<&Candidate> = groups[gi].iter().collect();
         // El más antiguo delante: es el que se suele querer dejar.
-        group.sort_by(|a, b| (a.modified, &a.path).cmp(&(b.modified, &b.path)));
+        group.sort_unstable_by(|a, b| (a.modified, &a.path).cmp(&(b.modified, &b.path)));
         for one in group {
             let path = plain(&one.path);
             let cut = path.rfind('\\').map_or(0, |at| at + 1);
@@ -456,6 +468,182 @@ pub fn twins(folder: &str, hidden: bool, stop: &AtomicBool, mut tell: impl FnMut
             });
         }
     }
+    (rows, groups.len(), total)
+}
+
+/// Archivos idénticos byte a byte, en grupos: primero los que más espacio gastan.
+pub fn twins(folder: &str, hidden: bool, stop: &AtomicBool, mut tell: impl FnMut(Vec<Row>, String)) {
+    let root = long(folder);
+    let pool = hands(&root);
+    let (seen, first_done, first_goal, read, goal) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicU64::new(0), AtomicU64::new(0));
+    let confirmed: Mutex<Vec<Vec<Candidate>>> = Mutex::new(Vec::new());
+    let confirmed_ver = AtomicUsize::new(0);
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let push_confirmed = |groups: Vec<Vec<Candidate>>| {
+        if !groups.is_empty() {
+            confirmed.lock().unwrap().extend(groups);
+            confirmed_ver.fetch_add(1, Relaxed);
+        }
+    };
+    thread::scope(|scope| {
+        let work = scope.spawn(|| {
+            pool.install(|| {
+                let found = Mutex::new(Vec::new());
+                let mut avoid = untouchable();
+                // Solo importa evitar carpetas que realmente están dentro de `root`.
+                let inside = format!("{}\\", root.to_string_lossy().trim_end_matches('\\').to_lowercase());
+                avoid.retain(|a| a.starts_with(&inside) && a.as_str() != &inside[..inside.len() - 1]);
+                gather(&root, hidden, &avoid, stop, &seen, &found);
+                if stop.load(Relaxed) {
+                    return;
+                }
+                let all = found.into_inner().unwrap();
+                let mut by_size: FxHashMap<u64, Vec<Candidate>> = FxHashMap::with_capacity_and_hasher(all.len() / 2, Default::default());
+                for c in all {
+                    by_size.entry(c.size).or_default().push(c);
+                }
+                let mut groups: Vec<Vec<Candidate>> = by_size.into_values().filter(|g| g.len() > 1).collect();
+                if groups.is_empty() || stop.load(Relaxed) {
+                    return;
+                }
+
+                let solid = disk_of(&root).solid;
+                let total_first: usize = groups.iter().map(Vec::len).sum();
+                first_goal.store(total_first.max(1), Relaxed);
+
+                // Pasada 1: primeros 64 KB (+ medio y final en archivos > 4 MB) + file_id sin reabrir.
+                let groups: Vec<Vec<Candidate>> = if solid {
+                    groups
+                        .into_par_iter()
+                        .flat_map_iter(|mut group| {
+                            let keys: Vec<_> = group
+                                .par_iter_mut()
+                                .map(|c| {
+                                    let res = print_of(&c.path, c.size, false, stop, &AtomicU64::new(0));
+                                    first_done.fetch_add(1, Relaxed);
+                                    res.map(|(h, id)| {
+                                        c.id = id;
+                                        h
+                                    })
+                                })
+                                .collect();
+                            let mut parts = split_by_keys(group, keys);
+                            parts.iter_mut().for_each(dedup_hardlinks);
+                            parts.retain(|g| g.len() > 1);
+                            parts
+                        })
+                        .collect()
+                } else {
+                    // En HDD: obtenemos la posición física una sola vez y leemos en orden de plato.
+                    for g in &mut groups {
+                        for c in g.iter_mut() {
+                            if stop.load(Relaxed) {
+                                return;
+                            }
+                            c.disk_pos = place(&c.path);
+                        }
+                    }
+                    let mut order: Vec<(usize, usize)> = groups.iter().enumerate().flat_map(|(g, all)| (0..all.len()).map(move |i| (g, i))).collect();
+                    order.sort_unstable_by_key(|&(g, i)| groups[g][i].disk_pos);
+                    let mut keys: Vec<Vec<Option<[u8; 32]>>> = groups.iter().map(|g| vec![None; g.len()]).collect();
+                    for (g, i) in order {
+                        if stop.load(Relaxed) {
+                            return;
+                        }
+                        let c = &mut groups[g][i];
+                        if let Some((h, id)) = print_of(&c.path, c.size, false, stop, &AtomicU64::new(0)) {
+                            c.id = id;
+                            keys[g][i] = Some(h);
+                        }
+                        first_done.fetch_add(1, Relaxed);
+                    }
+                    let mut next = Vec::new();
+                    for (group, gkeys) in groups.into_iter().zip(keys) {
+                        let mut parts = split_by_keys(group, gkeys);
+                        parts.iter_mut().for_each(dedup_hardlinks);
+                        parts.retain(|g| g.len() > 1);
+                        next.extend(parts);
+                    }
+                    next
+                };
+                if stop.load(Relaxed) {
+                    return;
+                }
+
+                // Los que caben en los primeros 64 KB ya están confirmados: se muestran ya.
+                let (small, big): (Vec<_>, Vec<_>) = groups.into_iter().partition(|g| g[0].size <= FIRST_PIECE as u64);
+                push_confirmed(small);
+                if big.is_empty() {
+                    return;
+                }
+
+                goal.store(big.iter().flatten().map(|c| c.size).sum::<u64>().max(1), Relaxed);
+
+                // Pasada 2: lectura completa, publicando cada grupo en cuanto termina.
+                if solid {
+                    // Primero los grupos medianos para que aparezcan resultados rápido.
+                    let mut big = big;
+                    big.sort_unstable_by_key(|g| g[0].size * g.len() as u64);
+                    big.into_par_iter().for_each(|group| {
+                        if stop.load(Relaxed) {
+                            return;
+                        }
+                        let keys: Vec<_> = group.par_iter().map(|c| print_of(&c.path, c.size, true, stop, &read).map(|(h, _)| h)).collect();
+                        if !stop.load(Relaxed) {
+                            push_confirmed(split_by_keys(group, keys));
+                        }
+                    });
+                } else {
+                    // En HDD: leemos en orden físico (`disk_pos` ya calculado) y publicamos cada grupo al completarse.
+                    let mut slots: Vec<Option<Vec<Candidate>>> = big.into_iter().map(Some).collect();
+                    let mut remaining: Vec<usize> = slots.iter().map(|g| g.as_ref().unwrap().len()).collect();
+                    let mut keys: Vec<Vec<Option<[u8; 32]>>> = slots.iter().map(|g| vec![None; g.as_ref().unwrap().len()]).collect();
+                    let mut order: Vec<(usize, usize)> = slots.iter().enumerate().flat_map(|(g, all)| (0..all.as_ref().unwrap().len()).map(move |i| (g, i))).collect();
+                    order.sort_unstable_by_key(|&(g, i)| slots[g].as_ref().unwrap()[i].disk_pos);
+                    for (g, i) in order {
+                        if stop.load(Relaxed) {
+                            return;
+                        }
+                        let c = &slots[g].as_ref().unwrap()[i];
+                        keys[g][i] = print_of(&c.path, c.size, true, stop, &read).map(|(h, _)| h);
+                        remaining[g] -= 1;
+                        if remaining[g] == 0 {
+                            let group = slots[g].take().unwrap();
+                            let gkeys = std::mem::take(&mut keys[g]);
+                            push_confirmed(split_by_keys(group, gkeys));
+                        }
+                    }
+                }
+            });
+            drop(done_tx);
+        });
+        let mut shown_ver = 0usize;
+        while matches!(done_rx.recv_timeout(Duration::from_millis(300)), Err(mpsc::RecvTimeoutError::Timeout)) {
+            if !stop.load(Relaxed) {
+                let ver = confirmed_ver.load(Relaxed);
+                let rows = if ver != shown_ver {
+                    shown_ver = ver;
+                    build_twin_rows(&confirmed.lock().unwrap()).0
+                } else {
+                    vec![]
+                };
+                let text = if let Some(part) = (read.load(Relaxed) * 100).checked_div(goal.load(Relaxed)) {
+                    tf!("Comparando el contenido… {percent} %", "Comparing contents… {percent}%", percent = part.min(99))
+                } else if let Some(part) = (first_done.load(Relaxed) * 100).checked_div(first_goal.load(Relaxed)) {
+                    tf!("Comparando el contenido… {percent} %", "Comparing contents… {percent}%", percent = part.min(99))
+                } else {
+                    tf!("Buscando duplicados… {files} archivos", "Looking for duplicates… {files} files", files = thousands(seen.load(Relaxed)))
+                };
+                tell(rows, text);
+            }
+        }
+        work.join().unwrap();
+    });
+    if stop.load(Relaxed) {
+        return;
+    }
+    let groups = confirmed.into_inner().unwrap();
+    let (rows, count, total) = build_twin_rows(&groups);
     let note = match count {
         0 => String::new(),
         1 => tf!("Un grupo repetido: se pueden liberar {size}. Clic derecho › «Elegir las copias» deja uno", "One group of duplicates: {size} can be freed. Right-click › “Select the copies” keeps one", size = short_size(total)),

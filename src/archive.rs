@@ -27,6 +27,8 @@ use crate::{
     window::text_at,
 };
 
+mod fast;
+
 const PATIENCE: Duration = Duration::from_secs(12);
 /// Los que se enseñan en la vista previa.
 const ROWS: usize = 10_000;
@@ -102,7 +104,12 @@ impl Reading {
     }
 
     pub fn next(&mut self) -> io::Result<Event> {
-        let from = &mut self.helper.output;
+        Event::read(&mut self.helper.output)
+    }
+}
+
+impl Event {
+    fn read(from: &mut impl Read) -> io::Result<Event> {
         let odd = || io::Error::from(io::ErrorKind::InvalidData);
         let bytes = |from: &mut dyn Read, most: usize| {
             let len = number(from)? as usize;
@@ -268,6 +275,12 @@ pub fn run(whole: bool) -> i32 {
         drop_rights()?;
         let source = File::from(io::stdin().as_handle().try_clone_to_owned()?);
         let mut out = BufWriter::with_capacity(PIECE, File::from(io::stdout().as_handle().try_clone_to_owned()?));
+        // RAR y 7z se leen aquí, mucho más rápido. Lo que se salga de lo normal, con la biblioteca de Windows.
+        if whole && let Some(state) = fast::tell(&source, &mut out)? {
+            say(&mut out, END)?;
+            say(&mut out, state as u32)?;
+            return out.flush();
+        }
         let library = unsafe { Library::load() }.ok_or(io::ErrorKind::NotFound)?;
         let state = unsafe { library.tell(source, whole, &mut out)? };
         say(&mut out, END)?;

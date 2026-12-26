@@ -27,13 +27,14 @@ use windows_sys::{
 
 use crate::{
     app::App,
-    copy::{disk_of, long, plain},
+    copy::{disk_of, long, plain, volume_of},
     folder::{self, wide},
     install, measure,
     style::text_of,
     window::known_folder,
 };
 
+mod load;
 mod view;
 pub use view::{open, takes};
 
@@ -64,11 +65,12 @@ pub enum Kind {
     Other,
     /// Lo que está usado y no se pudo ver.
     Closed,
+    File,
 }
 
-const KINDS: [Kind; 16] = {
+const KINDS: [Kind; 17] = {
     use Kind::*;
-    [Folder, Apps, AppData, System, Documents, Pictures, Videos, Music, Downloads, Desktop, OneDrive, Temporary, Bin, People, Other, Closed]
+    [Folder, Apps, AppData, System, Documents, Pictures, Videos, Music, Downloads, Desktop, OneDrive, Temporary, Bin, People, Other, Closed, File]
 };
 
 /// Una línea del resumen. Sin ruta no se puede entrar.
@@ -84,6 +86,32 @@ pub struct Facts {
     pub system: String,
     pub total: u64,
     pub free: u64,
+    grain: Grain,
+}
+
+/// Cómo reparte el sitio un disco.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Grain {
+    /// Lo mínimo que da a un archivo.
+    block: u64,
+    /// Los que miden menos caben en el índice del propio disco.
+    free_below: u64,
+}
+
+impl Grain {
+    const USUAL: Grain = Grain { block: 4096, free_below: 700 };
+
+    fn of(path: &Path) -> Grain {
+        let (root, mut system) = (wide(&volume_of(path)), [0u16; 32]);
+        let (mut sectors, mut bytes, mut free, mut all) = (0, 0, 0, 0);
+        unsafe {
+            if GetDiskFreeSpaceW(root.as_ptr(), &mut sectors, &mut bytes, &mut free, &mut all) == 0 || sectors == 0 || bytes == 0 {
+                return Grain::USUAL;
+            }
+            GetVolumeInformationW(root.as_ptr(), null_mut(), 0, null_mut(), null_mut(), null_mut(), system.as_mut_ptr(), 32);
+        }
+        Grain { block: sectors as u64 * bytes as u64, free_below: if text_of(&system) == "NTFS" { 700 } else { 1 } }
+    }
 }
 
 impl Facts {
@@ -100,7 +128,7 @@ impl Facts {
             // Lo libre de verdad: con cuotas, la persona puede tener menos.
             GetDiskFreeSpaceExW(path.as_ptr(), null_mut(), &mut total, &mut free);
         }
-        Facts { label: text_of(&label), system: text_of(&system), total, free }
+        Facts { label: text_of(&label), system: text_of(&system), total, free, grain: Grain::of(Path::new(root)) }
     }
 }
 
@@ -187,7 +215,7 @@ pub struct Usage {
 }
 
 /// Lo que ocupa de verdad: por bloques, y menos si está comprimido o tiene huecos.
-fn room(path: &Path, attributes: u32, size: u64) -> u64 {
+fn room(path: &Path, attributes: u32, size: u64, grain: Grain) -> u64 {
     if attributes & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE) != 0 {
         let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
         let mut high = 0;
@@ -196,8 +224,7 @@ fn room(path: &Path, attributes: u32, size: u64) -> u64 {
             return (high as u64) << 32 | low as u64;
         }
     }
-    // Los más pequeños caben en el índice del propio disco.
-    if size < 700 { 0 } else { size.next_multiple_of(4096) }
+    if size < grain.free_below { 0 } else { size.next_multiple_of(grain.block) }
 }
 
 /// Si es su único nombre. Lo que no se deja mirar no se cuenta: saldrá como no medido.
@@ -246,6 +273,7 @@ impl Usage {
         if self.stop.load(Relaxed) {
             return 0;
         }
+        let grain = self.facts.get().map_or(Grain::USUAL, |f| f.grain);
         let (mut plain_size, mut taken, mut system, mut count, mut inside) = (0, 0, 0, 0, Vec::new());
         for item in fs::read_dir(folder).into_iter().flatten().flatten() {
             let Ok(meta) = item.metadata() else { continue };
@@ -258,7 +286,7 @@ impl Usage {
                 if twice && !only_name(&path) {
                     continue;
                 }
-                let room = room(&path, meta.file_attributes(), meta.file_size());
+                let room = room(&path, meta.file_attributes(), meta.file_size(), grain);
                 // La memoria virtual y la hibernación, sueltas en la raíz.
                 if depth == 0 && meta.file_attributes() & FILE_ATTRIBUTE_SYSTEM != 0 { system += room } else { taken += room }
             }
@@ -403,7 +431,7 @@ mod tests {
         let known = measure::Known::default();
         let total = usage.walk(usage.plan.get().unwrap(), &known, &long(&root.to_string_lossy()), 0, 0, false);
         assert_eq!(total, 8192 + 4096 + 5000 + 4096 * 3);
-        let _ = usage.facts.set(Facts { label: String::new(), system: String::new(), total: 100_000, free: 60_000 });
+        let _ = usage.facts.set(Facts { label: String::new(), system: String::new(), total: 100_000, free: 60_000, grain: Grain::USUAL });
         let _ = usage.done.set(Duration::ZERO);
         let parts = usage.parts(&[]);
         let size = |kind| parts.iter().find(|p| p.kind == kind).map(|p| p.size);

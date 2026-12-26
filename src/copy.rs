@@ -129,6 +129,12 @@ fn wide_path(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
 }
 
+/// Un sitio libre en una carpeta: "nota (2).txt" si ya hay un "nota.txt".
+pub fn free_place(folder: &Path, name: &str, dir: bool) -> PathBuf {
+    let names = std::iter::once(name.to_owned()).chain((2..).map(|i| with_tail(name, &format!(" ({i})"), dir)));
+    names.map(|n| folder.join(n)).find(|p| p.symlink_metadata().is_err()).unwrap()
+}
+
 /// "foto.jpg" con un añadido antes de la extensión.
 fn with_tail(name: &str, tail: &str, dir: bool) -> String {
     match name.rfind('.').filter(|at| *at > 0 && !dir) {
@@ -912,7 +918,7 @@ impl Job {
         let _ = append(diary_file, "mirado\n");
         let small_fat = is_fat(to);
         let twice = 1 + order.verify as u64;
-        let is_big = |i: &Item| i.size >= BIG.get() && i.attributes & ODD == 0;
+        let is_big = |i: &Item| i.size >= MARK.get() && i.attributes & ODD == 0;
 
         let mut plan = Plan::default();
         let mut made = HashSet::<PathBuf>::new();
@@ -1332,7 +1338,8 @@ impl Job {
         // En un disco de red copia Windows, que sabe pedírselo al servidor.
         let chunks = disks.iter().flatten().all(|d| d.number.is_some());
         let small_fat = is_fat(&to);
-        let is_big = |i: &Item| chunks && i.size >= BIG.get() && i.attributes & ODD == 0;
+        let big_limit = if disks.iter().flatten().all(|d| d.solid) { MARK.get() } else { BIG.get() };
+        let is_big = |i: &Item| chunks && i.attributes & ODD == 0 && (i.size >= big_limit || diary.parts.contains_key(&i.from));
 
         let one = |index: usize| -> Result<(), Trouble> {
             let item = &plan.files[index];
@@ -1501,7 +1508,7 @@ impl Job {
         // En SSD, la caché secuencial del SO aprovecha RAM y cola NVMe;
         // en disco mecánico se usa E/S directa por tandas para no mover el cabezal.
         let direct = by_turns;
-        let piece = if direct { PIECE } else { 1 << 20 };
+        let piece = PIECE;
         let (part, start) = begun.map_or((part, 0), |b| (b.3.as_path(), b.2 / piece as u64 * piece as u64));
         let mut source = open_source(&item.from, if direct { DIRECT } else { FILE_FLAG_SEQUENTIAL_SCAN }).map_err(hurt)?;
         // Con acceso compartido: el disco se vacía desde otro lado y el antivirus puede mirar.
@@ -1618,7 +1625,9 @@ impl Job {
                 file.set_len(item.size)?;
                 dress_inline(&file)?;
             }
-            copy_streams(&item.from, part)?;
+            if has_extra_streams(&source) {
+                copy_streams(&item.from, part)?;
+            }
             let kept = item.attributes & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) | FILE_ATTRIBUTE_ARCHIVE;
             unsafe { SetFileAttributesW(wide_path(part).as_ptr(), kept) };
             Ok(())
