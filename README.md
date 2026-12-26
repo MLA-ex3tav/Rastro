@@ -1,137 +1,62 @@
-<img src="logo.png" width="128" alt="">
+<img src="logo.png" width="96" alt="">
 
 # Rastro
 
-Explorador de archivos rápido para Windows. Rust y Win32, un solo `.exe` sin dependencias.
+**A fast, native file explorer for Windows.** Written in Rust on plain Win32: one `.exe`, no runtime, no web view.
 
-**[Descargar el instalador](https://github.com/MLA-ex3tav/Rastro/releases/latest/download/Rastro-Instalador.exe)**.
-Se instala solo para tu usuario, sin permiso de administrador. El programa no está firmado: la primera vez Windows
-puede avisar, y se continúa con «Más información» y «Ejecutar de todas formas».
+[Español](README.es.md) · [Website](https://mla-ex3tav.github.io/Rastro/) · [Privacy](PRIVACIDAD.md) · [Translate it](lang/README.md)
+
+### [⬇ Download for Windows](https://github.com/MLA-ex3tav/Rastro/releases/latest/download/Rastro-Instalador.exe)
+
+![Rastro opening folders, showing thumbnails, previewing files, searching and splitting the window](assets/demo.gif)
+
+It installs for your user only, without administrator rights. The installer is not code-signed yet, so SmartScreen may
+warn you the first time: choose **More info → Run anyway**. Every release is built from this repository by GitHub Actions.
+
+## What it does
+
+- **Never waits for the disk.** Listing and searching run in the background, so a sleeping drive doesn't freeze the window.
+- **Search as you type**, with filters such as `type:pdf date:week` or `type:videos size:>1gb`.
+- **Preview without opening:** photos, video, music, PDF, Word, Excel, PowerPoint, Markdown, EPUB, code, SVG, fonts,
+  Photoshop files and the contents of archives. Press Space to see it full size.
+- **Its own copy engine:** queue, pause, and pick up where it left off after a crash.
+- **Tabs and dual pane**, thumbnails, bulk rename and undo with Ctrl+Z.
+- **Archives:** opens ZIP, RAR, 7z, TAR, ISO and CAB; creates ZIP.
+- **Disk tools:** what takes up space, duplicate files, temporary files, and uninstalling programs.
+- **Can open your folders instead of File Explorer**, and puts everything back when you turn it off or uninstall it.
+- English and Spanish, plus French, German and Portuguese translations. Follows the Windows light or dark theme.
+
+No account, no ads, no telemetry. It only contacts GitHub to check for updates.
+
+## How fast
+
+Median of 15 runs on one PC, Rastro 0.7.1 against the Windows 11 copy and extract:
+
+| Task | Windows | Rastro |
+| --- | ---: | ---: |
+| Copy 1,000 small files | 4,972 ms | 440 ms |
+| Extract a ZIP with 500 files | 5,093 ms | 232 ms |
+
+These are the cases where Rastro gains the most. Copying one very large file is limited by the disk, and Windows can still
+be slightly faster there. The measurements come from [`scripts/measure-tasks.py`](scripts/measure-tasks.py), and all the
+values are in [`web/tasks.js`](web/tasks.js).
+
+## Known limits
+
+- The desktop, the Open and Save dialogs and special folders such as the Recycle Bin still belong to File Explorer, and Win+E may keep opening it.
+- Office previews are close, not identical. Old `.doc`, `.xls` and `.ppt` files need Office installed.
+- Password-protected and multi-part archives are not extracted.
+- Videos play only if Windows has the codec.
+
+The [Spanish README](README.es.md#límites) has the complete list, all the shortcuts and what each source file does.
+
+## Build it
 
     cargo run --release
-    rastro.exe "D:\Fotos"      # abre esa carpeta
-
-## Cómo funciona
-
-- `window.rs`: la ventana, las pestañas y los dos lados, con los controles del propio Windows. Nunca espera al disco para listar o buscar.
-- `window/sweep.rs`: el recuadro para elegir varios arrastrando.
-- `window/peek.rs`: abre solo el panel de vista previa al elegir algo que se puede ver, también una carpeta.
-- `lang/`: los demás idiomas, un archivo de texto cada uno ([cómo traducir](lang/README.md)). Para añadir uno: copiar `lang/plantilla.txt` a `lang/fr.txt`
-  (el código del idioma), poner su nombre y traducir las líneas `tr:`. No hay que tocar código. `cargo test` pone al día
-  la plantilla y los idiomas cuando cambian los textos.
-- `lang.rs`: español o inglés, el que vaya antes en los idiomas de Windows (si no está ninguno, inglés). Cada texto lleva los
-  dos juntos: `t!("Copiar", "Copy")`. En «Ajustes», «Idioma» permite elegir uno fijo.
-- `style.rs`: colores, fuentes e iconos según el tema del sistema.
-- `folder.rs`: lectura, orden e historial de carpetas. Cada disco se consulta aparte: uno dormido no retrasa a los demás.
-- `guard.rs`: entrar en una carpeta protegida. El mismo `.exe`, abierto como administrador al pulsar «Entrar como administrador»,
-  lista y lee solo dentro de esa carpeta, sin cambiarle los permisos. No sabe escribir: lo que se copia lo guarda Rastro con los tuyos.
-- `shell.rs`: el menú contextual y lo demás que hace Windows.
-- `undo.rs`: eliminar, mover y renombrar con Windows, apuntando qué pasó de verdad para deshacerlo. Al deshacer no se destruye
-  nada: lo que sobra va a la papelera, y lo que ya estaba no se toca.
-- `copy.rs`: el motor de copia. Muchos archivos pequeños a la vez, los grandes sin pasar por la caché, y un diario en
-  `%LOCALAPPDATA%\Rastro\Copias` para seguir donde iba. Al mover, los originales se quitan solo cuando todo está copiado.
-- `copier.rs`: la ventana de copias, en un proceso aparte (`--copy`): sigue aunque cierres Rastro. Pone en cola lo que use
-  el mismo disco. Mover dentro del mismo disco y las carpetas que piden permiso se dejan a Windows.
-- `copy/pack.rs`: extraer y comprimir en ZIP, en la misma ventana y cola. Trabaja aparte y solo al acabar pone el nombre: nunca
-  sustituye nada. Revisa cada nombre para que nada salga de su carpeta, y lo que vino de Internet conserva esa marca.
-- `drop.rs`: soltar archivos sobre una lista. Con el botón derecho sale el menú de Windows.
-- `measure.rs`: qué ocupa más y qué está repetido. Dos archivos son iguales solo si coincide su SHA-256.
-- `disk.rs` y `disk/view.rs`: las propiedades de un disco y qué lo llena. Una sola pasada; enseña al momento lo de la vez anterior.
-- `disk/load.rs`: las propiedades de una carpeta o de varias cosas elegidas, en esa misma ventana. Las de un solo archivo son las de Windows.
-- `trash.rs`: la papelera y el borrado definitivo. Cada cosa va a la papelera de una vez, con la ficha que usa Windows para devolverla.
-- `rename.rs`: cambiar el nombre a varios de una vez. O cambian todos o ninguno, y se puede deshacer.
-- `preview.rs`: panel de vista previa y vista grande, en su propio hilo. Para lo que Rastro no sabe leer usa los visores
-  instalados: corren en otro proceso, y no se usan con archivos marcados como descargados de Internet.
-- `office/`: Word, Excel, PowerPoint, CSV y el contenido de los ZIP, sin Office. No ejecuta macros ni sigue enlaces.
-- `office/prose.rs`: Markdown, EPUB, FB2 y LibreOffice (ODT, ODS, ODP).
-- `vector.rs`: SVG y muestras de letra (TTF, OTF), en un proceso aparte. Un SVG no puede leer otros archivos ni salir a Internet.
-- `raster.rs`: Photoshop, TGA, QOI, PPM y HDR. De Photoshop se ve la imagen final, sin capas.
-- `archive.rs`: lee ZIP, RAR, 7z, TAR, GZ, ISO y CAB con la biblioteca de Windows (`archiveint.dll`), en un proceso aparte y sin permisos.
-- `archive/fast.rs`: extrae RAR y 7z con lectores propios y varios hilos, en ese mismo proceso. Lo que se salga de lo normal lo lee la de Windows.
-- `chores.rs`: la ventana de limpiar el disco y la de desinstalar programas.
-- `picker.rs`: la ventana de elegir una carpeta, en lugar de la de Windows.
-- `chores/clean.rs`: borra solo de una lista cerrada de carpetas de temporales y cachés, sin seguir enlaces. No limpia un programa que esté abierto.
-- `chores/programs.rs`: la lista de programas del registro. Los quita su propio desinstalador, y lo que deje va a la papelera solo si se confirma.
-- `media.rs`: vídeo y música con el reproductor de Windows. Nada suena hasta pulsar.
-- `preview/deck.rs`: los mandos: línea del tiempo, volumen, saltos, velocidad y repetir.
-- `mount.rs`: monta y desmonta ISO, IMG y VHD, expulsa unidades y crea imágenes ISO.
-- `pdf.rs`: PDF con el motor de Windows, en un proceso aparte y con integridad baja.
-- `document.rs`: reparte el texto en líneas y dibuja las páginas a cualquier zoom.
-- `picture.rs`: fotos y miniaturas, con los códecs y extensiones de Windows.
-- `app.rs`: hilos de lectura, vigilancia de la carpeta a la vista y búsqueda.
-- `index.rs`: nombres en memoria, sin tildes ni mayúsculas. Se llena la primera vez que se busca.
-- `filter.rs`: los filtros de la búsqueda, `tipo:`, `tamaño:` y `fecha:`.
-- `feed.rs`: llena el índice. Sin permiso, recorre la carpeta personal.
-- `reader.rs`: el mismo `.exe`, abierto como administrador al pulsar «Buscar en todos los discos», lee la MFT de los
-  discos NTFS y sigue su diario de cambios (USN). Solo envía nombres por una tubería; no escribe en disco ni recibe órdenes.
-- `install.rs` y `setup.rs`: el instalador es el mismo `.exe` con otro nombre. Se copia a `%LOCALAPPDATA%\Programs\Rastro`,
-  crea los accesos, pregunta la primera vez si las carpetas se abren con Rastro y se quita desde «Aplicaciones instaladas». Sin ventanas: `--install --silent` y `--uninstall --silent`.
-- `update.rs`: la copia instalada consulta GitHub al abrirse y mientras sigue abierta, como mucho una vez por hora. Si hay versión
-  nueva sale un aviso con «Actualizar ahora»: la descarga, comprueba su SHA-256, la cambia y vuelve a abrir la carpeta.
-  «Más tarde» lo calla un día; el botón «Actualizar Rastro» de la barra sigue ahí.
-- `settings.rs`: los ajustes, con la versión y «Buscar actualizaciones». Se guardan en `HKCU\Software\Rastro`.
-  «Abrir las carpetas con Rastro» cambia solo las claves de tu usuario, y al desmarcarlo o desinstalar deja lo que había.
-
-## Publicar una versión
-
-Cambia `version` en `Cargo.toml`, ejecuta `cargo build` para que `Cargo.lock` la recoja, haz commit y sube la etiqueta:
-
-    git tag v0.2.0 && git push origin main v0.2.0
-
-GitHub compila, prueba y publica el instalador. Las copias instaladas lo ofrecen solas.
-
-## Atajos
-
-Los del Explorador: Alt+flechas, Retroceso, F2, F5, Supr, Mayús+Supr, Ctrl+C/X/V/A, Ctrl+Mayús+N, Ctrl+N, Ctrl+L, Ctrl+F.
-Espacio ve en grande lo elegido (flechas para pasar, rueda para ampliar, Esc para cerrar). En un documento la rueda y Av Pág
-bajan, y Ctrl+rueda amplía; y Alt+P abre el panel de vista previa, que se ensancha arrastrando su borde.
-Arrastrar desde un hueco, o desde una fila fuera de su nombre, elige varios con un recuadro; con Ctrl cambia lo ya elegido y con Mayús añade.
-Tras pulsar en un vídeo o una canción: Espacio para y sigue, ←/→ saltan 5 segundos, ↑/↓ o la rueda cambian el volumen, M silencia,
-F lo agranda y Esc vuelve a la lista.
-Ctrl+T abre una pestaña, Ctrl+W la cierra y Ctrl+Tab pasa a la siguiente; el botón central abre una carpeta en otra.
-Alt+S parte la ventana en dos y F6 cambia de lado. Con varios elegidos, F2 cambia todos los nombres.
-El clic derecho abre un menú propio, sin esperar a otros programas. Lo que ellos añaden está en «Más opciones de Windows…» o con Mayús+clic derecho.
-En el clic derecho están «Extraer aquí», «Comprimir en ZIP» y «Añadir a favoritos», que fija la carpeta en el panel de la izquierda.
-«Extraer en…» pregunta la carpeta con una ventana propia: Entrar abre, Retroceso sube, Ctrl+Entrar acepta y la carpeta nueva pide su nombre.
-Al abrirse sin una carpeta concreta, Rastro vuelve con las pestañas de la última vez; se apaga en «Ajustes».
-«Ver qué ocupa espacio» y «Buscar duplicados» están en el clic derecho sobre una carpeta o su fondo.
-«Limpiar el disco» y «Desinstalar programas» están en ese mismo menú del fondo, y en el del disco de Windows.
-Ctrl+Z deshace lo último hecho en esa ventana: copiar, mover, eliminar, cambiar nombres, crear carpetas, extraer y comprimir.
-Ctrl+Mayús+2 muestra miniaturas y Ctrl+Mayús+6 la lista. Ctrl+Mayús+C copia la ruta, Alt+Entrar abre las propiedades y Ctrl+, los ajustes.
-
-## Filtrar la búsqueda
-
-El embudo del cuadro de búsqueda escribe los filtros por ti. También se pueden teclear, solos o con palabras:
-
-    tipo:vídeos tamaño:>1gb
-    informe tipo:pdf fecha:semana
-
-`tipo:` admite carpetas, fotos, vídeos, música, documentos, comprimidos, programas o una extensión. `tamaño:` lleva `>` o `<` y
-una cantidad, y `fecha:` admite hoy, ayer, semana, mes y año. También se entienden en inglés: `type:videos size:>1gb date:week`. Por tamaño salen primero los más grandes, y por fecha los más nuevos.
-
-## Comprobar
-
     cargo test
-    RASTRO_BENCH='C:\Users' cargo test --release bench -- --ignored --nocapture
 
-## Límites
+You need Rust and the Visual Studio C++ build tools. Issues and pull requests are welcome, in English or Spanish.
 
-- «Limpiar el disco» no toca lo que pide permiso de administrador, como los restos de Windows Update, ni «Desinstalar programas» enseña las apps
-  de la Store: para eso cada ventana tiene un botón que abre la de Windows.
-- Win+E puede seguir abriendo el Explorador aunque Rastro abra las carpetas.
-- Los documentos de Office se ven parecidos, no idénticos: faltan encabezados y pies, gráficos y SmartArt. Los `.doc`, `.xls` y
-  `.ppt` antiguos necesitan Office instalado. De las hojas enormes se ven las primeras 2.000 filas y 100 columnas.
-- Aunque Rastro abra las carpetas, el Explorador sigue detrás del escritorio, los cuadros de «Abrir» y «Guardar», «Mostrar en
-  carpeta» de otros programas y las carpetas especiales, como la Papelera.
-- Los GIF se ven quietos. Un vídeo solo se reproduce si Windows tiene su códec.
-- Los archivos comprimidos con contraseña no se extraen, ni los RAR y 7z partidos en varios. De los TAR no se extraen los enlaces.
-- Si se corta una extracción o una compresión, al reanudarla empieza de nuevo.
-- Ctrl+Z no recupera un archivo que se sustituyó ni lo eliminado para siempre, y solo deshace lo hecho en esa ventana
-  desde que se abrió. Tampoco lo que se hace desde el menú de Windows. No hay rehacer.
-- Buscar por tamaño o fecha pregunta al disco: en uno mecánico puede tardar. Los resultados van saliendo, y se ponen al día con F5.
-- Los duplicados de menos de 10 KB, los ocultos y los que solo están en la nube no se buscan.
-- El permiso para buscar en todos los discos se pide en cada ventana. Un servicio de Windows lo evitaría.
-- Donde se entra como administrador solo se mira y se copia, con Ctrl+C y Ctrl+V dentro de la misma ventana. El permiso dura hasta cerrarla.
-- Con solo la carpeta personal, los archivos nuevos aparecen en la búsqueda al pulsar F5.
-- Una ventana abierta en un disco USB puede impedir expulsarlo.
-- Un archivo con varios enlaces físicos aparece en la búsqueda con un solo nombre.
+## License
+
+[MIT](LICENSE)
