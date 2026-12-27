@@ -98,7 +98,20 @@ def frame(h):
 def on_top(h):
     r = w.RECT()
     rect(h, c.byref(r))
-    return top(under(w.POINT((r.left+r.right)//2, (r.top+r.bottom)//2)), 2) == h
+    return over(r) == h
+
+
+def over(r):
+    return top(under(w.POINT((r.left+r.right)//2, (r.top+r.bottom)//2)), 2)
+
+
+def culprit(h):
+    r, name, title = w.RECT(), c.create_unicode_buffer(100), c.create_unicode_buffer(200)
+    rect(h, c.byref(r))
+    other = over(r)
+    u.GetClassNameW(H(other), name, 100)
+    get_title(other, title, 200)
+    return f"{name.value} «{title.value}»"
 
 
 class Startup(c.Structure):
@@ -209,7 +222,7 @@ def measure(path, exe, ready=False):
                         last, previous = now, current
                     elif now-last >= 1.2:
                         if cloaked(h) or not on_top(h):
-                            raise RuntimeError("Something covers the window")
+                            raise RuntimeError("Something covers the window: " + culprit(h))
                         return round((last-start)*1000)
                     sleep(.004)
             finally:
