@@ -98,9 +98,61 @@ def on_top(h):
     return top(under(w.POINT((r.left+r.right)//2, (r.top+r.bottom)//2)), 2) == h
 
 
+class Startup(c.Structure):
+    _fields_ = [("cb", w.DWORD), ("names", w.LPWSTR*3), ("numbers", w.DWORD*8), ("show", w.WORD), ("size", w.WORD), ("more", P), ("std", H*3)]
+
+
+class Started(c.Structure):
+    _fields_ = [("process", H), ("thread", H), ("pid", w.DWORD), ("tid", w.DWORD)]
+
+
+class Label(c.Structure):
+    _fields_ = [("sid", P), ("attributes", w.DWORD)]
+
+
+def plain_token():
+    """GitHub runs everything as administrator, where Rastro keeps no window waiting. People do not."""
+    if not c.windll.shell32.IsUserAnAdmin():
+        return None
+    adv = c.WinDLL("advapi32", use_last_error=True)
+    kernel = c.WinDLL("kernel32", use_last_error=True)
+    bind(kernel.GetCurrentProcess, H)
+    bind(adv.OpenProcessToken, I, H, w.DWORD, P)
+    bind(adv.CreateRestrictedToken, I, H, w.DWORD, w.DWORD, P, w.DWORD, P, w.DWORD, P, P)
+    bind(adv.ConvertStringSidToSidW, I, w.LPCWSTR, P)
+    bind(adv.SetTokenInformation, I, H, I, P, w.DWORD)
+    mine, token, sid = H(), H(), P()
+    # LUA_TOKEN: what Windows itself gives an administrator who has not accepted the prompt. Then medium integrity.
+    if not (adv.OpenProcessToken(kernel.GetCurrentProcess(), 0xF01FF, c.byref(mine))
+            and adv.CreateRestrictedToken(mine, 4, 0, None, 0, None, 0, None, c.byref(token))
+            and adv.ConvertStringSidToSidW("S-1-16-8192", c.byref(sid))
+            and adv.SetTokenInformation(token, 25, c.byref(Label(sid, 0x20)), c.sizeof(Label))):
+        raise c.WinError(c.get_last_error())
+    return token
+
+
+def launch(exe, argument, cwd=None):
+    """Opens it as a normal user and returns its process number."""
+    if TOKEN is None:
+        return subprocess.Popen([exe, argument], cwd=cwd).pid
+    adv = c.WinDLL("advapi32", use_last_error=True)
+    bind(adv.CreateProcessAsUserW, I, H, w.LPCWSTR, w.LPWSTR, P, P, I, w.DWORD, P, w.LPCWSTR, P, P)
+    startup, started = Startup(cb=c.sizeof(Startup)), Started()
+    line = c.create_unicode_buffer(subprocess.list2cmdline([str(exe), argument]))
+    if not adv.CreateProcessAsUserW(TOKEN, None, line, None, None, 0, 0, None, str(cwd) if cwd else None, c.byref(startup), c.byref(started)):
+        raise c.WinError(c.get_last_error())
+    shut = bind(c.windll.kernel32.CloseHandle, I, H)
+    shut(started.process)
+    shut(started.thread)
+    return started.pid
+
+
+TOKEN = plain_token()
+
+
 def waiting(exe):
     """Deja una ventana preparada y la devuelve con su proceso."""
-    subprocess.Popen([exe, "--standby"], cwd=Path(exe).parent)
+    launch(exe, "--standby", Path(exe).parent)
     end = perf_counter() + 10
     while perf_counter() < end:
         if h := find(None, None, "RastroVentana", "Rastro en espera"):
@@ -120,12 +172,12 @@ def measure(path, exe, ready=False):
     if path == paths[0]:
         names.append("usuarios")
     start = perf_counter()
-    proc = subprocess.Popen([exe or "explorer.exe", path])
+    opened = launch(exe, path) if exe else subprocess.Popen(["explorer.exe", path]).pid
     title, pid = c.create_unicode_buffer(512), w.DWORD()
     while perf_counter()-start < 15:
         for h in set(windows(cls))-existing:
             owner(h, c.byref(pid))
-            if not visible(h) or cloaked(h) or (exe and pid.value != (holder if ready else proc.pid)):
+            if not visible(h) or cloaked(h) or (exe and pid.value != (holder if ready else opened)):
                 continue
             get_title(h, title, len(title))
             if not any(name in title.value.lower() for name in names):
