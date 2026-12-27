@@ -22,6 +22,7 @@ use crate::{
     lang::{self, Text},
     folder::wide,
     install::{self, SETTINGS, VERSION},
+    standby,
     style::{self, Theme, draw, fill, round},
     window,
 };
@@ -35,13 +36,14 @@ const FIRST: usize = 10;
 const WIDTH: i32 = 510;
 const HEIGHT: i32 = FOOT + 72;
 const MARGIN: i32 = 24;
-const FOOT: i32 = 560;
+const FOOT: i32 = 548;
 const BUTTON_WIDTH: i32 = 174;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Choice {
     Resume,
     Thumbs,
+    Resident,
     Panel,
     AutoPanel,
     FastCopy,
@@ -53,11 +55,11 @@ enum Choice {
 }
 
 const TITLES: [(Text, &str, i32); 5] = [
-    (Text("General", "General"), "\u{E713}", 14),
-    (Text("Vista previa", "Preview"), "\u{E7B3}", 148),
-    (Text("Transferencia de archivos", "File transfers"), "\u{E8C8}", 252),
-    (Text("Integración con Windows", "Windows integration"), "\u{E770}", 356),
-    (Text("Actualizaciones", "Updates"), "\u{E72C}", 490),
+    (Text("General", "General"), "\u{E713}", 12),
+    (Text("Vista previa", "Preview"), "\u{E7B3}", 166),
+    (Text("Transferencia de archivos", "File transfers"), "\u{E8C8}", 262),
+    (Text("Integración con Windows", "Windows integration"), "\u{E770}", 358),
+    (Text("Actualizaciones", "Updates"), "\u{E72C}", 482),
 ];
 
 /// Si es la primera vez que se abre; la siguiente ya no.
@@ -66,21 +68,22 @@ pub fn first_time() -> bool {
 }
 
 /// Posiciones en unidades a 96 ppp, en orden de tabulación.
-const CHOICES: [(Choice, Text, i32); 10] = [
-    (Choice::Resume, Text("Restaurar las pestañas de la sesión anterior", "Restore tabs from the previous session"), 42),
-    (Choice::Thumbs, Text("Mostrar archivos como miniaturas", "Show files as thumbnails"), 72),
-    (Choice::Panel, Text("Mostrar siempre el panel de vista previa", "Always show the preview pane"), 176),
-    (Choice::AutoPanel, Text("Abrir el panel al seleccionar un archivo compatible", "Open the pane when a supported file is selected"), 206),
-    (Choice::FastCopy, Text("Usar Rastro para copiar y mover archivos", "Use Rastro to copy and move files"), 280),
-    (Choice::Verify, Text("Verificar la integridad de cada archivo después de copiarlo", "Verify the integrity of each file after copying"), 310),
+const CHOICES: [(Choice, Text, i32); 11] = [
+    (Choice::Resume, Text("Restaurar las pestañas de la sesión anterior", "Restore tabs from the previous session"), 38),
+    (Choice::Thumbs, Text("Mostrar archivos como miniaturas", "Show files as thumbnails"), 66),
+    (Choice::Resident, Text("Dejar una ventana preparada para abrir antes", "Keep a window ready so it opens faster"), 94),
+    (Choice::Panel, Text("Mostrar siempre el panel de vista previa", "Always show the preview pane"), 192),
+    (Choice::AutoPanel, Text("Abrir el panel al seleccionar un archivo compatible", "Open the pane when a supported file is selected"), 220),
+    (Choice::FastCopy, Text("Usar Rastro para copiar y mover archivos", "Use Rastro to copy and move files"), 288),
+    (Choice::Verify, Text("Verificar la integridad de cada archivo después de copiarlo", "Verify the integrity of each file after copying"), 316),
     (Choice::Folders, Text("Usar Rastro como explorador de carpetas predeterminado", "Use Rastro as the default file manager"), 384),
-    (Choice::Menu, Text("Añadir «Abrir en Rastro» al menú contextual de las carpetas", "Add “Open in Rastro” to the folder context menu"), 414),
-    (Choice::Desktop, Text("Crear un acceso directo en el escritorio", "Create a desktop shortcut"), 444),
-    (Choice::AutoCheck, Text("Buscar actualizaciones automáticamente", "Automatically check for updates"), 518),
+    (Choice::Menu, Text("Añadir «Abrir en Rastro» al menú contextual de las carpetas", "Add “Open in Rastro” to the folder context menu"), 412),
+    (Choice::Desktop, Text("Crear un acceso directo en el escritorio", "Create a desktop shortcut"), 440),
+    (Choice::AutoCheck, Text("Buscar actualizaciones automáticamente", "Automatically check for updates"), 508),
 ];
 
 /// La fila del idioma, con su lista desplegable.
-const LANGUAGE_TOP: i32 = 102;
+const LANGUAGE_TOP: i32 = 124;
 
 /// Qué hace el botón de abajo.
 #[derive(Clone, Copy, PartialEq)]
@@ -123,6 +126,12 @@ pub fn set_favorite(path: &str, on: bool) -> bool {
 
 pub fn thumbs() -> bool {
     install::read_number(SETTINGS, "Thumbs") == Some(1)
+}
+
+/// Deja una ventana hecha y sin enseñar. Sí, salvo que se quite. En la copia de la Store al revés: no se pone al día
+/// mientras quede algo suyo abierto.
+pub fn resident() -> bool {
+    install::read_number(SETTINGS, "Resident").map_or_else(|| !install::is_store_copy(), |on| on == 1)
 }
 
 pub fn panel() -> bool {
@@ -184,7 +193,7 @@ struct Fonts {
 
 struct Settings {
     window: HWND,
-    checks: [HWND; 10],
+    checks: [HWND; 11],
     language: HWND,
     button: HWND,
     status: RefCell<String>,
@@ -231,11 +240,12 @@ pub fn open(owner: HWND, text: &str, action: Action) {
             CreateWindowExW(0, w!("BUTTON"), wide(text).as_ptr(), style, 0, 0, 0, 0, window, id as HMENU, instance, null())
         };
         let options = install::options();
-        let mut checks = [null_mut(); 10];
+        let mut checks = [null_mut(); 11];
         for (i, (choice, text, _)) in CHOICES.into_iter().enumerate() {
             let (on, usable) = match choice {
                 Choice::Resume => (resumes(), true),
                 Choice::Thumbs => (thumbs(), true),
+                Choice::Resident => (resident() && (installed || store), installed || store),
                 Choice::Panel => (panel(), true),
                 Choice::AutoPanel => (auto_panel(), true),
                 Choice::FastCopy => (fast_copy(), true),
@@ -256,8 +266,8 @@ pub fn open(owner: HWND, text: &str, action: Action) {
             SendMessageW(language, CB_ADDSTRING, 0, wide(name).as_ptr() as LPARAM);
         }
         SendMessageW(language, CB_SETCURSEL, lang::chosen_at(), 0);
-        // El orden de tabulación sigue al de la pantalla: va detrás de las miniaturas.
-        SetWindowPos(language, checks[1], 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        // El orden de tabulación sigue al de la pantalla: va detrás de la ventana preparada.
+        SetWindowPos(language, checks[2], 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         let dpi = GetDpiForWindow(owner);
         let settings = Rc::new(Settings {
             window,
@@ -373,6 +383,7 @@ impl Settings {
                 }
             }),
             Choice::Thumbs => keep("Thumbs").inspect(|_| window::use_thumbs(on)),
+            Choice::Resident => keep("Resident").inspect(|_| if on { standby::prepare() } else { standby::dismiss() }),
             Choice::Panel => keep("Panel").inspect(|_| window::use_panel(on)),
             Choice::AutoPanel => keep("AutoPanel"),
             Choice::FastCopy => keep("FastCopy").inspect(|_| unsafe {

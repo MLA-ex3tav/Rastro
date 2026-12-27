@@ -1,4 +1,8 @@
-"""Compare visible folder opening times on an interactive Windows desktop."""
+"""Compare visible folder opening times on an interactive Windows desktop.
+
+    python scripts/measure-windows.py rastro.exe [rastro-anterior.exe]   escribe web/benchmark.js
+    python scripts/measure-windows.py --grande rastro.exe                carpetas de hasta 100.000 archivos, solo lo enseña
+"""
 import ctypes as c
 from ctypes import wintypes as w
 from datetime import date
@@ -36,7 +40,9 @@ release = bind(u.ReleaseDC, I, H, H)
 make_dc = bind(g.CreateCompatibleDC, H, H)
 make_bitmap = bind(g.CreateCompatibleBitmap, H, H, I, I)
 select = bind(g.SelectObject, H, H, H)
-paint = bind(u.PrintWindow, I, H, H, I)
+under, top = bind(u.WindowFromPoint, H, w.POINT), bind(u.GetAncestor, H, H, w.UINT)
+cloak = bind(c.windll.dwmapi.DwmGetWindowAttribute, c.c_long, H, w.DWORD, P, w.DWORD)
+blt = bind(g.BitBlt, I, H, I, I, I, I, H, I, I, w.DWORD)
 pixels = bind(g.GetDIBits, I, H, H, I, I, P, P, I)
 delete = bind(g.DeleteObject, I, H)
 delete_dc = bind(g.DeleteDC, I, H)
@@ -48,7 +54,15 @@ def windows(cls):
         yield h
 
 
+def cloaked(h):
+    """Ya mostrada para Windows, pero sin salir en la pantalla."""
+    value = w.DWORD()
+    cloak(h, 14, c.byref(value), 4)
+    return value.value
+
+
 def frame(h):
+    # What the screen shows, so opening animations count and the program is not disturbed.
     # Hash only the central list area. No screenshots are saved.
     r = w.RECT()
     if not rect(h, c.byref(r)):
@@ -56,24 +70,21 @@ def frame(h):
     width, height = r.right-r.left, r.bottom-r.top
     if width < 200 or height < 160:
         raise RuntimeError("Invalid window size")
+    x, y = r.left+int(width*.3), r.top+int(height*.3)
+    width, height = int(width*.45), int(height*.5)
     src = screen(None)
     dc = make_dc(src)
     bmp = make_bitmap(src, width, height)
     old = select(dc, bmp)
     try:
-        if not paint(h, dc, 2):
-            raise RuntimeError("PrintWindow failed")
+        if not blt(dc, 0, 0, width, height, src, x, y, 0xCC0020):
+            raise RuntimeError("BitBlt failed")
         select(dc, old)
         header = (I*10)(40, width, -height, 0x200001)
         buf = c.create_string_buffer(width*height*4)
         if pixels(dc, bmp, 0, height, buf, header, 0) != height:
             raise RuntimeError("Incomplete frame")
-        digest = hashlib.sha256()
-        data = memoryview(buf).cast('B')
-        for y in range(int(height*.3), int(height*.9)):
-            start = y*width*4
-            digest.update(data[start+int(width*.3)*4:start+int(width*.75)*4])
-        return digest.digest()
+        return hashlib.sha256(buf).digest()
     finally:
         select(dc, old)
         delete(bmp)
@@ -81,9 +92,30 @@ def frame(h):
         release(None, src)
 
 
-def measure(path, exe):
+def on_top(h):
+    r = w.RECT()
+    rect(h, c.byref(r))
+    return top(under(w.POINT((r.left+r.right)//2, (r.top+r.bottom)//2)), 2) == h
+
+
+def waiting(exe):
+    """Deja una ventana preparada y la devuelve con su proceso."""
+    subprocess.Popen([exe, "--standby"], cwd=Path(exe).parent)
+    end = perf_counter() + 10
+    while perf_counter() < end:
+        if h := find(None, None, "RastroVentana", "Rastro en espera"):
+            sleep(1)
+            pid = w.DWORD()
+            owner(h, c.byref(pid))
+            return h, pid.value
+        sleep(.05)
+    raise RuntimeError("No window waiting: this build has no --standby")
+
+
+def measure(path, exe, ready=False):
     cls = "RastroVentana" if exe else "CabinetWClass"
-    existing = set(windows(cls))
+    held, holder = waiting(exe) if ready else (None, 0)
+    existing = set(windows(cls)) - {held}
     names = [Path(path).name.lower()]
     if path == paths[0]:
         names.append("usuarios")
@@ -93,7 +125,7 @@ def measure(path, exe):
     while perf_counter()-start < 15:
         for h in set(windows(cls))-existing:
             owner(h, c.byref(pid))
-            if not visible(h) or (exe and pid.value != proc.pid):
+            if not visible(h) or cloaked(h) or (exe and pid.value != (holder if ready else proc.pid)):
                 continue
             get_title(h, title, len(title))
             if not any(name in title.value.lower() for name in names):
@@ -106,6 +138,8 @@ def measure(path, exe):
                     if current != previous:
                         last, previous = now, current
                     elif now-last >= 1.2:
+                        if cloaked(h) or not on_top(h):
+                            raise RuntimeError("Something covers the window")
                         return round((last-start)*1000)
                     sleep(.004)
             finally:
@@ -129,7 +163,32 @@ def check(name):
     return exe, version, hashlib.sha256(exe.read_bytes()).hexdigest()
 
 
+def big(name):
+    """Las carpetas que publican otros exploradores. No toca la web."""
+    exe = check(name)[0]
+    base = Path(os.environ["LOCALAPPDATA"]) / "RastroPruebas" / "aperturas"
+    folders = {}
+    for count in (0, 1_000, 10_000, 100_000):
+        folder = folders[count] = base / f"carpeta-{count}"
+        folder.mkdir(parents=True, exist_ok=True)
+        for i in range(len(os.listdir(folder)), count):
+            (folder / f"archivo_{i:06}.txt").touch()
+    sleep(5)
+    apps = {"Explorador": (None, False), "Rastro desde cero": (exe, False), "Rastro preparado": (exe, True)}
+    for count, folder in folders.items():
+        times = {label: [] for label in apps}
+        for attempt in range(4):
+            for label, (app, ready) in apps.items():
+                took = measure(str(folder), app, ready)
+                # La primera no cuenta: es la que carga la caché del disco.
+                if attempt:
+                    times[label].append(took)
+        print(f"{count:>7} archivos | " + " | ".join(f"{k}: {median(v)} ms {v}" for k, v in times.items()), flush=True)
+
+
 def main():
+    if sys.argv[1] == "--grande":
+        return big(sys.argv[2])
     # Optional second executable: the previous version, measured in the same run.
     apps = [check(name) for name in sys.argv[1:3]]
     exe, version, _ = apps[0]

@@ -13,6 +13,8 @@ use std::{
     time::Instant,
 };
 
+use rayon::prelude::*;
+
 use crate::{
     copy::{self, Job, Order, Phase, REAL_LIMITS},
     filter::Filter,
@@ -21,7 +23,31 @@ use crate::{
     measure::{self, Known},
     mount,
     picture::Picture,
+    trash,
 };
+
+fn remove_tree_fast(path: &Path) {
+    if !path.exists() {
+        return;
+    }
+    if copy::disk_of(path).solid {
+        let _ = trash::wipe(0, &[copy::long(&path.to_string_lossy())]);
+        if !path.exists() {
+            return;
+        }
+    }
+    let _ = fs::remove_dir_all(path);
+}
+
+fn write_many<F: Fn(usize) + Sync + Send>(dir: &Path, count: usize, f: F) {
+    if copy::disk_of(dir).solid {
+        (0..count).into_par_iter().for_each(f);
+    } else {
+        for i in 0..count {
+            f(i);
+        }
+    }
+}
 
 struct TempDir {
     path: PathBuf,
@@ -46,7 +72,7 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        remove_tree_fast(&self.path);
     }
 }
 
@@ -153,14 +179,30 @@ fn run_job(order: Order, jobs_dir: &Path) {
 #[ignore]
 fn folder_read_5000() {
     let tmp = TempDir::new("folder-read");
-    for i in 0..5_000 {
+    write_many(&tmp.path, 5_000, |i| {
         let p = tmp.join(&format!("archivo_{i:04}.txt"));
         fs::write(&p, b"rastro").unwrap();
-    }
+    });
     let dir = tmp.path.to_string_lossy().into_owned();
     bench("folder_read_5000", "Leer carpeta (5.000 archivos)", "io", 1, 5, "5.000 archivos", || {
         let rows = folder::read(&dir, false).unwrap();
         assert_eq!(rows.len(), 5_000);
+    });
+}
+
+/// Leer y ordenar, que es lo que se espera antes de ver la lista.
+#[test]
+#[ignore]
+fn big_folder_100000() {
+    let tmp = TempDir::new("folder-big");
+    write_many(&tmp.path, 100_000, |i| {
+        fs::File::create(tmp.join(&format!("archivo_{i:06}.txt"))).unwrap();
+    });
+    let dir = tmp.path.to_string_lossy().into_owned();
+    bench("big_folder_100000", "Leer y ordenar carpeta (100.000 archivos)", "io", 1, 5, "100.000 archivos vacíos", || {
+        let mut rows = folder::read(&dir, false).unwrap();
+        folder::sort(&mut rows, Key::Name, false);
+        assert_eq!(rows.len(), 100_000);
     });
 }
 
@@ -236,22 +278,20 @@ fn index_filter_gather_100k() {
     });
 }
 
-#[test]
-#[ignore]
-fn copy_small_1000() {
+fn copy_small(name: &str, label: &str, count: usize, runs: usize, detail: &str) {
     let tmp = TempDir::new("copy-small");
     let src = tmp.join("src");
     let jobs = tmp.join("jobs");
     fs::create_dir_all(&src).unwrap();
     fs::create_dir_all(&jobs).unwrap();
     let payload = synthetic_bytes(4096, 17);
-    for i in 0..1_000 {
+    write_many(&src, count, |i| {
         fs::write(src.join(format!("f_{i:04}.bin")), &payload).unwrap();
-    }
+    });
     let sources = vec![src.to_string_lossy().into_owned()];
 
     let mut samples = Vec::new();
-    for run in 0..6 {
+    for run in 0..=runs {
         let dst = tmp.join(&format!("dst_{run}"));
         fs::create_dir_all(&dst).unwrap();
         let order = Order::new(&dst.to_string_lossy(), &sources, false, false).unwrap();
@@ -261,9 +301,22 @@ fn copy_small_1000() {
         if run > 0 {
             samples.push(ms);
         }
-        let _ = fs::remove_dir_all(&dst);
+        remove_tree_fast(&dst);
     }
-    emit("copy_small_1000", "Copiar 1.000 archivos pequeños", "io", samples, "1.000 x 4 KB");
+    emit(name, label, "io", samples, detail);
+}
+
+#[test]
+#[ignore]
+fn copy_small_1000() {
+    copy_small("copy_small_1000", "Copiar 1.000 archivos pequeños", 1_000, 5, "1.000 x 4 KB");
+}
+
+/// Las pruebas `big_` son las que publican otros exploradores; el bot solo las corre con `-Big`.
+#[test]
+#[ignore]
+fn big_copy_10000() {
+    copy_small("big_copy_10000", "Copiar 10.000 archivos pequeños", 10_000, 3, "10.000 x 4 KB (40 MB)");
 }
 
 #[test]
@@ -319,10 +372,10 @@ fn real_tree(folder: &Path) {
     for d in 0..30 {
         fs::create_dir_all(folder.join(format!("c{d:02}"))).unwrap();
     }
-    for i in 0..1_200usize {
+    write_many(folder, 1_200, |i| {
         let size = 1024 + (i.wrapping_mul(2654435761) >> 7) % (if i % 3 == 0 { 359 << 10 } else { 50 << 10 });
         fs::write(folder.join(format!("c{:02}", i * 7 % 30)).join(format!("f{i:04}.bin")), &data[..size]).unwrap();
-    }
+    });
     settle(folder);
 }
 
@@ -343,7 +396,7 @@ fn copy_cold(name: &str, label: &str, from: &TempDir, to: &TempDir, make: impl F
             run_job(order, &jobs);
             settle(&dst);
             let ms = start.elapsed().as_secs_f64() * 1000.0;
-            let _ = fs::remove_dir_all(&dst);
+            remove_tree_fast(&dst);
             ms
         })
         .collect();
@@ -429,9 +482,9 @@ fn pack_zip_500() {
     fs::create_dir_all(&src).unwrap();
     fs::create_dir_all(&jobs).unwrap();
     let text = "Linea de prueba de Rastro para compresion ZIP.\n".repeat(128);
-    for i in 0..500 {
+    write_many(&src, 500, |i| {
         fs::write(src.join(format!("doc_{i:04}.txt")), &text).unwrap();
-    }
+    });
     let sources = vec![src.to_string_lossy().into_owned()];
 
     let mut samples = Vec::new();
@@ -445,7 +498,7 @@ fn pack_zip_500() {
         if run > 0 {
             samples.push(ms);
         }
-        let _ = fs::remove_dir_all(&out_dir);
+        remove_tree_fast(&out_dir);
     }
     emit("pack_zip_500", "Comprimir ZIP (500 archivos)", "io", samples, "500 archivos de texto");
 }
@@ -469,7 +522,7 @@ fn extract_zip_tree() {
             run_job(Order::unpack_to(&zip, &out.to_string_lossy()).unwrap(), &jobs);
             let ms = start.elapsed().as_secs_f64() * 1000.0;
             assert_eq!(files_in(&out).len(), 1_200);
-            let _ = fs::remove_dir_all(&out);
+            remove_tree_fast(&out);
             ms
         })
         .collect();
@@ -527,25 +580,23 @@ fn late_details_50k() {
     });
 }
 
-#[test]
-#[ignore]
-fn extract_zip_500() {
+fn extract_small(name: &str, label: &str, count: usize, runs: usize, detail: &str) {
     let tmp = TempDir::new("unpack-zip");
     let src = tmp.join("carpeta");
     let jobs = tmp.join("jobs");
     fs::create_dir_all(&src).unwrap();
     fs::create_dir_all(&jobs).unwrap();
     let text = "Linea de prueba de Rastro para extraccion ZIP.\n".repeat(128);
-    for i in 0..500 {
+    write_many(&src, count, |i| {
         fs::write(src.join(format!("doc_{i:04}.txt")), &text).unwrap();
-    }
+    });
     let sources = vec![src.to_string_lossy().into_owned()];
     let pack_order = Order::pack(&sources, &tmp.path.to_string_lossy()).unwrap();
     let zip_path = PathBuf::from(&pack_order.to);
     run_job(pack_order, &jobs);
 
     let mut samples = Vec::new();
-    for run in 0..6 {
+    for run in 0..=runs {
         let out_dir = tmp.join(&format!("out_{run}"));
         fs::create_dir_all(&out_dir).unwrap();
         let order = Order::unpack_to(&zip_path.to_string_lossy(), &out_dir.to_string_lossy()).unwrap();
@@ -555,10 +606,22 @@ fn extract_zip_500() {
         if run > 0 {
             samples.push(ms);
         }
-        assert_eq!(files_in(&out_dir).len(), 500);
-        let _ = fs::remove_dir_all(&out_dir);
+        assert_eq!(files_in(&out_dir).len(), count);
+        remove_tree_fast(&out_dir);
     }
-    emit("extract_zip_500", "Extraer ZIP (500 archivos)", "io", samples, "500 archivos");
+    emit(name, label, "io", samples, detail);
+}
+
+#[test]
+#[ignore]
+fn extract_zip_500() {
+    extract_small("extract_zip_500", "Extraer ZIP (500 archivos)", 500, 5, "500 archivos");
+}
+
+#[test]
+#[ignore]
+fn big_extract_10000() {
+    extract_small("big_extract_10000", "Extraer ZIP (10.000 archivos)", 10_000, 3, "10.000 archivos de 6 KB");
 }
 
 /// Extrae el comprimido que se le diga, para compararse con otros programas:
@@ -669,9 +732,9 @@ fn iso_create_500() {
     let src = tmp.join("carpeta");
     fs::create_dir_all(&src).unwrap();
     let payload = synthetic_bytes(4096, 13);
-    for i in 0..500 {
+    write_many(&src, 500, |i| {
         fs::write(src.join(format!("archivo_{i:04}.bin")), &payload).unwrap();
-    }
+    });
     let sources = vec![src.to_string_lossy().into_owned()];
     let mut samples = Vec::new();
     for run in 0..6 {
@@ -727,18 +790,18 @@ fn iso_mount_unmount() {
 #[test]
 #[ignore]
 fn delete_tree_5000() {
-    use crate::{shell, trash, undo::{self, Step}};
+    use crate::{shell, undo::{self, Step}};
     shell::start();
     let tmp = TempDir::new("delete-tree");
     let make = |name: &str| {
         let root = tmp.join(name);
-        for i in 0..5_000 {
-            let folder = root.join(format!("d{:03}", i / 25));
-            if i % 25 == 0 {
-                fs::create_dir_all(&folder).unwrap();
-            }
-            fs::write(folder.join(format!("f{i}.js")), b"modulo de prueba").unwrap();
+        for d in 0..200 {
+            fs::create_dir_all(root.join(format!("d{d:03}"))).unwrap();
         }
+        write_many(&root, 5_000, |i| {
+            let folder = root.join(format!("d{:03}", i / 25));
+            fs::write(folder.join(format!("f{i}.js")), b"modulo de prueba").unwrap();
+        });
         root
     };
     let text = |p: &Path| p.to_string_lossy().into_owned();
@@ -767,7 +830,7 @@ fn delete_tree_5000() {
                 assert!(matches!(steps[0], Step::Restore { .. } | Step::Binned { .. }));
                 assert_eq!(undo::undo(0, &steps), undo::Outcome::Done(0));
             }
-            let _ = fs::remove_dir_all(&root);
+            remove_tree_fast(&root);
         }
     }
     let names = [("recycle_windows", "Papelera con Windows"), ("recycle_rastro", "Papelera con Rastro"), ("erase_windows", "Borrar con Windows"), ("erase_rastro", "Borrar con Rastro")];

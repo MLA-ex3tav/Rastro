@@ -4,7 +4,7 @@
 use std::{
     ffi::c_void,
     fs, io,
-    os::windows::process::CommandExt,
+    os::windows::{io::AsRawHandle, process::CommandExt},
     path::{Path, PathBuf},
     process::Command,
     ptr::{null, null_mut},
@@ -38,11 +38,12 @@ use crate::{
     folder::wide,
     shell,
     style::text_of,
-    copier, copy, measure,
+    copier, copy, measure, standby,
     window::{CLASS, known_folder},
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const WARM: &str = "--warm";
 /// Datos propios: cuándo se buscó la última actualización.
 pub const SETTINGS: &str = r"Software\Rastro";
 const ENTRY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Rastro";
@@ -229,6 +230,7 @@ pub fn install(options: Options) -> io::Result<()> {
 /// La Microsoft Store solo reconoce esta copia; la descarga directa sigue siendo la de arriba.
 pub fn install_machine(options: Options) -> io::Result<()> {
     replace_at(&machine_home(), &fs::read(std::env::current_exe()?)?)?;
+    warm(&machine_target());
     register_machine()?;
     let exe = machine_target();
     if let Some(link) = shortcut(&FOLDERID_CommonPrograms) {
@@ -373,10 +375,21 @@ fn give_folders_back(classes: &str, before: &str, exe: &Path) -> io::Result<()> 
 
 /// Pone otro ejecutable en su sitio. Windows deja renombrar un programa abierto, pero no sobrescribirlo.
 pub fn replace(bytes: &[u8]) -> io::Result<()> {
-    replace_at(&home(), bytes)
+    replace_at(&home(), bytes)?;
+    warm(&target());
+    Ok(())
+}
+
+/// Abre y cierra el programa recién puesto, sin ventana: el antivirus lo revisa ahora y no al volver a abrirse.
+fn warm(exe: &Path) {
+    let Ok(mut child) = Command::new(exe).arg(WARM).spawn() else { return };
+    unsafe { WaitForSingleObject(child.as_raw_handle(), 10_000) };
+    let _ = child.try_wait();
 }
 
 fn replace_at(home: &Path, bytes: &[u8]) -> io::Result<()> {
+    // La que espera es de la versión que se va.
+    standby::dismiss();
     fs::create_dir_all(home)?;
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_nanos());
     let (exe, new, old) = (home.join("rastro.exe"), home.join(format!("rastro-nuevo-{stamp}.exe")), home.join(format!("{OLD}{stamp}.exe")));
@@ -496,7 +509,7 @@ pub fn ensure_elevated(parameters: &str) -> Option<i32> {
     Some(run_elevated(&exe, &format!("{parameters} {ELEVATED}")).unwrap_or(1))
 }
 
-fn elevated() -> bool {
+pub(crate) fn elevated() -> bool {
     elevation() == Some(true)
 }
 

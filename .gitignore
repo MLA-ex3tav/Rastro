@@ -1,4 +1,6 @@
 /target
+/.cargo/local.toml
+__pycache__/
 /perf/history.jsonl
 /perf/latest.json
 /perf/latest-report.md

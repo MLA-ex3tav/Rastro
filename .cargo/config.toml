@@ -1,3 +1,6 @@
+# Lo propio de cada equipo, sin subir: por ejemplo `[build] target-dir`, para compilar fuera de OneDrive.
+include = [{ path = "local.toml", optional = true }]
+
 # Sin depender de VCRUNTIME140.dll, que un Windows recién instalado no trae.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]

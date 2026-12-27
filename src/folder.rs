@@ -185,7 +185,19 @@ pub fn read_ahead(folder: String) {
     let (send, when) = mpsc::channel();
     let reading = thread::spawn(move || {
         let _ = send.send(changed(&path));
-        read(&path, shows_hidden())
+        let rows = read(&path, shows_hidden());
+        if let Ok(rows) = &rows {
+            let mut kinds: Vec<String> = Vec::new();
+            for row in rows.iter().take(500).filter(|r| !r.dir) {
+                let kind = row.extension();
+                if kinds.len() < 12 && !kinds.contains(&kind) {
+                    kinds.push(kind);
+                }
+            }
+            // Mientras se crea la ventana. Lo que Windows ya ha buscado una vez lo da al momento.
+            thread::spawn(move || crate::window::ask_kinds(&kinds));
+        }
+        rows
     });
     *AHEAD.lock().unwrap() = Some((folder, when, reading));
 }
@@ -230,7 +242,8 @@ pub fn read(folder: &str, show_hidden: bool) -> io::Result<Vec<Row>> {
         return allowed.unwrap_or(Err(error));
     }
     let _guard = Find(handle);
-    let mut rows = Vec::with_capacity(64);
+    // Primero solo se apunta lo que dice Windows, todo seguido; las filas se hacen después, entre varios hilos si son muchas.
+    let (mut names, mut found) = (Vec::<u16>::new(), Vec::with_capacity(64));
     loop {
         let raw = &data.cFileName;
         let len = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
@@ -238,11 +251,19 @@ pub fn read(folder: &str, show_hidden: bool) -> io::Result<Vec<Row>> {
         if !dots {
             let size = ((data.nFileSizeHigh as u64) << 32) | data.nFileSizeLow as u64;
             let modified = ((data.ftLastWriteTime.dwHighDateTime as u64) << 32) | data.ftLastWriteTime.dwLowDateTime as u64;
-            rows.extend(entry(&base, String::from_utf16_lossy(&raw[..len]), data.dwFileAttributes, size, modified, rows.len() as u32, show_hidden));
+            found.push((names.len(), len, data.dwFileAttributes, size, modified));
+            names.extend_from_slice(&raw[..len]);
         }
         if unsafe { FindNextFileW(handle, &mut data) } == 0 {
             break;
         }
+    }
+    let row = |&(at, len, attributes, size, modified): &(usize, usize, u32, u64, u64)| {
+        entry(&base, String::from_utf16_lossy(&names[at..at + len]), attributes, size, modified, 0, show_hidden)
+    };
+    let mut rows: Vec<Row> = if found.len() < 4_000 { found.iter().filter_map(row).collect() } else { found.par_iter().filter_map(row).collect() };
+    for (seq, row) in rows.iter_mut().enumerate() {
+        row.seq = seq as u32;
     }
     Ok(rows)
 }

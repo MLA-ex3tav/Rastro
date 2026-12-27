@@ -1,6 +1,11 @@
 fn main() {
     println!("cargo:rerun-if-changed=assets");
     translations();
+    // Se cargan al usarlas: ninguna hace falta para ver la ventana.
+    for library in ["d2d1", "dwrite", "winhttp", "rstrtmgr", "userenv", "msimg32", "bcrypt"] {
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{library}.dll");
+    }
+    println!("cargo:rustc-link-arg-bins=delayimp.lib");
     let version = std::env::var("CARGO_PKG_VERSION").unwrap();
     let macros = [format!("VERSION_NUMBERS={},0", version.replace('.', ",")), format!("VERSION_TEXT=\"{version}\"")];
     embed_resource::compile("assets/rastro.rc", macros).manifest_required().unwrap();

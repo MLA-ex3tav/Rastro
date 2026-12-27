@@ -183,6 +183,14 @@ impl Drop for Watch {
     }
 }
 
+/// El icono propio de algo que está en el disco.
+pub fn own_icon(path: &str) -> Option<i32> {
+    let mut info: SHFILEINFOW = unsafe { std::mem::zeroed() };
+    let size = size_of::<SHFILEINFOW>() as u32;
+    let ok = unsafe { SHGetFileInfoW(wide(path).as_ptr(), 0, &mut info, size, SHGFI_SYSICONINDEX | SHGFI_SMALLICON) };
+    (ok != 0).then_some(info.iIcon)
+}
+
 impl App {
     pub fn new(notify: impl Fn(Event) + Send + Sync + 'static) -> &'static App {
         let app: &App = Box::leak(Box::new(App {
@@ -405,11 +413,8 @@ impl App {
         thread::spawn(move || {
             unsafe { CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED as u32) };
             for path in jobs {
-                let mut info: SHFILEINFOW = unsafe { std::mem::zeroed() };
-                let size = size_of::<SHFILEINFOW>() as u32;
-                let ok = unsafe { SHGetFileInfoW(wide(&path).as_ptr(), 0, &mut info, size, SHGFI_SYSICONINDEX | SHGFI_SMALLICON) };
-                if ok != 0 {
-                    self.send(Event::Icon { path, icon: info.iIcon });
+                if let Some(icon) = own_icon(&path) {
+                    self.send(Event::Icon { path, icon });
                 }
             }
         });

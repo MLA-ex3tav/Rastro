@@ -35,6 +35,7 @@ mod settings;
 mod setup;
 mod shell;
 mod sqlite;
+mod standby;
 mod style;
 mod syntax;
 mod trash;
@@ -48,6 +49,12 @@ mod perf;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // Recién puesta una versión, Windows la revisa entera la primera vez que se abre: así ya está revisada al enseñarla.
+    if let [_, flag] = args.as_slice()
+        && flag == install::WARM
+    {
+        return;
+    }
     // El mismo ejecutable, elevado, hace de lector de discos y no abre ninguna ventana.
     if let [_, flag, pipe] = args.as_slice()
         && flag == "--indexer"
@@ -73,6 +80,8 @@ fn main() {
     }
     let words: Vec<&str> = args.iter().skip(1).map(String::as_str).filter(|word| *word != install::ELEVATED).collect();
     match words.as_slice() {
+        // Una ventana hecha y sin enseñar, para la próxima vez.
+        [standby::FLAG] => window::wait(),
         ["--copy"] => copier::run(false),
         ["--copy", "--pending"] => copier::run(true),
         // Elevado, solo para cambiar el nombre de un disco.

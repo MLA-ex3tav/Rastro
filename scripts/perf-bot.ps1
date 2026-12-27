@@ -18,6 +18,14 @@
     Ejecuta solo las pruebas de CPU y SSD.
 
 .EXAMPLE
+    .\scripts\perf-bot.ps1 -Fast
+    Modo rapido local: omite HDD y limita repeticiones a 1.
+
+.EXAMPLE
+    .\scripts\perf-bot.ps1 -Big -Fast
+    Incluye las pruebas grandes (carpeta de 100.000, copiar y extraer 10.000 archivos).
+
+.EXAMPLE
     .\scripts\perf-bot.ps1 -SsdDir "C:\Temp" -HddDir "D:\Temp"
     Especifica manualmente las rutas base para SSD y HDD.
 
@@ -49,6 +57,11 @@ param(
     [string]$SsdDir = "",
     [string]$HddDir = "",
     [switch]$SkipHdd,
+    [switch]$Fast,
+    [switch]$FullLto,
+    [switch]$Big,
+    [int]$Rechecks = 2,
+    [int]$Jobs = 0,
     [switch]$InstallTask,
     [switch]$UninstallTask
 )
@@ -62,8 +75,18 @@ $LatestJsonPath = Join-Path $PerfDir "latest.json"
 $ReportPath = Join-Path $PerfDir "latest-report.md"
 # Siempre la misma, y no en Temp: alli otros programas y el antivirus trabajan mas y las medidas bailan.
 $WorkDirSsd = Join-Path $env:LOCALAPPDATA "RastroPruebas"
-# Cuantas veces se repite lo que parece una regresion antes de creerselo.
-$Rechecks = 2
+if ($Fast) {
+    $SkipHdd = $true
+    if (-not $PSBoundParameters.ContainsKey("Rechecks")) {
+        $Rechecks = 1
+    }
+}
+
+# Cada equipo puede compilar en otro sitio (.cargo\local.toml).
+function Get-RastroExe {
+    $meta = cargo metadata --format-version 1 --no-deps --manifest-path (Join-Path $RepoRoot "Cargo.toml") | ConvertFrom-Json
+    return Join-Path $meta.target_directory "release\rastro.exe"
+}
 
 # Interactive desktop only. The Rust microbenchmarks cannot measure Explorer.
 if ($PublishWindows -and -not $WindowsOnly) { throw "Use -WindowsOnly -PublishWindows" }
@@ -83,7 +106,7 @@ if ($WindowsOnly) {
         if (!$RastroExe) {
             cargo build --release --locked
             if ($LASTEXITCODE) { throw "Build failed" }
-            $RastroExe = "target/release/rastro.exe"
+            $RastroExe = Get-RastroExe
         }
         python scripts/measure-windows.py $RastroExe
         if ($LASTEXITCODE) { throw "Window test failed" }
@@ -198,7 +221,62 @@ function Resolve-DiskTarget([string]$ExplicitDir, [string]$WantedMedia, $Volumes
     return $null
 }
 
-function Invoke-CargoPerf([string[]]$TestFilters, [string]$WorkDir, [string]$TagLabel) {
+function Build-PerfBinary {
+    $profileName = if ($FullLto) { "release" } else { "perf" }
+    $buildJobs = if ($Jobs -gt 0) { $Jobs } else { [Math]::Max(1, [int]([Environment]::ProcessorCount / 2)) }
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $exePath = $null
+
+    Push-Location $RepoRoot
+    try {
+        # Compilar no se mide: se hace en prioridad baja y con la mitad del procesador para seguir usando el equipo.
+        $me = Get-Process -Id $PID
+        $priority = $me.PriorityClass
+        $prevEap = $ErrorActionPreference
+        $me.PriorityClass = "BelowNormal"
+        $ErrorActionPreference = "Continue"
+        try {
+            $buildArgs = if ($FullLto) {
+                @("test", "--release", "--no-run", "--message-format=json-render-diagnostics", "-j", "$buildJobs")
+            } else {
+                @("test", "--profile", "perf", "--no-run", "--message-format=json-render-diagnostics", "-j", "$buildJobs")
+            }
+            $lines = & cargo @buildArgs
+            $exitCode = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEap
+            $me.PriorityClass = $priority
+        }
+    } finally {
+        Pop-Location
+    }
+
+    if ($exitCode -ne 0) {
+        throw "No compila ($profileName)"
+    }
+
+    foreach ($line in $lines) {
+        $trimmed = $line.Trim()
+        if ($trimmed.StartsWith("{")) {
+            try {
+                $msg = $trimmed | ConvertFrom-Json
+                if ($msg.reason -eq "compiler-artifact" -and $msg.profile.test -eq $true -and $msg.executable) {
+                    $exePath = [string]$msg.executable
+                }
+            } catch {}
+        }
+    }
+
+    if (-not $exePath -or -not (Test-Path -LiteralPath $exePath)) {
+        throw "No se encontro el ejecutable de pruebas compilado ($profileName)"
+    }
+
+    $sw.Stop()
+    Write-Host ("Compilacion ({0}, -j {1}): {2:N1} s" -f $profileName, $buildJobs, $sw.Elapsed.TotalSeconds) -ForegroundColor DarkGray
+    return $exePath
+}
+
+function Invoke-PerfBinary([string]$TestExe, [string[]]$TestFilters, [string]$WorkDir, [string]$TagLabel) {
     $tmpOut = Join-Path ([System.IO.Path]::GetTempPath()) ("rastro-perf-out-{0}-{1}.jsonl" -f $PID, [Guid]::NewGuid().ToString("N").Substring(0, 8))
     if (Test-Path $tmpOut) { Remove-Item -Force $tmpOut }
 
@@ -211,18 +289,10 @@ function Invoke-CargoPerf([string[]]$TestFilters, [string]$WorkDir, [string]$Tag
     $env:RASTRO_PERF_DIR = $runDir
     Push-Location $RepoRoot
     try {
-        # Compilar no se mide: se hace sin prisa y con la mitad del procesador, para poder seguir usando el equipo.
-        $me = Get-Process -Id $PID
-        $priority = $me.PriorityClass
-        $me.PriorityClass = "BelowNormal"
-        try {
-            & cargo test --release --no-run -j ([Math]::Max(1, [int]([Environment]::ProcessorCount / 4))) | Out-Host
-        } finally {
-            $me.PriorityClass = $priority
-        }
-        if ($LASTEXITCODE) { throw "No compila ($TagLabel)" }
-        $cargoArgs = @("test", "--release", "--", "--ignored", "--nocapture", "--test-threads=1") + $TestFilters
-        & cargo @cargoArgs | Out-Host
+        $testArgs = @("--ignored", "--nocapture", "--test-threads=1") + $TestFilters
+        # Las grandes tardan: solo si se piden, con -Big o por su nombre.
+        if (-not $Big -and $Filter -notlike "big_*") { $testArgs += @("--skip", "perf::big_") }
+        & $TestExe @testArgs | Out-Host
         $exitCode = $LASTEXITCODE
     } finally {
         Pop-Location
@@ -233,7 +303,7 @@ function Invoke-CargoPerf([string[]]$TestFilters, [string]$WorkDir, [string]$Tag
 
     if ($exitCode -ne 0) {
         if (Test-Path $tmpOut) { Remove-Item -Force $tmpOut }
-        throw "cargo test ($TagLabel) fallo con codigo $exitCode"
+        throw "test ($TagLabel) fallo con codigo $exitCode"
     }
 
     $results = @()
@@ -250,7 +320,15 @@ function Invoke-CargoPerf([string[]]$TestFilters, [string]$WorkDir, [string]$Tag
 }
 
 # Pruebas que dan mas de un resultado.
-$TestOf = @{ iso_mount = "iso_mount_unmount"; iso_unmount = "iso_mount_unmount"; unzip_large_128mb = "zip_large_128mb" }
+$TestOf = @{
+    iso_mount                   = "iso_mount_unmount"
+    iso_unmount                 = "iso_mount_unmount"
+    unzip_large_128mb           = "zip_large_128mb"
+    delete_recycle_windows_5000 = "delete_tree_5000"
+    delete_recycle_rastro_5000  = "delete_tree_5000"
+    delete_erase_windows_5000   = "delete_tree_5000"
+    delete_erase_rastro_5000    = "delete_tree_5000"
+}
 
 function Get-Key($entry) {
     if ($entry.storage -eq "cpu") { return [string]$entry.raw.name }
@@ -277,6 +355,7 @@ function Test-Slower($entry, $previous) {
 }
 
 function Invoke-PerfRun {
+    $totalSw = [System.Diagnostics.Stopwatch]::StartNew()
     New-Item -ItemType Directory -Force -Path $PerfDir | Out-Null
 
     $volumes = Get-StorageVolumes
@@ -292,9 +371,13 @@ function Invoke-PerfRun {
     } else {
         Write-Host "HDD: (no detectado u omitido)" -ForegroundColor DarkGray
     }
-    Write-Host "Ejecutando pruebas de CPU y SSD ($testFilter) en modo release..."
 
-    $firstPass = @(Invoke-CargoPerf -TestFilters @($testFilter) -WorkDir $ssdTarget.BaseDir -TagLabel "CPU+SSD")
+    $testExe = Build-PerfBinary
+    Write-Host "Ejecutando pruebas de CPU y SSD ($testFilter)..."
+    $ssdSw = [System.Diagnostics.Stopwatch]::StartNew()
+    $firstPass = @(Invoke-PerfBinary -TestExe $testExe -TestFilters @($testFilter) -WorkDir $ssdTarget.BaseDir -TagLabel "CPU+SSD")
+    $ssdSw.Stop()
+    Write-Host ("CPU+SSD: {0:N1} s" -f $ssdSw.Elapsed.TotalSeconds) -ForegroundColor DarkGray
     if ($firstPass.Count -eq 0) {
         throw "No se recibieron metricas de rendimiento. Revisa el filtro '$testFilter'."
     }
@@ -315,7 +398,10 @@ function Invoke-PerfRun {
     if ($hddTarget -and $ioNames.Count -gt 0) {
         $hddFilters = $ioNames | ForEach-Object { "perf::$_" } | Select-Object -Unique
         Write-Host "Ejecutando pruebas de disco en HDD ($($hddTarget.Label))..."
-        $hddPass = @(Invoke-CargoPerf -TestFilters $hddFilters -WorkDir $hddTarget.BaseDir -TagLabel "HDD")
+        $hddSw = [System.Diagnostics.Stopwatch]::StartNew()
+        $hddPass = @(Invoke-PerfBinary -TestExe $testExe -TestFilters $hddFilters -WorkDir $hddTarget.BaseDir -TagLabel "HDD")
+        $hddSw.Stop()
+        Write-Host ("HDD: {0:N1} s" -f $hddSw.Elapsed.TotalSeconds) -ForegroundColor DarkGray
         foreach ($r in $hddPass) {
             $kind = if ($r.PSObject.Properties["kind"] -and $r.kind) { [string]$r.kind } else { "io" }
             if ($kind -eq "io") {
@@ -354,7 +440,7 @@ function Invoke-PerfRun {
             if ($some.Count -eq 0) { continue }
             $filters = @($some | ForEach-Object { $n = [string]$_.raw.name; if ($TestOf.ContainsKey($n)) { "perf::$($TestOf[$n])" } else { "perf::$n" } } | Select-Object -Unique)
             $dir = if ($onHdd) { $hddTarget.BaseDir } else { $ssdTarget.BaseDir }
-            foreach ($new in @(Invoke-CargoPerf -TestFilters $filters -WorkDir $dir -TagLabel "repeticion")) {
+            foreach ($new in @(Invoke-PerfBinary -TestExe $testExe -TestFilters $filters -WorkDir $dir -TagLabel "repeticion")) {
                 foreach ($old in @($some | Where-Object { $_.raw.name -eq $new.name })) {
                     $old.raw.iterations = [int]$old.raw.iterations + [int]$new.iterations
                     foreach ($field in @("min_ms", "median_ms", "mean_ms")) {
@@ -366,7 +452,7 @@ function Invoke-PerfRun {
     }
 
     $binarySizeMb = $null
-    $exePath = Join-Path $RepoRoot "target\release\rastro.exe"
+    $exePath = Get-RastroExe
     if (-not $SkipBinarySize -and (Test-Path $exePath)) {
         $binarySizeMb = [Math]::Round((Get-Item $exePath).Length / 1MB, 2)
     }
@@ -562,7 +648,9 @@ function Invoke-PerfRun {
     if ($hddTarget) {
         & $printSection "HDD ($($hddTarget.Label))" $hddRows
     }
+    $totalSw.Stop()
     Write-Host ""
+    Write-Host ("Tiempo total: {0:N1} s" -f $totalSw.Elapsed.TotalSeconds) -ForegroundColor DarkGray
     Write-Host "Reporte guardado en: $ReportPath" -ForegroundColor Cyan
 
     if ($FailOnRegression -and $regressions.Count -gt 0) {

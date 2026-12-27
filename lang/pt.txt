@@ -937,6 +937,10 @@ tr: julho
 en: June
 tr: junho
 
+# es: Dejar una ventana preparada para abrir antes
+en: Keep a window ready so it opens faster
+tr: Manter uma janela pronta para abrir mais rápido
+
 # es: Dejar los dos
 en: Keep both
 tr: Manter os dois

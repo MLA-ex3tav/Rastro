@@ -6,6 +6,7 @@ use std::{
     ffi::c_void,
     io,
     mem::{size_of, zeroed},
+    os::windows::io::AsRawHandle,
     path::Path,
     ptr::{null, null_mut},
     sync::mpsc::{Receiver, Sender, channel},
@@ -22,6 +23,7 @@ use windows_sys::{
             Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree},
             DataExchange::{AddClipboardFormatListener, GetClipboardSequenceNumber, IsClipboardFormatAvailable, RegisterClipboardFormatW},
             LibraryLoader::GetModuleHandleW,
+            Threading::WaitForInputIdle,
         },
         UI::{
             Controls::*,
@@ -39,11 +41,11 @@ use crate::{
     lang::Text,
     archive, filter,
     chores::{self, Chore},
-    app::{App, Event, Listing, Phase, Query, ThumbKey, Watch},
+    app::{self, App, Event, Listing, Phase, Query, ThumbKey, Watch},
     copier, copy, disk, drop,
     folder::{self, History, Key, Move, Place, Row, crumbs, wide},
     guard,
-    install, media, mount, picker, rename,
+    install, media, mount, picker, rename, standby,
     shell::{self, Chosen},
     preview::{Preview, WM_VIEW, ask},
     settings::{self, Action},
@@ -61,6 +63,15 @@ const WM_EVENT: u32 = WM_APP;
 /// Cambios de nombre pendientes: se hacen fuera del aviso de la lista.
 const WM_TASK: u32 = WM_APP + 1;
 const WM_STEM: u32 = WM_APP + 2;
+/// La ventana que esperaba ya sabe qué enseñar.
+const WM_OPEN: u32 = WM_APP + 4;
+/// Un paso más de lo que se adelanta mientras se espera.
+const WM_READY: u32 = WM_APP + 5;
+/// Preguntar a Windows el icono y el nombre de cada tipo es lo que más tarda al pintar la primera lista.
+const COMMON: [&str; 40] = [
+    "/", "", "txt", "pdf", "docx", "xlsx", "pptx", "csv", "jpg", "jpeg", "png", "gif", "webp", "svg", "mp4", "mkv", "mp3", "wav", "zip", "rar",
+    "7z", "iso", "exe", "msi", "lnk", "url", "html", "css", "js", "ts", "json", "xml", "md", "py", "rs", "toml", "dll", "ini", "log", "bat",
+];
 const TIMER_COUNT: usize = 1;
 const TIMER_RETRY: usize = 2;
 const TIMER_SLOW: usize = 3;
@@ -321,6 +332,11 @@ fn is_system(drive: &str) -> bool {
 /// Lo que tiene sentido con cosas ya borradas. Para sacarlas está «Restaurar».
 fn in_bin_too(command: usize) -> bool {
     matches!(command, BACK | FORWARD | UP | REFRESH | DELETE | DELETE_FOREVER | THUMBS | PANEL | SPLIT | NEW_TAB | CLOSE_TAB | SETTINGS | EVERYWHERE | UPDATE | CHECK_UPDATE | NOW | LATER | FILTER | RESTORE | EMPTY_BIN | ORIGIN | OPEN | UNDO | CLEAN | PROGRAMS)
+}
+
+/// Sin nada elegido ni recorrido no se pueden usar: nacen apagados, que apagarlos después cuesta más.
+fn resting(command: usize) -> u32 {
+    if matches!(command, BACK | FORWARD | CUT | COPY | RENAME | DELETE | UNDO | RESTORE) { WS_DISABLED } else { 0 }
 }
 
 fn can_paste() -> bool {
@@ -593,12 +609,18 @@ struct Ui {
     /// Iconos propios de cada archivo. `None` mientras se leen.
     own_icons: RefCell<HashMap<String, Option<i32>>>,
     images: Cell<HIMAGELIST>,
+    /// La de Windows de donde salen: la pequeña o, si no llega al tamaño, la grande.
+    system_images: Cell<HIMAGELIST>,
     image_of: RefCell<HashMap<i32, i32>>,
 
     fonts: Cell<Option<&'static Fonts>>,
     field: Cell<HBRUSH>,
+    /// La dirección ya ofrece carpetas al escribir.
+    suggests: Cell<bool>,
     theme: Cell<Theme>,
     dpi: Cell<u32>,
+    /// Lo que ha pedido quien despertó a la ventana que esperaba.
+    asked: RefCell<Option<standby::Ask>>,
 }
 
 /// Casi todo el código habla de «la lista»: es la de `at`.
@@ -621,29 +643,65 @@ fn pressed(key: u16) -> bool {
 
 /// Sin carpeta, sigue donde se dejó, salvo que ya haya otra ventana abierta. `resume` lo hace de todas formas.
 pub fn run(start: Option<&str>, choose: Option<&str>, resume: bool) {
+    // Si hay una esperando, ya está todo hecho. Tras actualizar no: sería de la versión anterior.
+    if !resume && standby::hand(start, choose) {
+        return;
+    }
     unsafe {
-        let alone = FindWindowW(wide(CLASS).as_ptr(), null()).is_null();
-        shell::start();
-        // Mientras se crea la ventana: los iconos de Windows y la carpeta tardan más que ella.
-        thread::spawn(warm_icons);
+        let alone = !standby::another_open();
+        let home = prepare();
         if let Some(Place::Folder(path)) = start.filter(|p| !p.is_empty()).map(|p| Place::of(&folder::typed_path(p))) {
             folder::read_ahead(path);
         }
-        style::allow_dark_menus();
-        let controls = INITCOMMONCONTROLSEX {
-            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_LISTVIEW_CLASSES | ICC_TREEVIEW_CLASSES | ICC_BAR_CLASSES | ICC_STANDARD_CLASSES,
-        };
-        InitCommonControlsEx(&controls);
         let session = if start.is_none() && (resume || (alone && settings::resumes())) { settings::session() } else { String::new() };
         if resume && !settings::resumes() {
             settings::keep_session("");
+        }
+        let (visits, active) = read_session(&session);
+        if let Some(visit) = visits.get(active)
+            && let Place::Folder(path) = Place::of(&visit.folders[visit.front])
+        {
+            folder::read_ahead(path);
         }
         let place = match start {
             None | Some("") => Place::Computer,
             Some(p) => Place::of(&folder::typed_path(p)),
         };
-        create(place, choose.map(str::to_owned), &session, start.is_none());
+        create(home).show_first(place, choose.map(str::to_owned), &session, start.is_none(), None);
+        pump();
+    }
+}
+
+/// Lo mismo que `run`, pero sin enseñar nada hasta que alguien pida una carpeta.
+pub fn wait() {
+    if !standby::claim() {
+        return;
+    }
+    unsafe {
+        let ui = create(prepare());
+        SetWindowTextW(ui.window, wide(standby::TITLE).as_ptr());
+        PostMessageW(ui.window, WM_READY, 0, 0);
+        pump();
+    }
+}
+
+/// Lo que hace falta antes de crear la ventana.
+unsafe fn prepare() -> Receiver<Known> {
+    shell::start();
+    // Mientras se crea la ventana: los iconos de Windows y la carpeta tardan más que ella.
+    thread::spawn(warm_icons);
+    let home = known_ahead();
+    style::allow_dark_menus();
+    let controls = INITCOMMONCONTROLSEX {
+        dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+        dwICC: ICC_LISTVIEW_CLASSES | ICC_TREEVIEW_CLASSES | ICC_BAR_CLASSES | ICC_STANDARD_CLASSES,
+    };
+    unsafe { InitCommonControlsEx(&controls) };
+    home
+}
+
+unsafe fn pump() {
+    unsafe {
         let mut message: MSG = zeroed();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
             if !settings::takes(&message) && !rename::takes(&message) && !disk::takes(&message) && !chores::takes(&message) && !picker::takes(&message) && !ui().is_some_and(|ui| ui.key(&message)) {
@@ -655,7 +713,8 @@ pub fn run(start: Option<&str>, choose: Option<&str>, resume: bool) {
     }
 }
 
-unsafe fn create(start: Place, choose: Option<String>, session: &str, keeps: bool) {
+/// La ventana con todo dentro, todavía sin enseñar.
+unsafe fn create(home: Receiver<Known>) -> &'static Ui {
     unsafe {
         let instance = GetModuleHandleW(null());
         let name = wide(CLASS);
@@ -682,10 +741,10 @@ unsafe fn create(start: Place, choose: Option<String>, session: &str, keeps: boo
             CreateWindowExW(0, class, wide(text).as_ptr(), WS_CHILD | WS_TABSTOP | style, 0, 0, 0, 0, window, id as HMENU, instance, null())
         };
         // El orden de creación es el de la tecla Tab.
-        let mut buttons: Vec<HWND> = BUTTONS[..4].iter().map(|b| child(w!("BUTTON"), &b.name, WS_VISIBLE, b.id)).collect();
+        let mut buttons: Vec<HWND> = BUTTONS[..4].iter().map(|b| child(w!("BUTTON"), &b.name, WS_VISIBLE | resting(b.id), b.id)).collect();
         let address = child(w!("EDIT"), "", ES_AUTOHSCROLL as u32, ID_ADDRESS);
         let search = child(w!("EDIT"), "", WS_VISIBLE | ES_AUTOHSCROLL as u32, ID_SEARCH);
-        buttons.extend(BUTTONS[4..].iter().map(|b| child(w!("BUTTON"), &b.name, if b.id >= EVERYWHERE && b.id != FILTER { 0 } else { WS_VISIBLE }, b.id)));
+        buttons.extend(BUTTONS[4..].iter().map(|b| child(w!("BUTTON"), &b.name, if b.id >= EVERYWHERE && b.id != FILTER { 0 } else { WS_VISIBLE } | resting(b.id), b.id)));
         let tree_style = TVS_HASBUTTONS | TVS_LINESATROOT | TVS_SHOWSELALWAYS | TVS_FULLROWSELECT | TVS_NONEVENHEIGHT | TVS_DISABLEDRAGDROP | TVS_NOHSCROLL;
         let tree = child(WC_TREEVIEWW, t!("Panel de navegación", "Navigation pane"), WS_VISIBLE | WS_CLIPSIBLINGS | tree_style, ID_TREE);
         let list_style = LVS_REPORT | LVS_OWNERDATA | LVS_EDITLABELS | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS;
@@ -722,7 +781,7 @@ unsafe fn create(start: Place, choose: Option<String>, session: &str, keeps: boo
             turns: Cell::new(0),
             tabs: RefCell::new(vec![Tab { title: String::new(), kept: [None, None], split: false, front: 0 }]),
             tab: Cell::new(0),
-            keeps: Cell::new(keeps),
+            keeps: Cell::new(false),
             tab_areas: RefCell::default(),
             hot_tab: Cell::new(None),
             plain_drives: Cell::new(false),
@@ -779,11 +838,14 @@ unsafe fn create(start: Place, choose: Option<String>, session: &str, keeps: boo
             kinds: RefCell::default(),
             own_icons: RefCell::default(),
             images: Cell::new(0),
+            system_images: Cell::new(0),
             image_of: RefCell::default(),
             fonts: Cell::new(None),
             field: Cell::new(null_mut()),
+            suggests: Cell::new(false),
             theme: Cell::new(style::theme()),
             dpi: Cell::new(dpi),
+            asked: RefCell::default(),
         }));
         UI.with(|u| u.set(ui).ok().unwrap());
 
@@ -793,38 +855,84 @@ unsafe fn create(start: Place, choose: Option<String>, session: &str, keeps: boo
         ui.tooltips();
         ui.apply_theme();
         ui.apply_dpi();
-        ui.fill_tree();
+        ui.fill_tree(&home);
         AddClipboardFormatListener(window);
         ui.update_buttons();
         if settings::thumbs() {
             ui.each(|| ui.as_thumbs.set(true));
         }
-        match read_session(session) {
-            (visits, _) if visits.is_empty() => ui.navigate(start, Move::New, choose),
-            (visits, active) => ui.resume(visits, active),
-        }
-        ui.wait_list();
-        ShowWindow(window, SW_SHOWNORMAL);
-        // Con Win+E, Windows pide que la primera orden de mostrarse no valga.
-        if IsWindowVisible(window) == 0 {
-            ShowWindow(window, SW_SHOWNORMAL);
-            SetForegroundWindow(window);
-        }
-        SetFocus(list);
-        SetTimer(window, TIMER_SETTLE, 30, None);
-        thread::spawn(copier::offer_pending);
-        // Una copia suelta o en desarrollo no se actualiza sola.
-        if install::is_installed_copy() {
-            update::start(app);
-            SetTimer(window, TIMER_CHECK, CHECK_EVERY, None);
-        } else if install::is_store_copy() {
-            thread::spawn(install::settle_store);
-        }
+        ui
     }
 }
 
 // Dos listas en una ventana.
 impl Ui {
+    /// Pone la carpeta y enseña la ventana. `woken` es cómo la quiere quien despertó a la que esperaba.
+    fn show_first(&self, start: Place, choose: Option<String>, session: &str, keeps: bool, woken: Option<i32>) {
+        let window = self.window;
+        self.keeps.set(keeps);
+        match read_session(session) {
+            (visits, _) if visits.is_empty() => self.navigate(start, Move::New, choose),
+            (visits, active) => self.resume(visits, active),
+        }
+        unsafe {
+            // Tapada hasta que está dibujada: se muestra mientras se lee la carpeta, y nunca se ve vacía.
+            self.cover(true);
+            // Pasar a ser la activa tarda, y puede esperar a que se vea.
+            let later = woken == Some(SW_SHOWNORMAL);
+            let how = if later { SW_SHOWNA } else { woken.unwrap_or(SW_SHOWNORMAL) };
+            ShowWindow(window, how);
+            // Con Win+E, Windows pide que la primera orden de mostrarse no valga.
+            let again = IsWindowVisible(window) == 0;
+            if again {
+                ShowWindow(window, how);
+            }
+            self.wait_list();
+            if !later {
+                SetFocus(self.list);
+            }
+            // Dibujada ya: si no, antes del primer dibujado se atendería todo lo que va llegando.
+            RedrawWindow(window, null(), null_mut(), RDW_UPDATENOW | RDW_ALLCHILDREN);
+            self.cover(false);
+            if again || later || woken == Some(SW_SHOWMAXIMIZED) {
+                SetForegroundWindow(window);
+                SetFocus(self.list);
+            }
+            SetTimer(window, TIMER_SETTLE, 30, None);
+        }
+    }
+
+    /// Para Windows ya está a la vista, pero no sale en la pantalla.
+    fn cover(&self, on: bool) {
+        let on = on as i32;
+        unsafe { DwmSetWindowAttribute(self.window, DWMWA_CLOAK as u32, (&raw const on).cast(), size_of::<i32>() as u32) };
+    }
+
+    /// Lo que hará falta al enseñarse, de uno en uno: entre medias puede llegar el recado.
+    fn get_ready(&self, step: usize) {
+        if self.asked.borrow().is_some() || !standby::is_waiting() {
+            return;
+        }
+        let Some(kind) = COMMON.get(step) else { return };
+        self.image(self.kind_of(kind).0);
+        unsafe { PostMessageW(self.window, WM_READY, step + 1, 0) };
+    }
+
+    /// La que esperaba pasa a ser una ventana como las demás.
+    fn wake(&self) {
+        let Some(ask) = self.asked.borrow_mut().take() else { return };
+        // Antes de dejar de esperar: la sesión solo sigue donde estaba si no hay otra ventana.
+        let alone = !standby::another_open();
+        standby::release();
+        unsafe { SetWindowTextW(self.window, w!("Rastro")) };
+        let session = if ask.start.is_none() && alone && settings::resumes() { settings::session() } else { String::new() };
+        let place = match ask.start.as_deref() {
+            None | Some("") => Place::Computer,
+            Some(p) => Place::of(&folder::typed_path(p)),
+        };
+        self.show_first(place, ask.choose, &session, ask.start.is_none(), Some(ask.show));
+    }
+
     /// Hace algo como si solo existiera esa lista.
     fn within<R>(&self, pane: usize, act: impl FnOnce() -> R) -> R {
         let (old, front) = (self.at.replace(pane), self.front.get());
@@ -860,9 +968,20 @@ impl Ui {
         for (i, pane) in self.panes.iter().enumerate() {
             drop::accept(pane.list as isize, i);
         }
-        // Sugiere, pero no completa sola: "C:\" y Entrar va a C:\, no a la primera carpeta que haya.
-        unsafe { SHAutoComplete(self.address, SHACF_FILESYS_DIRS | SHACF_AUTOSUGGEST_FORCE_ON | SHACF_AUTOAPPEND_FORCE_OFF) };
         true
+    }
+
+    /// Lo que no es de esta ventana, con ella ya en reposo: antes, le quitaba tiempo a que se viera.
+    fn start_chores(&self) {
+        standby::prepare();
+        thread::spawn(copier::offer_pending);
+        // Una copia suelta o en desarrollo no se actualiza sola.
+        if install::is_installed_copy() {
+            update::start(self.app);
+            unsafe { SetTimer(self.window, TIMER_CHECK, CHECK_EVERY, None) };
+        } else if install::is_store_copy() {
+            thread::spawn(install::settle_store);
+        }
     }
 
     fn pane_of(&self, list: HWND) -> Option<usize> {
@@ -1225,6 +1344,7 @@ impl Ui {
             let images = ImageList_Create(self.px(20), self.px(28), ILC_COLOR32 | ILC_MASK, 32, 64);
             let old_images = self.images.replace(images);
             self.image_of.borrow_mut().clear();
+            self.system_images.set(0);
             self.each(|| _ = SendMessageW(self.list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, images));
             SendMessageW(self.tree, TVM_SETIMAGELIST, TVSIL_NORMAL as usize, images);
             SendMessageW(self.tree, TVM_SETITEMHEIGHT, self.px(30) as usize, 0);
@@ -1713,15 +1833,16 @@ impl Ui {
         }
         let side = self.px(16);
         let image = unsafe {
-            let mut info: SHFILEINFOW = zeroed();
-            let mut lists = [SHGFI_SMALLICON, SHGFI_LARGEICON]
-                .map(|size| SHGetFileInfoW(w!("a"), FILE_ATTRIBUTE_NORMAL, &mut info, size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES | size) as HIMAGELIST);
-            let (mut wide, mut tall) = (0, 0);
-            ImageList_GetIconSize(lists[0], &mut wide, &mut tall);
-            if wide < side {
-                lists.swap(0, 1);
+            // Preguntar por ellas cuesta más que dibujar el icono: una vez por escala.
+            if self.system_images.get() == 0 {
+                let mut info: SHFILEINFOW = zeroed();
+                let [small, large] = [SHGFI_SMALLICON, SHGFI_LARGEICON]
+                    .map(|size| SHGetFileInfoW(w!("a"), FILE_ATTRIBUTE_NORMAL, &mut info, size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES | size) as HIMAGELIST);
+                let (mut wide, mut tall) = (0, 0);
+                ImageList_GetIconSize(small, &mut wide, &mut tall);
+                self.system_images.set(if wide < side { large } else { small });
             }
-            let icon = ImageList_GetIcon(lists[0], system, ILD_TRANSPARENT);
+            let icon = ImageList_GetIcon(self.system_images.get(), system, ILD_TRANSPARENT);
             let ready = style::centred_icon(icon, side, self.px(20), self.px(28));
             let image = ImageList_ReplaceIcon(self.images.get(), -1, ready);
             DestroyIcon(icon);
@@ -1734,22 +1855,16 @@ impl Ui {
 
     /// Icono del sistema y nombre del tipo, sin tocar el disco.
     fn kind(&self, row: &Row) -> (i32, String) {
-        let key = if row.dir { "/".to_owned() } else { row.extension() };
-        if let Some(kind) = self.kinds.borrow().get(&key) {
+        if row.dir { self.kind_of("/") } else { self.kind_of(&row.extension()) }
+    }
+
+    /// Por su extensión; `/` son las carpetas.
+    fn kind_of(&self, key: &str) -> (i32, String) {
+        if let Some(kind) = self.kinds.borrow().get(key) {
             return kind.clone();
         }
-        let kind = unsafe {
-            let mut info: SHFILEINFOW = zeroed();
-            let (name, attributes) = match key.as_str() {
-                "/" => ("carpeta".to_owned(), FILE_ATTRIBUTE_DIRECTORY),
-                "" => ("archivo".to_owned(), FILE_ATTRIBUTE_NORMAL),
-                _ => (format!("a.{key}"), FILE_ATTRIBUTE_NORMAL),
-            };
-            let flags = SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES | SHGFI_TYPENAME;
-            SHGetFileInfoW(wide(&name).as_ptr(), attributes, &mut info, size_of::<SHFILEINFOW>() as u32, flags);
-            (info.iIcon, text_of(&info.szTypeName))
-        };
-        self.kinds.borrow_mut().insert(key, kind.clone());
+        let kind = ask_kind(key);
+        self.kinds.borrow_mut().insert(key.to_owned(), kind.clone());
         kind
     }
 
@@ -1977,8 +2092,13 @@ impl Ui {
                 self.keeps.set(true);
                 self.keep_session();
                 let again = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg("--resume").spawn());
-                if again.is_ok() {
-                    unsafe { PostMessageW(self.window, WM_CLOSE, 0, 0) };
+                if let Ok(child) = again {
+                    // Esta se queda hasta que se ve la nueva: así no hay un rato sin ninguna.
+                    let window = self.window as isize;
+                    thread::spawn(move || unsafe {
+                        WaitForInputIdle(child.as_raw_handle(), 5000);
+                        PostMessageW(window as HWND, WM_CLOSE, 0, 0);
+                    });
                 } else {
                     self.set_notice(None);
                     self.say(t!("Rastro se ha actualizado: ciérralo y vuelve a abrirlo", "Rastro has been updated: close it and open it again"));
@@ -2061,9 +2181,11 @@ impl Ui {
             InvalidateRect(self.list, null(), 0);
         }
         if !same && self.leads() {
+            // Ya cuenta lo que hay.
             self.show_place();
+        } else {
+            self.count();
         }
-        self.count();
         self.repaint_bars();
         if self.name_next.take() && choose.is_some() {
             self.start_rename();
@@ -2237,6 +2359,11 @@ impl Ui {
         unsafe {
             let now = self.now();
             SetWindowTextW(self.address, wide(if self.in_bin() { Place::Bin.title() } else { now.folder().to_owned() }.as_str()).as_ptr());
+            // Sugiere, pero no completa sola: "C:\" y Entrar va a C:\, no a la primera carpeta que haya.
+            // Tarda lo suyo, y muchas veces no se escribe ninguna dirección: solo la primera vez que hace falta.
+            if !self.suggests.replace(true) {
+                SHAutoComplete(self.address, SHACF_FILESYS_DIRS | SHACF_AUTOSUGGEST_FORCE_ON | SHACF_AUTOAPPEND_FORCE_OFF);
+            }
             ShowWindow(self.address, SW_SHOW);
             SetFocus(self.address);
             SendMessageW(self.address, EM_SETSEL, 0, -1);
@@ -3629,21 +3756,25 @@ impl Ui {
 
 // Panel de navegación.
 impl Ui {
-    fn fill_tree(&self) {
-        let known: [(&str, &GUID); 6] = [
-            (t!("Escritorio", "Desktop"), &FOLDERID_Desktop),
-            (t!("Descargas", "Downloads"), &FOLDERID_Downloads),
-            (t!("Documentos", "Documents"), &FOLDERID_Documents),
-            (t!("Imágenes", "Pictures"), &FOLDERID_Pictures),
-            (t!("Música", "Music"), &FOLDERID_Music),
-            (t!("Vídeos", "Videos"), &FOLDERID_Videos),
-        ];
-        // Por su identidad y no por su ruta: si no, a veces sale como una carpeta corriente.
-        if let (Some(path), Some(icon)) = (known_folder(&FOLDERID_Desktop), desktop_icon()) {
-            self.own_icons.borrow_mut().insert(path, Some(icon));
+    fn fill_tree(&self, home: &Receiver<Known>) {
+        let labels = [t!("Escritorio", "Desktop"), t!("Descargas", "Downloads"), t!("Documentos", "Documents"), t!("Imágenes", "Pictures"), t!("Música", "Music"), t!("Vídeos", "Videos")];
+        let paths = match home.recv() {
+            Ok(Known::Paths(paths, desktop)) => {
+                if let (Some(path), Some(icon)) = (&paths[0], desktop) {
+                    self.own_icons.borrow_mut().insert(path.clone(), Some(icon));
+                }
+                paths
+            }
+            _ => HOME.map(known_folder),
+        };
+        // Los que ya estén; los demás llegan luego, como cualquier otro.
+        for known in home.try_iter() {
+            if let Known::Icon(path, icon) = known {
+                self.own_icons.borrow_mut().insert(path, Some(icon));
+            }
         }
-        for (label, id) in known {
-            if let Some(path) = known_folder(id) {
+        for (label, path) in labels.into_iter().zip(paths) {
+            if let Some(path) = path {
                 self.add_node(None, label, path, false);
             }
         }
@@ -4349,6 +4480,8 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                     TIMER_SETTLE => {
                         if !ui.settle() {
                             SetTimer(window, TIMER_SETTLE, 30, None);
+                        } else {
+                            ui.start_chores();
                         }
                     }
                     TIMER_LEAVE if undo::busy() => {
@@ -4494,6 +4627,22 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 SetWindowPos(window, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
                 ui.apply_dpi();
             }
+            // Quien abre Rastro pide que enseñe algo la que está esperando.
+            WM_COPYDATA => match standby::receive(lparam) {
+                standby::Answer::Open(ask) => {
+                    if let Some(Place::Folder(path)) = ask.start.as_deref().filter(|p| !p.is_empty()).map(|p| Place::of(&folder::typed_path(p))) {
+                        folder::read_ahead(path);
+                    }
+                    *ui.asked.borrow_mut() = Some(ask);
+                    // Se contesta ya y se enseña luego: desde aquí Windows no deja llamar a otros programas.
+                    PostMessageW(window, WM_OPEN, 0, 0);
+                    return 1;
+                }
+                standby::Answer::Stale => _ = PostMessageW(window, WM_CLOSE, 0, 0),
+                standby::Answer::No => {}
+            },
+            WM_OPEN => ui.wake(),
+            WM_READY => ui.get_ready(wparam),
             WM_SETTINGCHANGE => {
                 if style::theme().dark != ui.theme.get().dark {
                     ui.apply_theme();
@@ -4654,6 +4803,35 @@ pub fn known_folder(id: &GUID) -> Option<String> {
     }
 }
 
+/// Las carpetas de siempre del panel de la izquierda.
+const HOME: [&GUID; 6] = [&FOLDERID_Desktop, &FOLDERID_Downloads, &FOLDERID_Documents, &FOLDERID_Pictures, &FOLDERID_Music, &FOLDERID_Videos];
+
+enum Known {
+    /// Con el icono del escritorio, por su identidad y no por su ruta: si no, a veces sale como una carpeta corriente.
+    Paths([Option<String>; 6], Option<i32>),
+    Icon(String, i32),
+}
+
+/// Dónde están y sus iconos, mientras se crea la ventana. Lo primero son siempre las rutas.
+fn known_ahead() -> Receiver<Known> {
+    let (send, known) = channel();
+    thread::spawn(move || {
+        shell::start();
+        let paths = HOME.map(known_folder);
+        if send.send(Known::Paths(paths.clone(), desktop_icon())).is_err() {
+            return;
+        }
+        for path in paths.into_iter().skip(1).flatten() {
+            if let Some(icon) = app::own_icon(&path)
+                && send.send(Known::Icon(path, icon)).is_err()
+            {
+                return;
+            }
+        }
+    });
+    known
+}
+
 /// La primera pregunta por un icono carga medio Windows: así ya está hecha cuando la ventana la necesita.
 fn warm_icons() {
     shell::start();
@@ -4664,6 +4842,27 @@ fn warm_icons() {
             SHGetFileInfoW(w!("a"), attributes, &mut info, size_of::<SHFILEINFOW>() as u32, flags);
         }
     }
+}
+
+/// Lo que Windows dice de una extensión, sin tocar el disco; `/` son las carpetas.
+fn ask_kind(key: &str) -> (i32, String) {
+    let (name, attributes) = match key {
+        "/" => ("carpeta".to_owned(), FILE_ATTRIBUTE_DIRECTORY),
+        "" => ("archivo".to_owned(), FILE_ATTRIBUTE_NORMAL),
+        _ => (format!("a.{key}"), FILE_ATTRIBUTE_NORMAL),
+    };
+    unsafe {
+        let mut info: SHFILEINFOW = zeroed();
+        let flags = SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES | SHGFI_TYPENAME;
+        SHGetFileInfoW(wide(&name).as_ptr(), attributes, &mut info, size_of::<SHFILEINFOW>() as u32, flags);
+        (info.iIcon, text_of(&info.szTypeName))
+    }
+}
+
+/// Las pregunta por adelantado, para que Windows ya las tenga cuando haga falta pintarlas.
+pub fn ask_kinds(keys: &[String]) {
+    shell::start();
+    keys.iter().for_each(|key| drop(ask_kind(key)));
 }
 
 pub fn desktop_icon() -> Option<i32> {

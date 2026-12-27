@@ -16,6 +16,8 @@ puede avisar, y se continúa con «Más información» y «Ejecutar de todas for
 ## Cómo funciona
 
 - `window.rs`: la ventana, las pestañas y los dos lados, con los controles del propio Windows. Nunca espera al disco para listar o buscar.
+- `standby.rs`: la copia instalada deja un Rastro hecho y sin enseñar («Dejar una ventana preparada» en Ajustes), y la siguiente
+  apertura solo le pasa la carpeta.
 - `window/sweep.rs`: el recuadro para elegir varios arrastrando.
 - `window/peek.rs`: abre solo el panel de vista previa al elegir algo que se puede ver, también una carpeta.
 - `lang/`: los demás idiomas, un archivo de texto cada uno ([cómo traducir](lang/README.md)). Para añadir uno: copiar `lang/plantilla.txt` a `lang/fr.txt`
@@ -121,6 +123,8 @@ una cantidad, y `fecha:` admite hoy, ayer, semana, mes y año. También se entie
 
     cargo test
     RASTRO_BENCH='C:\Users' cargo test --release bench -- --ignored --nocapture
+    .\scripts\perf-bot.ps1 -Fast -Big                                  # copiar y extraer 10.000, leer 100.000
+    python scripts/measure-windows.py --grande <ruta a rastro.exe>      # abrir carpetas de hasta 100.000
 
 ## Límites
 

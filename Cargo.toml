@@ -47,3 +47,10 @@ opt-level = 1
 codegen-units = 1
 lto = true
 strip = true
+
+# Perfil para pruebas de rendimiento: misma optimización que release pero compila y enlaza mucho más rápido.
+[profile.perf]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+strip = "none"

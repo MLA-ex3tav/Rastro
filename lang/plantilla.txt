@@ -937,6 +937,10 @@ tr:
 en: June
 tr:
 
+# es: Dejar una ventana preparada para abrir antes
+en: Keep a window ready so it opens faster
+tr:
+
 # es: Dejar los dos
 en: Keep both
 tr:
