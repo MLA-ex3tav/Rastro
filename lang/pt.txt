@@ -69,6 +69,10 @@ tr: 1 planilha
 en: 1 slide
 tr: 1 slide
 
+# es: 1 tabla · SQLite 3
+en: 1 table · SQLite 3
+tr: 1 tabela · SQLite 3
+
 # es: Una carpeta no se puede copiar dentro de sí misma
 en: A folder can't be copied into itself
 tr: Não é possível copiar uma pasta para dentro dela mesma
@@ -600,6 +604,10 @@ tr: Esvaziar Lixeira…
 # es: Vaciar papelera
 en: Empty bin
 tr: Esvaziar Lixeira
+
+# es: Base de datos vacía
+en: Empty database
+tr: Banco de dados vazio
 
 # es: Carpeta vacía
 en: Empty folder
@@ -1557,6 +1565,10 @@ tr: Mesmo tamanho e data: parecem iguais. O que fazer?
 en: Saturday
 tr: sábado
 
+# es: Esquema
+en: Schema
+tr: Esquema
+
 # es: Buscar en todos los discos
 en: Search all drives
 tr: Pesquisar em todos os discos
@@ -1672,6 +1684,10 @@ tr: domingo
 # es: Sistema
 en: System
 tr: Sistema
+
+# es: Tabla
+en: Table
+tr: Tabela
 
 # es: Archivos temporales
 en: Temporary files
@@ -2504,6 +2520,10 @@ tr: {n} slides
 # es: {n} diapositivas (se ven {SLIDES})
 en: {n} slides ({SLIDES} shown)
 tr: {n} slides ({SLIDES} exibidos)
+
+# es: {n} tablas · SQLite 3
+en: {n} tables · SQLite 3
+tr: {n} tabelas · SQLite 3
 
 # es: {percent} % · Copias
 en: {percent}% · Copies

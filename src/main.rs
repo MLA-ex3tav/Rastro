@@ -34,6 +34,7 @@ mod rename;
 mod settings;
 mod setup;
 mod shell;
+mod sqlite;
 mod style;
 mod syntax;
 mod trash;

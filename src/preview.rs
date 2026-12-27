@@ -50,7 +50,7 @@ use crate::{
     office,
     pdf::{self, Pdf, Problem, Requests},
     picture::{self, Picture, Raw},
-    raster, shell,
+    raster, shell, sqlite,
     style::{self, Bitmap, Photo, Theme, draw, fill, round},
     vector,
 };
@@ -544,6 +544,7 @@ fn load(row: &Row) -> Loaded {
             }
             "md" | "markdown" | "mkd" => read_text(&path, NOTE_LIMIT, true).and_then(|text| office::markdown(&text.replace("\r\n", "\n"))),
             "fb2" => read_text(&path, 32 << 20, false).and_then(|text| office::fiction(&text)),
+            extension if sqlite::is_extension(extension) => sqlite::open(&path),
             extension if archive::is_archive(extension) => archive::listing(&path),
             extension if meta.len() < OFFICE_LIMIT => office::open(&path, extension),
             _ => None,
@@ -560,6 +561,11 @@ fn load(row: &Row) -> Loaded {
             let lines = if lines == 1 { t!("1 línea", "1 line").into() } else { tf!("{lines} líneas", "{lines} lines", lines = style::thousands(lines)) };
             info = format!("{lines}   {info}");
             return Found::Code(code);
+        }
+        // Bases SQLite sin extensión o con extensión propia (Chrome History, state.vscdb, etc.).
+        if meta.len() >= 100 && sqlite::is_sqlite(&path) && let Some(document) = sqlite::open(&path) {
+            info = format!("{}   {info}", document.summary);
+            return ready(document);
         }
         if let Some(handler) = handler_for(&extension) {
             if from_internet(&path) {

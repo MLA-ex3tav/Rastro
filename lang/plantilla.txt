@@ -69,6 +69,10 @@ tr:
 en: 1 slide
 tr:
 
+# es: 1 tabla · SQLite 3
+en: 1 table · SQLite 3
+tr:
+
 # es: Una carpeta no se puede copiar dentro de sí misma
 en: A folder can't be copied into itself
 tr:
@@ -599,6 +603,10 @@ tr:
 
 # es: Vaciar papelera
 en: Empty bin
+tr:
+
+# es: Base de datos vacía
+en: Empty database
 tr:
 
 # es: Carpeta vacía
@@ -1557,6 +1565,10 @@ tr:
 en: Saturday
 tr:
 
+# es: Esquema
+en: Schema
+tr:
+
 # es: Buscar en todos los discos
 en: Search all drives
 tr:
@@ -1671,6 +1683,10 @@ tr:
 
 # es: Sistema
 en: System
+tr:
+
+# es: Tabla
+en: Table
 tr:
 
 # es: Archivos temporales
@@ -2503,6 +2519,10 @@ tr:
 
 # es: {n} diapositivas (se ven {SLIDES})
 en: {n} slides ({SLIDES} shown)
+tr:
+
+# es: {n} tablas · SQLite 3
+en: {n} tables · SQLite 3
 tr:
 
 # es: {percent} % · Copias

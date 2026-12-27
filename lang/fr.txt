@@ -69,6 +69,10 @@ tr: 1 feuille
 en: 1 slide
 tr: 1 diapositive
 
+# es: 1 tabla · SQLite 3
+en: 1 table · SQLite 3
+tr: 1 table · SQLite 3
+
 # es: Una carpeta no se puede copiar dentro de sí misma
 en: A folder can't be copied into itself
 tr: Impossible de copier un dossier dans lui-même
@@ -600,6 +604,10 @@ tr: Vider la corbeille…
 # es: Vaciar papelera
 en: Empty bin
 tr: Vider la corbeille
+
+# es: Base de datos vacía
+en: Empty database
+tr: Base de données vide
 
 # es: Carpeta vacía
 en: Empty folder
@@ -1557,6 +1565,10 @@ tr: Même taille et même date : ils semblent identiques. Que faire ?
 en: Saturday
 tr: samedi
 
+# es: Esquema
+en: Schema
+tr: Schéma
+
 # es: Buscar en todos los discos
 en: Search all drives
 tr: Chercher sur tous les disques
@@ -1672,6 +1684,10 @@ tr: dimanche
 # es: Sistema
 en: System
 tr: Système
+
+# es: Tabla
+en: Table
+tr: Table
 
 # es: Archivos temporales
 en: Temporary files
@@ -2504,6 +2520,10 @@ tr: {n} diapositives
 # es: {n} diapositivas (se ven {SLIDES})
 en: {n} slides ({SLIDES} shown)
 tr: {n} diapositives ({SLIDES} affichées)
+
+# es: {n} tablas · SQLite 3
+en: {n} tables · SQLite 3
+tr: {n} tables · SQLite 3
 
 # es: {percent} % · Copias
 en: {percent}% · Copies

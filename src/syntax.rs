@@ -159,7 +159,7 @@ pub fn language(extension: &str, name: &str) -> Option<&'static Language> {
         "sh" | "bash" | "zsh" | "fish" | "mk" | "dockerfile" | "cmake" => &SHELL,
         "ps1" | "psm1" | "psd1" => &POWER,
         "bat" | "cmd" => &BATCH,
-        "sql" => &SQL,
+        "sql" | "ddl" | "dml" | "psql" | "plsql" | "tsql" => &SQL,
         "css" | "scss" | "sass" | "less" => &STYLE,
         "html" | "htm" | "xhtml" | "xml" | "xaml" | "svg" | "vue" | "svelte" | "astro" | "csproj" | "vbproj" | "vcxproj" | "props" | "targets" | "sln" | "plist" | "manifest" | "resx" | "kml" | "gpx" | "rss" | "xsd" | "xsl" | "nuspec" | "wsdl" => &MARKUP,
         "json" | "jsonc" | "json5" | "geojson" | "webmanifest" | "ipynb" | "map" | "har" => &JSON,
