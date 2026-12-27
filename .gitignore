@@ -1,4 +1,5 @@
 /target
+/bench/target
 /.cargo/local.toml
 __pycache__/
 /perf/history.jsonl

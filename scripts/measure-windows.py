@@ -16,8 +16,11 @@ import sys
 from time import perf_counter, sleep
 
 root = Path(__file__).resolve().parents[1]
-output = root / "web/benchmark.js"
+web = root / "web/benchmark.js"
+# rastro-bench keeps the results of a PC apart from those on the website.
+output = Path(os.environ["RASTRO_BENCH_OUT"]) / "benchmark.js" if "RASTRO_BENCH_OUT" in os.environ else web
 prefix = "const benchmark = "
+ROUNDS = 5
 paths = [r"C:\Users", r"C:\Windows\System32", r"C:\Windows\WinSxS"]
 u, g = c.windll.user32, c.windll.gdi32
 u.SetProcessDpiAwarenessContext(c.c_void_p(-4))
@@ -164,10 +167,25 @@ def waiting(exe):
     raise RuntimeError("No window waiting: this build has no --standby")
 
 
+def calm(limit=8):
+    """Waits until the processor is resting, so one measurement does not pay for the previous one."""
+    times = [w.ULARGE_INTEGER() for _ in range(3)]
+    before, end, quiet = None, perf_counter() + limit, 0
+    while perf_counter() < end and quiet < 2:
+        c.windll.kernel32.GetSystemTimes(*map(c.byref, times))
+        idle, kernel, user = (t.value for t in times)
+        if before:
+            total = kernel + user - before[1]
+            quiet = quiet + 1 if total and 1 - (idle - before[0]) / total < .06 else 0
+        before = idle, kernel + user
+        sleep(.15)
+
+
 def measure(path, exe, ready=False):
     cls = "RastroVentana" if exe else "CabinetWClass"
     held, holder = waiting(exe) if ready else (None, 0)
     existing = set(windows(cls)) - {held}
+    calm()
     names = [Path(path).name.lower()]
     if path == paths[0]:
         names.append("usuarios")
@@ -200,6 +218,12 @@ def measure(path, exe, ready=False):
             raise RuntimeError("List did not stabilize")
         sleep(.002)
     raise RuntimeError("No new window for " + path)
+
+
+def summary(times):
+    """The median, and how far a typical run is from it."""
+    middle = median(times)
+    return f"{middle:.0f} ms (±{median(abs(t - middle) for t in times) / middle:.0%})"
 
 
 def check(name):
@@ -244,17 +268,19 @@ def main():
     # Optional second executable: the previous version, measured in the same run.
     apps = [check(name) for name in sys.argv[1:3]]
     exe, version, _ = apps[0]
-    old = json.loads(output.read_text(encoding='utf8').removeprefix(prefix).strip().rstrip(';'))
+    old = json.loads(web.read_text(encoding='utf8').removeprefix(prefix).strip().rstrip(';'))
     # Each column: Explorer, Rastro, Rastro with a window waiting (as when installed) and the previous version.
     runs = [[path, [], [], [], []] for path in paths]
     slots = [(None, False), (exe, False), (exe, True), *((app[0], False) for app in apps[1:])]
     order = list(range(1, len(slots)+1))
     # Unrecorded warm-up, so the first program does not pay for the cold disk cache.
     for path in paths:
+        print("@ Calentando", path, flush=True)
         for slot in slots:
             measure(path, *slot)
-    for attempt in range(5):
+    for attempt in range(ROUNDS):
         for row in runs:
+            print(f"@ Abrir ventanas, vuelta {attempt + 1} de {ROUNDS}: {row[0]}", flush=True)
             for slot in (order if attempt % 2 == 0 else order[::-1]):
                 row[slot].append(measure(row[0], *slots[slot-1]))
                 print(row[0], slot, row[slot], flush=True)
@@ -269,6 +295,9 @@ def main():
     temp = output.with_suffix('.tmp')
     temp.write_text(prefix + json.dumps(data, indent=2) + ';\n', encoding='utf8')
     temp.replace(output)
+    names = ["Explorador", version, version + " preparada", *(app[1] for app in apps[1:])]
+    for slot, name in enumerate(names, 1):
+        print("= Abrir,", name + ":", ", ".join(f"{Path(row[0]).name} {summary(row[slot])}" for row in runs))
 
 
 if __name__ == '__main__':

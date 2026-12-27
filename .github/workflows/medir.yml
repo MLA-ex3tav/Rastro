@@ -1,5 +1,5 @@
 # Al publicar una versión, mide abrir ventanas, copiar y extraer (Windows, versión nueva y anterior) y actualiza la web.
-# En otra rama solo mide: los resultados quedan como artefactos y la web no cambia.
+# Mide con la app de `bench/`, la misma que se usa en un PC. En otra rama solo mide: los resultados quedan como artefactos y la web no cambia.
 name: Medir ventanas
 on:
   workflow_run:
@@ -19,19 +19,12 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - name: Descargar la última versión y la anterior
+      - name: Medir
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          i=0
-          for tag in $(gh release list --exclude-drafts --exclude-pre-releases --limit 2 --json tagName --jq '.[].tagName'); do
-            i=$((i + 1))
-            mkdir -p "$RUNNER_TEMP/$i"
-            gh release download "$tag" -p Rastro-Instalador.exe -O "$RUNNER_TEMP/$i/rastro.exe"
-          done
-          test "$i" = 2
-      - name: Medir
-        run: python scripts/measure-windows.py "$RUNNER_TEMP/1/rastro.exe" "$RUNNER_TEMP/2/rastro.exe"
+          cargo build --release --locked --manifest-path bench/Cargo.toml --target-dir "$RUNNER_TEMP/app"
+          "$RUNNER_TEMP/app/release/rastro-bench.exe" --bot --solo ventanas
       - run: cat web/benchmark.js
       - uses: actions/upload-artifact@v4
         with:
@@ -49,11 +42,9 @@ jobs:
       - name: Medir
         env:
           GH_TOKEN: ${{ github.token }}
-          PYTHONUTF8: 1
         run: |
-          tags=($(gh release list --exclude-drafts --exclude-pre-releases --limit 2 --json tagName --jq '.[].tagName'))
-          test "${#tags[@]}" = 2
-          python scripts/measure-tasks.py "${tags[1]}" "${tags[0]}" "$RUNNER_TEMP/tareas"
+          cargo build --release --locked --manifest-path bench/Cargo.toml --target-dir "$RUNNER_TEMP/app"
+          "$RUNNER_TEMP/app/release/rastro-bench.exe" --bot --solo tareas
       - run: cat web/tasks.js
       - uses: actions/upload-artifact@v4
         with:

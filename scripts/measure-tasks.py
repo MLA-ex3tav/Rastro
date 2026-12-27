@@ -1,9 +1,10 @@
 """Compare copying and extracting: Windows, the previous Rastro and the new one. Writes web/tasks.js.
 
-    python scripts/measure-tasks.py v0.4.2 v0.4.3 WORK_FOLDER
+    python scripts/measure-tasks.py v0.4.2 v0.4.3 WORK_FOLDER [--compilar]   con --compilar solo prepara los programas
 """
 from datetime import date
 import json
+import os
 from pathlib import Path
 import shutil
 from statistics import median
@@ -21,7 +22,11 @@ ROUNDS, TIMES = 5, 3
 
 def build(tag, work):
     """The code of a published version, plus the option to measure it."""
-    copy = work / tag
+    copy, exe = work / tag, work / f"rastro-{tag}.exe"
+    # A published version does not change; the measuring code might.
+    if exe.exists() and exe.stat().st_mtime > (root / "scripts/versus.rs").stat().st_mtime:
+        return exe
+    print("@ Compilando", tag, flush=True)
     if not copy.exists():
         copy.mkdir(parents=True)
         tar = subprocess.run(["git", "archive", tag], cwd=root, check=True, capture_output=True).stdout
@@ -40,7 +45,6 @@ def build(tag, work):
     }
 """), encoding="utf8")
     subprocess.run(["cargo", "build", "--release", "--locked", "--target-dir", str(work / "target")], cwd=copy, check=True)
-    exe = work / f"rastro-{tag}.exe"
     shutil.copy(work / "target/release/rastro.exe", exe)
     return exe
 
@@ -61,12 +65,15 @@ def prepare(base):
 def main():
     old, new, work = sys.argv[1], sys.argv[2], Path(sys.argv[3]).resolve()
     exes = [build(tag, work) for tag in (old, new)]
+    if "--compilar" in sys.argv:
+        return
     who = [(exes[1], "windows"), (exes[0], "rastro"), (exes[1], "rastro")]
     times = {task: [[], [], []] for task in tasks}
     with tempfile.TemporaryDirectory(prefix="rastro-tareas-") as base:
         prepare(Path(base))
         for turn in range(ROUNDS):
             for task in tasks:
+                print(f"@ {tasks[task]}, vuelta {turn + 1} de {ROUNDS}", flush=True)
                 # Each round starts with a different one.
                 for slot in [(turn + n) % 3 for n in range(3)]:
                     exe, name = who[slot]
@@ -77,7 +84,12 @@ def main():
             print(turn + 1, {t: [round(median(s)) for s in v] for t, v in times.items()}, flush=True)
     data = dict(date=date.today().isoformat(), previous=old[1:], version=new[1:],
                 tasks=[[label, *times[task]] for task, label in tasks.items() if task not in HIDDEN])
-    (root / "web/tasks.js").write_text("const measured = " + json.dumps(data, ensure_ascii=False) + ";\n", encoding="utf8")
+    folder = Path(os.environ.get("RASTRO_BENCH_OUT", root / "web"))
+    (folder / "tasks.js").write_text("const measured = " + json.dumps(data, ensure_ascii=False) + ";\n", encoding="utf8")
+    for task, label in tasks.items():
+        for name, runs in zip(("Windows", old[1:], new[1:]), times[task]):
+            middle = median(runs)
+            print(f"= {label}, {name}: {middle:.0f} ms (±{median(abs(t - middle) for t in runs) / middle:.0%})")
 
 
 if __name__ == "__main__":
