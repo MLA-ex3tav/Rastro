@@ -68,15 +68,17 @@ def main():
     if "--compilar" in sys.argv:
         return
     who = [(exes[1], "windows"), (exes[0], "rastro"), (exes[1], "rastro")]
+    names, done = ["Explorador de Windows", "Rastro " + old[1:], "Rastro " + new[1:]], 0
     times = {task: [[], [], []] for task in tasks}
     with tempfile.TemporaryDirectory(prefix="rastro-tareas-") as base:
         prepare(Path(base))
         for turn in range(ROUNDS):
             for task in tasks:
-                print(f"@ {tasks[task]}, vuelta {turn + 1} de {ROUNDS}", flush=True)
                 # Each round starts with a different one.
                 for slot in [(turn + n) % 3 for n in range(3)]:
                     exe, name = who[slot]
+                    print(f"% {done / (ROUNDS * len(tasks) * 3):.4f}\n@ {tasks[task]}   ·   {names[slot]}   ·   vuelta {turn + 1} de {ROUNDS}", flush=True)
+                    done += 1
                     run = subprocess.run([exe, "--versus", name, task, base, str(TIMES)], capture_output=True, text=True, timeout=300)
                     if run.returncode:
                         raise RuntimeError(f"{task} {name}: {run.stderr}")
@@ -87,9 +89,9 @@ def main():
     folder = Path(os.environ.get("RASTRO_BENCH_OUT", root / "web"))
     (folder / "tasks.js").write_text("const measured = " + json.dumps(data, ensure_ascii=False) + ";\n", encoding="utf8")
     for task, label in tasks.items():
-        for name, runs in zip(("Windows", old[1:], new[1:]), times[task]):
+        for name, runs in (list(zip(names, times[task]))[n] for n in (0, 2, 1)):
             middle = median(runs)
-            print(f"= {label}, {name}: {middle:.0f} ms (±{median(abs(t - middle) for t in runs) / middle:.0%})")
+            print(f"= {label}|{name}|{middle:.0f}|{median(abs(t - middle) for t in runs) / middle * 100:.0f}")
 
 
 if __name__ == "__main__":

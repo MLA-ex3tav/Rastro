@@ -128,8 +128,8 @@ una cantidad, y `fecha:` admite hoy, ayer, semana, mes y año. También se entie
     cargo run --release --manifest-path bench/Cargo.toml                # las mediciones de la web, con el PC bloqueado
 
 `bench/` es una app aparte que no va en el instalador. Mide abrir, copiar y extraer con las dos últimas versiones publicadas; con
-`-- nueva.exe anterior.exe`, solo abrir. Mientras mide bloquea teclado y ratón (Esc dos segundos cancela), pone un fondo liso y espera a que
-el procesador descanse. Al publicar, `medir.yml` la usa en GitHub y actualiza la web.
+`-- nueva.exe anterior.exe`, solo abrir. Mientras mide bloquea teclado y ratón (Esc dos segundos cancela), dice cuánto falta, pone un fondo liso y espera a que
+el procesador descanse. Al acabar enseña los tiempos. Al publicar, `medir.yml` la usa en GitHub y actualiza la web.
 
 ## Límites
 

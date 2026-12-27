@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command},
     ptr::{null, null_mut},
-    sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -15,30 +15,18 @@ use std::{
 use windows_sys::{
     Win32::{
         Foundation::*,
-        Graphics::Gdi::*,
         System::{JobObjects::*, LibraryLoader::GetModuleHandleW, Power::*, Threading::*},
-        UI::{HiDpi::*, Input::KeyboardAndMouse::VK_ESCAPE, WindowsAndMessaging::*},
+        UI::{Input::KeyboardAndMouse::VK_ESCAPE, WindowsAndMessaging::*},
     },
     w,
 };
+
+use crate::ui;
 
 const LIMIT: Duration = Duration::from_secs(20 * 60);
 const HOLD: u64 = 2000;
 /// Desde cuándo está pulsado Esc, en milisegundos de Windows. 0 si no lo está.
 static ESCAPE: AtomicU64 = AtomicU64::new(0);
-static CLICKED: AtomicBool = AtomicBool::new(false);
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain([0]).collect()
-}
-
-pub fn ask(text: &str) -> bool {
-    unsafe { MessageBoxW(null_mut(), wide(text).as_ptr(), w!("Rastro Bench"), MB_OKCANCEL | MB_ICONINFORMATION | MB_SETFOREGROUND) == IDOK }
-}
-
-pub fn tell(text: &str) {
-    unsafe { MessageBoxW(null_mut(), wide(text).as_ptr(), w!("Rastro Bench"), MB_OK | MB_SETFOREGROUND) };
-}
 
 pub fn without_console(command: &mut Command) {
     command.creation_flags(CREATE_NO_WINDOW);
@@ -66,34 +54,6 @@ unsafe extern "system" fn mouse(code: i32, message: WPARAM, data: LPARAM) -> LRE
 
 fn now() -> u64 {
     unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }.max(1)
-}
-
-unsafe extern "system" fn paint(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    unsafe {
-        match message {
-            WM_PAINT => {
-                let mut info: PAINTSTRUCT = zeroed();
-                let dc = BeginPaint(window, &mut info);
-                let mut area: RECT = zeroed();
-                GetClientRect(window, &mut area);
-                let mut text = [0u16; 300];
-                let len = GetWindowTextW(window, text.as_mut_ptr(), 300);
-                SetBkMode(dc, TRANSPARENT as i32);
-                SetTextColor(dc, 0xFFFFFF);
-                SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
-                DrawTextW(dc, text.as_ptr(), len, &mut area, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                EndPaint(window, &info);
-                0
-            }
-            WM_LBUTTONUP => {
-                CLICKED.store(true, Relaxed);
-                0
-            }
-            // Solo la quita quien la puso.
-            WM_CLOSE => 0,
-            _ => DefWindowProcW(window, message, wparam, lparam),
-        }
-    }
 }
 
 /// Todo lo que se abre para medir. Se cierra con este programa, aunque sea de golpe.
@@ -136,28 +96,21 @@ pub struct Guard {
 
 impl Guard {
     pub fn new() -> Guard {
-        unsafe {
-            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            let instance = GetModuleHandleW(null());
-            for (name, colour) in [(w!("RastroBenchFranja"), 0x00D06707), (w!("RastroBenchFondo"), 0x00201A17)] {
-                let class = WNDCLASSW { lpfnWndProc: Some(paint), hInstance: instance, hCursor: LoadCursorW(null_mut(), IDC_ARROW), hbrBackground: CreateSolidBrush(colour), lpszClassName: name, ..zeroed() };
-                RegisterClassW(&class);
-            }
-            let (wide, tall) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-            let strip = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("RastroBenchFranja"), null(), WS_POPUP, 0, 0, wide, (tall / 32).max(28), null_mut(), null_mut(), instance, null());
-            let curtain = CreateWindowExW(WS_EX_TOOLWINDOW, w!("RastroBenchFondo"), null(), WS_POPUP, 0, 0, wide, tall, null_mut(), null_mut(), instance, null());
-            Guard { strip, curtain, hooks: [null_mut(); 2], since: None }
-        }
+        let [strip, curtain] = ui::covers();
+        Guard { strip, curtain, hooks: [null_mut(); 2], since: None }
     }
 
-    pub fn say(&self, text: &str) {
-        let end = if self.hooks[0].is_null() { "   ·   Clic aquí para cancelar" } else { "   ·   Mantén Esc 2 segundos para cancelar" };
-        unsafe {
-            SetWindowTextW(self.strip, wide(&format!("Rastro Bench   ·   {text}{end}")).as_ptr());
-            ShowWindow(self.strip, SW_SHOWNOACTIVATE);
-            InvalidateRect(self.strip, null(), 1);
-            UpdateWindow(self.strip);
-        }
+    /// Qué se mide y cuánto va hecho. Lo que falta se calcula con lo que se ha tardado hasta aquí.
+    pub fn progress(&self, step: Option<&str>, done: f32) {
+        let spent = self.since.map_or(0.0, |s| s.elapsed().as_secs_f32());
+        let left = if done < 0.06 { 0.0 } else { spent / done * (1.0 - done) };
+        let left = match (left / 60.0).round() as u32 {
+            _ if left == 0.0 => String::new(),
+            0 => "Queda menos de un minuto".into(),
+            1 => "Queda 1 minuto".into(),
+            n => format!("Quedan unos {n} minutos"),
+        };
+        ui::progress(self.strip, step, done, left);
     }
 
     /// `input`: también el teclado y el ratón.
@@ -175,7 +128,8 @@ impl Guard {
             }
         }
         self.since = Some(Instant::now());
-        self.say("Midiendo: no toques el PC");
+        self.progress(Some("Empezando"), 0.0);
+        unsafe { ShowWindow(self.strip, SW_SHOWNOACTIVATE) };
     }
 
     pub fn unlock(&mut self) {
@@ -195,6 +149,10 @@ impl Guard {
     /// Atiende las ventanas y el bloqueo un momento: sin esto, Windows quitaría los ganchos por lentos.
     pub fn breathe(&self) {
         unsafe {
+            if self.since.is_some() {
+                // El fondo es la ventana activa: sin permiso, lo que se mide se abriría detrás.
+                AllowSetForegroundWindow(ASFW_ANY);
+            }
             MsgWaitForMultipleObjects(0, null(), 0, 30, QS_ALLINPUT);
             let mut message: MSG = zeroed();
             while PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) != 0 {
@@ -204,13 +162,10 @@ impl Guard {
     }
 
     pub fn stopped(&self) -> Option<&'static str> {
-        if CLICKED.load(Relaxed) {
-            return Some("Cancelado: no se midió nada.");
-        }
         let since = self.since?;
         let pressed = ESCAPE.load(Relaxed);
         if pressed != 0 && now().saturating_sub(pressed) >= HOLD {
-            return Some("Cancelado: no se guardó ninguna medida nueva.");
+            return Some("Cancelado.");
         }
         (since.elapsed() > LIMIT).then_some("Se paró solo: pasaron 20 minutos.")
     }

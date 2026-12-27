@@ -223,7 +223,19 @@ def measure(path, exe, ready=False):
 def summary(times):
     """The median, and how far a typical run is from it."""
     middle = median(times)
-    return f"{middle:.0f} ms (±{median(abs(t - middle) for t in times) / middle:.0%})"
+    return f"{middle:.0f}|{median(abs(t - middle) for t in times) / middle * 100:.0f}"
+
+
+def steady(path, exe, ready=False):
+    """Something passing in front of the window spoils a measurement: it is repeated."""
+    for left in (2, 1, 0):
+        try:
+            return measure(path, exe, ready)
+        except RuntimeError as problem:
+            if not left:
+                raise
+            print("Se repite:", problem, flush=True)
+            sleep(2)
 
 
 def check(name):
@@ -274,15 +286,24 @@ def main():
     slots = [(None, False), (exe, False), (exe, True), *((app[0], False) for app in apps[1:])]
     order = list(range(1, len(slots)+1))
     # Unrecorded warm-up, so the first program does not pay for the cold disk cache.
+    names = ["Explorador de Windows", "Rastro " + version, f"Rastro {version}, ventana preparada", *("Rastro " + app[1] for app in apps[1:])]
+    done, total = 0, len(paths) * len(slots) * (ROUNDS + 1)
+
+    def advance(path, slot, turn):
+        # For rastro-bench: the share already done and what comes next.
+        print(f"% {done / total:.4f}\n@ Abrir {path}   ·   {names[slot - 1]}   ·   {turn}", flush=True)
+
     for path in paths:
-        print("@ Calentando", path, flush=True)
-        for slot in slots:
-            measure(path, *slot)
+        for slot in order:
+            advance(path, slot, "calentando")
+            steady(path, *slots[slot-1])
+            done += 1
     for attempt in range(ROUNDS):
         for row in runs:
-            print(f"@ Abrir ventanas, vuelta {attempt + 1} de {ROUNDS}: {row[0]}", flush=True)
             for slot in (order if attempt % 2 == 0 else order[::-1]):
-                row[slot].append(measure(row[0], *slots[slot-1]))
+                advance(row[0], slot, f"vuelta {attempt + 1} de {ROUNDS}")
+                row[slot].append(steady(row[0], *slots[slot-1]))
+                done += 1
                 print(row[0], slot, row[slot], flush=True)
     if any(binary != hashlib.sha256(app.read_bytes()).hexdigest() for app, _, binary in apps):
         raise RuntimeError('Executable changed during measurement')
@@ -295,9 +316,9 @@ def main():
     temp = output.with_suffix('.tmp')
     temp.write_text(prefix + json.dumps(data, indent=2) + ';\n', encoding='utf8')
     temp.replace(output)
-    names = ["Explorador", version, version + " preparada", *(app[1] for app in apps[1:])]
-    for slot, name in enumerate(names, 1):
-        print("= Abrir,", name + ":", ", ".join(f"{Path(row[0]).name} {summary(row[slot])}" for row in runs))
+    for row in runs:
+        for slot, name in enumerate(names, 1):
+            print(f"= Abrir {row[0]}|{name}|{summary(row[slot])}")
 
 
 if __name__ == '__main__':
