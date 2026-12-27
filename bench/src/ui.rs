@@ -6,6 +6,7 @@ use std::{
     ptr::{null, null_mut},
 };
 
+use crate::wide;
 use windows_sys::{
     Win32::{
         Foundation::*,
@@ -92,10 +93,6 @@ struct State {
 
 thread_local! {
     static STATE: RefCell<State> = const { RefCell::new(State { view: View::Problem(String::new()), hits: Vec::new(), hover: None, clicked: None, step: String::new(), done: 0.0, left: String::new() }) };
-}
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain([0]).collect()
 }
 
 struct Canvas {
@@ -407,9 +404,14 @@ unsafe extern "system" fn main_proc(window: HWND, message: u32, wparam: WPARAM, 
     0
 }
 
+/// Con las medidas de la pantalla en píxeles de verdad.
+pub fn aware() {
+    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+}
+
 pub fn start() {
+    aware();
     unsafe {
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let mut token = 0;
         GdiplusStartup(&mut token, &GdiplusStartupInput { GdiplusVersion: 1, ..zeroed() }, null_mut());
         let instance = GetModuleHandleW(null());

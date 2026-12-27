@@ -188,32 +188,39 @@ fn waiting() -> HWND {
     unsafe { FindWindowW(w!("RastroVentana"), w!("Rastro en espera")) }
 }
 
-pub fn set_aside() -> Option<PathBuf> {
-    let window = waiting();
-    if window.is_null() {
-        return None;
-    }
+/// El programa al que pertenece una ventana.
+pub fn image(window: HWND) -> Option<PathBuf> {
     let mut path = [0u16; 1024];
     let mut len = 1024;
     unsafe {
         let mut id = 0;
         GetWindowThreadProcessId(window, &mut id);
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
-        if process.is_null() || QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len) == 0 {
-            len = 0;
+        if process.is_null() {
+            return None;
         }
+        let read = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len) != 0;
         CloseHandle(process);
-        PostMessageW(window, WM_CLOSE, 0, 0);
+        read.then(|| String::from_utf16_lossy(&path[..len as usize]).into())
     }
+}
+
+pub fn set_aside() -> Option<PathBuf> {
+    let window = waiting();
+    if window.is_null() {
+        return None;
+    }
+    let exe = image(window);
+    unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
     for _ in 0..60 {
         if waiting().is_null() {
             break;
         }
         sleep(Duration::from_millis(50));
     }
-    (len > 0).then(|| String::from_utf16_lossy(&path[..len as usize]).into())
+    exe
 }
 
 pub fn put_back(exe: &Path) {
-    let _ = Command::new(exe).arg("--standby").current_dir(exe.parent().unwrap_or(exe)).spawn();
+    let _ = crate::open(Command::new(exe).arg("--standby").current_dir(exe.parent().unwrap_or(exe)));
 }

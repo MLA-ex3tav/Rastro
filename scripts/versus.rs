@@ -1,4 +1,4 @@
-//! Copiar y extraer con Rastro y con Windows, para la web. No va en el programa: `measure-tasks.py` lo añade a una copia
+//! Copiar y extraer con Rastro y con Windows, para la web. No va en el programa: `bench/src/tasks.rs` lo añade a una copia
 //! de cada versión publicada, y así se mide el mismo código que usa la gente.
 //!   rastro.exe --versus rastro|windows TAREA CARPETA VECES
 

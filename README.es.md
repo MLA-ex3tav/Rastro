@@ -124,8 +124,8 @@ una cantidad, y `fecha:` admite hoy, ayer, semana, mes y año. También se entie
     cargo test
     RASTRO_BENCH='C:\Users' cargo test --release bench -- --ignored --nocapture
     .\scripts\perf-bot.ps1 -Fast -Big                                  # copiar y extraer 10.000, leer 100.000
-    python scripts/measure-windows.py --grande <ruta a rastro.exe>      # abrir carpetas de hasta 100.000
     cargo run --release --manifest-path bench/Cargo.toml                # las mediciones de la web, con el PC bloqueado
+    cargo run --release --manifest-path bench/Cargo.toml -- --grande <ruta a rastro.exe>   # abrir carpetas de hasta 100.000
 
 `bench/` es una app aparte que no va en el instalador. Mide abrir, copiar y extraer con las dos últimas versiones publicadas; con
 `-- nueva.exe anterior.exe`, solo abrir. Mientras mide bloquea teclado y ratón (Esc dos segundos cancela), dice cuánto falta, pone un fondo liso y espera a que
