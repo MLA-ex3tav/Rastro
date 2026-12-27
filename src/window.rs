@@ -876,8 +876,11 @@ impl Ui {
             (visits, active) => self.resume(visits, active),
         }
         unsafe {
-            // Tapada hasta que está dibujada: se muestra mientras se lee la carpeta, y nunca se ve vacía.
-            self.cover(true);
+            // La lista suele estar ya: así lo primero que se ve es la carpeta, y no una ventana vacía.
+            self.wait_list();
+            // La animación de Windows al abrir son un cuarto de segundo. Taparla hasta que esté dibujada también la
+            // evita, pero sin tarjeta gráfica cuesta hasta 70 ms.
+            self.animate(false);
             // Pasar a ser la activa tarda, y puede esperar a que se vea.
             let later = woken == Some(SW_SHOWNORMAL);
             let how = if later { SW_SHOWNA } else { woken.unwrap_or(SW_SHOWNORMAL) };
@@ -893,7 +896,7 @@ impl Ui {
             }
             // Dibujada ya: si no, antes del primer dibujado se atendería todo lo que va llegando.
             RedrawWindow(window, null(), null_mut(), RDW_UPDATENOW | RDW_ALLCHILDREN);
-            self.cover(false);
+            self.animate(true);
             if again || later || woken == Some(SW_SHOWMAXIMIZED) {
                 SetForegroundWindow(window);
                 SetFocus(self.list);
@@ -902,10 +905,10 @@ impl Ui {
         }
     }
 
-    /// Para Windows ya está a la vista, pero no sale en la pantalla.
-    fn cover(&self, on: bool) {
-        let on = on as i32;
-        unsafe { DwmSetWindowAttribute(self.window, DWMWA_CLOAK as u32, (&raw const on).cast(), size_of::<i32>() as u32) };
+    /// Si Windows anima la ventana al abrirla, minimizarla o cerrarla.
+    fn animate(&self, on: bool) {
+        let off = !on as i32;
+        unsafe { DwmSetWindowAttribute(self.window, DWMWA_TRANSITIONS_FORCEDISABLED as u32, (&raw const off).cast(), size_of::<i32>() as u32) };
     }
 
     /// Lo que hará falta al enseñarse, de uno en uno: entre medias puede llegar el recado.
