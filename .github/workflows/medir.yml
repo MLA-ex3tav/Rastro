@@ -1,4 +1,5 @@
-# Al publicar una versión, mide las ventanas (Explorador, versión nueva y anterior) y actualiza la web.
+# Al publicar una versión, mide abrir ventanas, copiar y extraer (Windows, versión nueva y anterior) y actualiza la web.
+# En otra rama solo mide: los resultados quedan como artefactos y la web no cambia.
 name: Medir ventanas
 on:
   workflow_run:
@@ -6,16 +7,16 @@ on:
     types: [completed]
   workflow_dispatch:
 permissions:
-  contents: write
+  contents: read
 concurrency: medir
+defaults:
+  run:
+    shell: bash
 jobs:
-  medir:
+  ventanas:
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: windows-latest
     timeout-minutes: 15
-    defaults:
-      run:
-        shell: bash
     steps:
       - uses: actions/checkout@v4
       - name: Descargar la última versión y la anterior
@@ -32,13 +33,52 @@ jobs:
       - name: Medir
         run: python scripts/measure-windows.py "$RUNNER_TEMP/1/rastro.exe" "$RUNNER_TEMP/2/rastro.exe"
       - run: cat web/benchmark.js
+      - uses: actions/upload-artifact@v4
+        with:
+          name: medida-ventanas
+          path: web/benchmark.js
+  tareas:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      # Con las etiquetas: compila el código de cada versión con la opción de medirlo.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Medir
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PYTHONUTF8: 1
+        run: |
+          tags=($(gh release list --exclude-drafts --exclude-pre-releases --limit 2 --json tagName --jq '.[].tagName'))
+          test "${#tags[@]}" = 2
+          python scripts/measure-tasks.py "${tags[1]}" "${tags[0]}" "$RUNNER_TEMP/tareas"
+      - run: cat web/tasks.js
+      - uses: actions/upload-artifact@v4
+        with:
+          name: medida-tareas
+          path: web/tasks.js
+  guardar:
+    needs: [ventanas, tareas]
+    # Si una de las dos falla, se guarda la otra.
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (needs.ventanas.result == 'success' || needs.tareas.result == 'success') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: medida-*
+          path: web
+          merge-multiple: true
       - name: Guardar en la web
-        if: github.ref == 'refs/heads/main'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add web/benchmark.js
+          git add web/benchmark.js web/tasks.js
           git diff --cached --quiet && exit 0
-          git commit -m "Actualizar mediciones de apertura de ventanas"
+          git commit -m "Actualizar mediciones de la web"
           git pull --rebase origin main
           git push origin HEAD:main

@@ -538,6 +538,10 @@ p {
 .panel p {
   max-width: 30ch;
 }
+.panel .aside {
+  margin-top: 14px;
+  font-size: 14px;
+}
 .bars {
   display: grid;
   gap: 24px;
@@ -565,10 +569,10 @@ p {
 .seen .track div {
   animation: grow 0.85s cubic-bezier(0.22, 0.72, 0.24, 1);
 }
-.bars > div:nth-child(2) .track div {
+.bars .before .track div {
   background: #8bccff;
 }
-.bars > div:last-child .track div {
+.bars .windows .track div {
   background: repeating-linear-gradient(115deg, #9fadc1 0 5px, #adbbcd 5px 8px);
 }
 .transfer {

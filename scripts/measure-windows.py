@@ -193,26 +193,27 @@ def main():
     apps = [check(name) for name in sys.argv[1:3]]
     exe, version, _ = apps[0]
     old = json.loads(output.read_text(encoding='utf8').removeprefix(prefix).strip().rstrip(';'))
-    runs = [[path, [], [], []] for path in paths]
-    slots = [None, *(app[0] for app in apps)]
+    # Each column: Explorer, Rastro, Rastro with a window waiting (as when installed) and the previous version.
+    runs = [[path, [], [], [], []] for path in paths]
+    slots = [(None, False), (exe, False), (exe, True), *((app[0], False) for app in apps[1:])]
     order = list(range(1, len(slots)+1))
     # Unrecorded warm-up, so the first program does not pay for the cold disk cache.
     for path in paths:
         for slot in slots:
-            measure(path, slot)
+            measure(path, *slot)
     for attempt in range(5):
         for row in runs:
             for slot in (order if attempt % 2 == 0 else order[::-1]):
-                row[slot].append(measure(row[0], slots[slot-1]))
+                row[slot].append(measure(row[0], *slots[slot-1]))
                 print(row[0], slot, row[slot], flush=True)
     if any(binary != hashlib.sha256(app.read_bytes()).hexdigest() for app, _, binary in apps):
         raise RuntimeError('Executable changed during measurement')
     today = date.today().isoformat()
     if len(apps) == 2:
-        previous = dict(version=apps[1][1], date=today, times={row[0]: median(row[3]) for row in runs})
+        previous = dict(version=apps[1][1], date=today, times={row[0]: median(row[4]) for row in runs})
     else:
-        previous = dict(version=old['version'], date=old['date'], times={p: median(r) for p, _, r in old['runs']})
-    data = dict(version=version, date=today, runs=[row[:3] for row in runs], previous=previous)
+        previous = dict(version=old['version'], date=old['date'], times={row[0]: median(row[2]) for row in old['runs']})
+    data = dict(version=version, date=today, runs=[row[:4] for row in runs], previous=previous)
     temp = output.with_suffix('.tmp')
     temp.write_text(prefix + json.dumps(data, indent=2) + ';\n', encoding='utf8')
     temp.replace(output)

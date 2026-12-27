@@ -213,7 +213,13 @@ function FileStream({ index }) {
 }
 export function Charts({ data }) {
   const [index, setIndex] = useState(1);
-  const { title, version, previous, times } = data[index];
+  const { title, version, previous, times, ready } = data[index];
+  const bars = [
+    ready && ["ready", "Rastro " + version + ", ventana preparada", ready],
+    ["now", "Rastro " + version, times[2]],
+    ["before", "Rastro " + previous, times[1]],
+    ["windows", "Explorador de Windows", times[0]],
+  ].filter(Boolean);
   const ref = useRef(null);
   useEffect(() => {
     const observer = new IntersectionObserver(([entry]) => {
@@ -244,21 +250,23 @@ export function Charts({ data }) {
           <h3>{title}</h3>
           <strong>{format(times[0] / times[2])}×</strong>
           <p>más rápido que el Explorador de Windows en esta prueba.</p>
+          {ready && (
+            <p className="aside">
+              Al instalarlo, Rastro deja una ventana preparada para la próxima
+              vez. Puedes quitarla en Ajustes.
+            </p>
+          )}
         </div>
         <div className="bars">
-          {[2, 1, 0].map((i) => (
-            <div key={i}>
+          {bars.map(([kind, label, time]) => (
+            <div key={kind} className={kind}>
               <div className="row">
-                <b>
-                  {i
-                    ? "Rastro " + (i === 1 ? previous : version)
-                    : "Explorador de Windows"}
-                </b>
-                <span>{format(times[i])} ms</span>
+                <b>{label}</b>
+                <span>{format(time)} ms</span>
               </div>
               <div className="track">
                 <div
-                  style={{ width: (100 * times[i]) / Math.max(...times) + "%" }}
+                  style={{ width: (100 * time) / Math.max(...times) + "%" }}
                 />
               </div>
             </div>

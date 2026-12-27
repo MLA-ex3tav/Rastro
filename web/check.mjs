@@ -66,7 +66,9 @@ try {
     ].entries()) {
       await page.locator(".tabs button").nth(i).click();
       await page.getByText(name, { exact: true }).waitFor();
-      assert.equal(await page.locator(".track div").count(), 3);
+      const ready = await page.locator(".bars .ready").count();
+      assert.ok(i === 0 ? ready <= 1 : ready === 0);
+      assert.equal(await page.locator(".track div").count(), 3 + ready);
       const stream = page.locator(".transfer");
       assert.equal(
         await page.locator(".transfer button, .panel small").count(),
@@ -83,9 +85,9 @@ try {
       } else {
         assert.equal(await file.evaluate((el) => el.getAnimations().length), 0);
       }
-      if (process.env.SHOTS && i === 1)
+      if (process.env.SHOTS && i < 2)
         await page.locator(".charts").screenshot({
-          path: ".next/testchart" + width + ".png",
+          path: ".next/testchart" + i + "-" + width + ".png",
           animations: "disabled",
         });
     }

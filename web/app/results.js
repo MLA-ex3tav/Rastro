@@ -25,6 +25,10 @@ export function results() {
         mean(runs.map(([path]) => previous.times[path])),
         mean(runs.map(([, , r]) => median(r))),
       ],
+      // La copia instalada deja una ventana preparada: se mide aparte, desde la 0.7.4.
+      ready: runs.every((run) => run[3]?.length)
+        ? mean(runs.map((run) => median(run[3])))
+        : null,
     },
     ...measured.tasks.map(([title, ...samples]) => ({
       title,
