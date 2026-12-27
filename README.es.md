@@ -32,7 +32,7 @@ puede avisar, y se continúa con «Más información» y «Ejecutar de todas for
 - `shell.rs`: el menú contextual y lo demás que hace Windows.
 - `undo.rs`: eliminar, restaurar, mover y renombrar, apuntando qué pasó de verdad para deshacerlo. Al deshacer no se destruye
   nada: lo que sobra va a la papelera, y lo que ya estaba no se toca.
-- `copy.rs`: el motor de copia. Muchos archivos pequeños a la vez, los grandes sin pasar por la caché, y un diario en
+- `copy.rs`: el motor de copia. Muchos archivos pequeños a la vez, los muy grandes de un disco mecánico sin pasar por la caché, y un diario en
   `%LOCALAPPDATA%\Rastro\Copias` para seguir donde iba. Al mover, los originales se quitan solo cuando todo está copiado.
 - `copier.rs`: la ventana de copias, en un proceso aparte (`--copy`): sigue aunque cierres Rastro. Pone en cola lo que use
   el mismo disco. Mover dentro del mismo disco y las carpetas que piden permiso se dejan a Windows.

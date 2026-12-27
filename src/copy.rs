@@ -1505,9 +1505,9 @@ impl Job {
         let hurt = |e| self.trouble(e, &item.from, &item.to);
         // Solo se sigue si el original es el mismo y lo que hay a medias llega hasta donde se apuntó.
         let begun = begun.filter(|b| b.0 == item.size && b.1 == item.modified && b.3.parent() == item.to.parent() && fs::metadata(&b.3).is_ok_and(|m| m.len() >= b.2));
-        // En SSD, la caché secuencial del SO aprovecha RAM y cola NVMe;
-        // en disco mecánico se usa E/S directa por tandas para no mover el cabezal.
-        let direct = by_turns;
+        // En SSD, la caché secuencial del SO aprovecha RAM y cola NVMe. Dentro de un disco mecánico también gana mientras el archivo
+        // quepa en ella; los mayores van con E/S directa por tandas, para no mover el cabezal (medido con 256 MB, 1 GB y 2 GB).
+        let direct = by_turns && item.size >= MARK.get();
         let piece = PIECE;
         let (part, start) = begun.map_or((part, 0), |b| (b.3.as_path(), b.2 / piece as u64 * piece as u64));
         let mut source = open_source(&item.from, if direct { DIRECT } else { FILE_FLAG_SEQUENTIAL_SCAN }).map_err(hurt)?;
@@ -1539,7 +1539,7 @@ impl Job {
         let (full, take) = sync_channel::<io::Result<Vec<(Block, usize)>>>(4);
         let (empty, free) = channel::<Vec<Block>>();
         // Una tanda sola va y viene: mientras se escribe no se lee. En SSD se solapan 4 bloques de 1 MB.
-        let (batches, blocks) = if by_turns { (1, BATCH.get() as usize) } else { (4, 1) };
+        let (batches, blocks) = if direct { (1, BATCH.get() as usize) } else { (4, 1) };
         for _ in 0..batches {
             let _ = empty.send((0..blocks).map(|_| Block::sized(piece)).collect::<io::Result<_>>().map_err(hurt)?);
         }
@@ -1609,6 +1609,8 @@ impl Job {
             unsafe { SetFileTime(file.as_raw_handle(), null(), null(), &time(meta.last_write_time())) };
             Ok(())
         };
+        // Lo empezado sin caché se reservó por sectores enteros: al seguirlo con ella sobraría el final.
+        let result = result.and_then(|()| if !direct && start > 0 { target.set_len(item.size).map_err(|e| discard(hurt(e))) } else { Ok(()) });
         if !direct && result.is_ok() {
             let _ = dress_inline(&target);
         }
@@ -2031,6 +2033,8 @@ mod tests {
         // Se estropea adrede el principio ya copiado: si se conserva, es que no empezó de cero.
         let part = t.at("b").join(&t.names("b")[0]);
         File::options().write(true).open(&part).unwrap().seek_write(b"MARCA", 0).unwrap();
+        // Y se alarga, como la deja quien escribe por sectores: lo que sobra no puede acabar en la copia.
+        File::options().write(true).open(&part).unwrap().set_len(bytes.len().next_multiple_of(SECTOR) as u64).unwrap();
         assert_eq!(t.run(&order), []);
         let got = fs::read(t.at("b/g.bin")).unwrap();
         assert!(got.starts_with(b"MARCA") && got[5..] == bytes[5..]);
