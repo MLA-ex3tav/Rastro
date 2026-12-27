@@ -3,10 +3,13 @@
 use memchr::memmem;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
+use std::sync::{Mutex, atomic::{AtomicU8, Ordering}};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 const CHUNK: usize = 8_192;
 const KEEP_PER_CHUNK: usize = 200;
+/// En vez de su entrada, en los nombres que ya no son de nadie.
+const NOBODY: u32 = u32::MAX;
 /// Número de registro del directorio raíz en cualquier volumen NTFS.
 const ROOT_RECORD: u64 = 5;
 
@@ -22,14 +25,68 @@ pub fn fold(text: &str, out: &mut Vec<u8>) {
     }
 }
 
-/// Palabras de una búsqueda, normalizadas.
-fn words(query: &str) -> Vec<Vec<u8>> {
-    let folded = query.split_whitespace().map(|w| {
-        let mut out = Vec::new();
-        fold(w, &mut out);
-        out
-    });
-    folded.filter(|w| !w.is_empty()).collect()
+/// Lo que se busca, ya preparado: preparar cada palabra cuesta más que buscarla en un nombre.
+struct Wanted {
+    /// Las palabras normalizadas, tal como se escribieron.
+    whole: Vec<u8>,
+    words: Vec<memmem::Finder<'static>>,
+    /// La que se busca primero: cuanto más larga, menos aparece.
+    longest: usize,
+}
+
+impl Wanted {
+    fn new(query: &str) -> Wanted {
+        let folded = query.split_whitespace().map(|w| {
+            let mut out = Vec::new();
+            fold(w, &mut out);
+            out
+        });
+        let words: Vec<Vec<u8>> = folded.filter(|w| !w.is_empty()).collect();
+        Wanted {
+            whole: words.join(&b' '),
+            longest: (0..words.len()).max_by_key(|&i| words[i].len()).unwrap_or(0),
+            words: words.iter().map(|w| memmem::Finder::new(w).into_owned()).collect(),
+        }
+    }
+
+    /// Si están también las demás palabras.
+    fn others(&self, name: &[u8]) -> bool {
+        self.words.iter().enumerate().all(|(i, word)| i == self.longest || word.find(name).is_some())
+    }
+
+    /// Menor es mejor: nombre exacto, sin extensión, prefijo, inicio de palabra, interior. `first` es dónde está la más larga.
+    /// Nada si se ve que va a pasar de `most`, sin acabar de mirarlo.
+    fn score(&self, name: &[u8], first: usize, most: u32) -> Option<u32> {
+        let length = name.len().min(999) as u32;
+        if name.starts_with(&self.whole) {
+            let rest = &name[self.whole.len()..];
+            let tier = match rest {
+                [] => 0,
+                [b'.', end @ ..] if !end.contains(&b'.') => 1,
+                _ => 2,
+            };
+            return Some(tier * 1_000 + length);
+        }
+        if 3_000 + length > most {
+            return None;
+        }
+        let starts = (0..self.words.len()).all(|i| self.starts_word(name, i, first));
+        Some(if starts { 3_000 } else { 4_000 } + length)
+    }
+
+    /// Si la palabra está al principio de alguna del nombre.
+    fn starts_word(&self, name: &[u8], word: usize, first: usize) -> bool {
+        let finder = &self.words[word];
+        let mut found = if word == self.longest { Some(first) } else { finder.find(name) };
+        while let Some(at) = found {
+            if at == 0 || !name[at - 1].is_ascii_alphanumeric() || finder.needle()[0] == b'.' {
+                return true;
+            }
+            let next = at + finder.needle().len();
+            found = finder.find(&name[next..]).map(|more| next + more);
+        }
+        false
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -65,6 +122,8 @@ pub struct Index {
     /// Nombres normalizados separados por NUL, que no puede aparecer en un nombre.
     folded: Vec<u8>,
     dead: usize,
+    /// La última carpeta en la que se buscó: al teclear es siempre la misma.
+    last: Mutex<Option<(u8, u64)>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -91,6 +150,15 @@ enum Scope {
     Volume(u8),
     Folder(u8, u64),
 }
+
+/// Lo ya averiguado de una búsqueda dentro de una carpeta: de cada entrada, si cuelga de ella.
+struct Inside {
+    scope: Scope,
+    known: Vec<AtomicU8>,
+}
+
+const OUT: u8 = 1;
+const IN: u8 = 2;
 
 #[derive(Default)]
 pub struct Found {
@@ -121,7 +189,9 @@ impl Index {
         let old = std::mem::take(&mut self.volumes[at].by_id);
         self.dead += old.len();
         for entry in old.into_values() {
-            self.entries[entry as usize].alive = false;
+            let entry = &mut self.entries[entry as usize];
+            entry.alive = false;
+            self.slots[entry.slot as usize].entry = NOBODY;
         }
         at as u8
     }
@@ -139,6 +209,7 @@ impl Index {
                 self.entries[entry as usize] = Entry { slot: old.slot, ..value };
                 return;
             }
+            self.slots[old.slot as usize].entry = NOBODY;
             self.entries[entry as usize] = value;
             self.dead += 1;
         }
@@ -150,7 +221,9 @@ impl Index {
 
     pub fn remove(&mut self, volume: u8, id: u64) {
         if let Some(entry) = self.volumes[volume as usize].by_id.remove(&id) {
-            self.entries[entry as usize].alive = false;
+            let entry = &mut self.entries[entry as usize];
+            entry.alive = false;
+            self.slots[entry.slot as usize].entry = NOBODY;
             self.dead += 1;
         }
     }
@@ -220,37 +293,103 @@ impl Index {
             }
             let Some(inside) = wanted.strip_prefix(&root) else { continue };
             let name = inside.trim_end_matches('\\').rsplit('\\').next()?;
-            let found = self.entries.par_iter().find_any(|e| {
+            // Pasar a minúsculas los nombres de todas las carpetas costaba más que la propia búsqueda.
+            let same = |other: &str| if other.is_ascii() { other.eq_ignore_ascii_case(name) } else { other.to_lowercase() == name };
+            let is_it = |e: &&Entry| {
                 e.alive
                     && e.dir
                     && e.volume as usize == at
-                    && self.name(e.slot).to_lowercase() == name
+                    && same(self.name(e.slot))
                     && self.folder(e).is_some_and(|f| format!("{f}{name}\\").to_lowercase() == wanted)
-            });
-            return found.map(|e| Scope::Folder(e.volume, e.id));
+            };
+            let last = *self.last.lock().unwrap();
+            let last = last.filter(|(volume, _)| *volume as usize == at).and_then(|(_, id)| volume.by_id.get(&id));
+            let found = last.map(|e| &self.entries[*e as usize]).filter(is_it).or_else(|| self.entries.par_iter().find_any(is_it))?;
+            *self.last.lock().unwrap() = Some((found.volume, found.id));
+            return Some(Scope::Folder(found.volume, found.id));
         }
         None
     }
 
-    fn within(&self, entry: &Entry, scope: Scope) -> bool {
-        match scope {
+    fn inside(&self, scope: Scope) -> Inside {
+        let count = if matches!(scope, Scope::Folder(..)) { self.entries.len() } else { 0 };
+        Inside { scope, known: std::iter::repeat_with(AtomicU8::default).take(count).collect() }
+    }
+
+    /// `last` recuerda la carpeta del anterior, que suele ser la misma.
+    fn within(&self, entry: &Entry, inside: &Inside, last: &mut (u64, bool)) -> bool {
+        match inside.scope {
             Scope::All => true,
             Scope::Volume(volume) => entry.volume == volume,
             Scope::Folder(volume, folder) => {
                 if entry.volume != volume {
                     return false;
                 }
-                let by_id = &self.volumes[volume as usize].by_id;
-                let mut parent = entry.parent;
-                for _ in 0..512 {
-                    if parent == folder {
-                        return true;
-                    }
-                    let Some(&above) = by_id.get(&parent) else { return false };
-                    parent = self.entries[above as usize].parent;
+                if last.0 != entry.parent {
+                    *last = (entry.parent, self.hangs(entry.parent, volume, folder, &inside.known));
                 }
-                false
+                last.1
             }
+        }
+    }
+
+    /// Sube desde `from` hasta `folder` o hasta algo ya averiguado, y lo apunta en todas las de en medio.
+    fn hangs(&self, from: u64, volume: u8, folder: u64, known: &[AtomicU8]) -> bool {
+        let by_id = &self.volumes[volume as usize].by_id;
+        let (mut at, mut passed, mut found) = (from, Vec::new(), OUT);
+        for _ in 0..512 {
+            if at == folder {
+                found = IN;
+                break;
+            }
+            let Some(&above) = by_id.get(&at) else { break };
+            let answer = known[above as usize].load(Ordering::Relaxed);
+            if answer != 0 {
+                found = answer;
+                break;
+            }
+            passed.push(above);
+            at = self.entries[above as usize].parent;
+        }
+        passed.into_iter().for_each(|entry| known[entry as usize].store(found, Ordering::Relaxed));
+        found == IN
+    }
+
+    fn chunks(&self) -> impl IndexedParallelIterator<Item = usize> {
+        (0..self.slots.len().div_ceil(CHUNK)).into_par_iter()
+    }
+
+    /// Los nombres con dueño de un trozo que tienen todas las palabras: su entrada, el nombre normalizado y dónde está la
+    /// más larga.
+    fn each<'a>(&'a self, chunk: usize, wanted: &Wanted, mut take: impl FnMut(u32, &'a [u8], usize)) {
+        let (first, last) = (chunk * CHUNK, ((chunk + 1) * CHUNK).min(self.slots.len()));
+        let name = |slot: usize| &self.folded[self.slots[slot].folded as usize..self.folded_end(slot)];
+        let Some(finder) = wanted.words.get(wanted.longest) else {
+            (first..last).filter(|slot| self.slots[*slot].entry != NOBODY).for_each(|slot| take(self.slots[slot].entry, name(slot), 0));
+            return;
+        };
+        // Se busca en todos los nombres seguidos, y luego se mira de quién es lo encontrado.
+        let end = self.folded_end(last - 1);
+        let (mut at, mut slot) = (self.slots[first].folded as usize, first);
+        while slot < last
+            && at < end
+            && let Some(found) = finder.find(&self.folded[at..end])
+        {
+            let position = at + found;
+            // Casi siempre es uno de los siguientes: se tantea cada vez más lejos.
+            let mut step = 1;
+            while slot + step < last && self.slots[slot + step].folded as usize <= position {
+                slot += step;
+                step *= 2;
+            }
+            slot += self.slots[slot..last.min(slot + step)].partition_point(|s| s.folded as usize <= position) - 1;
+            let here = self.slots[slot];
+            let name = name(slot);
+            if here.entry != NOBODY && wanted.others(name) {
+                take(here.entry, name, position - here.folded as usize);
+            }
+            at = here.folded as usize + name.len() + 1;
+            slot += 1;
         }
     }
 
@@ -263,24 +402,25 @@ impl Index {
     /// Todo lo que contiene las palabras y además pasa `accepts` (nombre ya normalizado, y si es carpeta), por carpetas.
     /// Primero las carpetas donde la gente guarda sus cosas; la papelera no sale.
     pub fn gather(&self, folder: &str, query: &str, accepts: &(dyn Fn(&[u8], bool) -> bool + Sync)) -> Option<Vec<Group>> {
-        let scope = self.scope(folder)?;
-        let words = words(query);
-        let whole = words.join(&b' ');
-        let finders: Vec<_> = words.iter().map(memmem::Finder::new).collect();
-        let found: Vec<(u32, u32)> = (0..self.entries.len() as u32)
-            .into_par_iter()
-            .with_min_len(4_096)
-            .filter_map(|at| {
-                let entry = &self.entries[at as usize];
-                if !entry.alive {
-                    return None;
-                }
-                let slot = entry.slot as usize;
-                let name = &self.folded[self.slots[slot].folded as usize..self.folded_end(slot)];
-                let fits = accepts(name, entry.dir) && finders.iter().all(|f| f.find(name).is_some()) && self.within(entry, scope);
-                fits.then(|| (at, if words.is_empty() { 0 } else { score(name, &whole, &words) }))
+        let inside = self.inside(self.scope(folder)?);
+        let wanted = Wanted::new(query);
+        let mut found: Vec<(u32, u32)> = self
+            .chunks()
+            .flat_map_iter(|chunk| {
+                let (mut out, mut last) = (Vec::new(), (u64::MAX, false));
+                self.each(chunk, &wanted, |at, name, first| {
+                    let entry = &self.entries[at as usize];
+                    if accepts(name, entry.dir) && self.within(entry, &inside, &mut last) {
+                        out.push((at, if wanted.words.is_empty() { 0 } else { wanted.score(name, first, u32::MAX).unwrap_or_default() }));
+                    }
+                });
+                out
             })
             .collect();
+        // Los que han cambiado de nombre están al final.
+        if !found.is_sorted() {
+            found.par_sort_unstable();
+        }
         let mut by_folder: FxHashMap<(u8, u64), Vec<(u32, u32)>> = FxHashMap::default();
         for (at, score) in found {
             let entry = &self.entries[at as usize];
@@ -308,52 +448,41 @@ impl Index {
     }
 
     fn find(&self, scope: Scope, query: &str, limit: usize) -> Found {
-        let words = words(query);
-        let Some(longest) = (0..words.len()).max_by_key(|&i| words[i].len()) else {
-            return Found { hits: Vec::new(), total: 0 };
-        };
-        let whole = words.join(&b' ');
-        let finder = memmem::Finder::new(&words[longest]);
-        let others: Vec<_> = (0..words.len()).filter(|&i| i != longest).map(|i| memmem::Finder::new(&words[i])).collect();
-
-        let parts: Vec<(usize, Vec<(u32, u32)>)> = (0..self.slots.len().div_ceil(CHUNK))
-            .into_par_iter()
+        let wanted = Wanted::new(query);
+        if wanted.words.is_empty() {
+            return Found::default();
+        }
+        let inside = self.inside(scope);
+        let parts: Vec<(usize, Vec<(u32, u32)>)> = self
+            .chunks()
             .map(|chunk| {
-                let (first, last) = (chunk * CHUNK, ((chunk + 1) * CHUNK).min(self.slots.len()));
-                let end = self.folded_end(last - 1);
-                let (mut at, mut slot) = (self.slots[first].folded as usize, first);
-                let (mut total, mut best) = (0, Vec::new());
-                while at < end
-                    && let Some(found) = finder.find(&self.folded[at..end])
-                {
-                    let position = at + found;
-                    slot += self.slots[slot..last].partition_point(|s| s.folded as usize <= position) - 1;
-                    let name = &self.folded[self.slots[slot].folded as usize..self.folded_end(slot)];
-                    at = self.folded_end(slot) + 1;
-                    let entry = &self.entries[self.slots[slot].entry as usize];
-                    if entry.alive && entry.slot as usize == slot && others.iter().all(|f| f.find(name).is_some()) && self.within(entry, scope) {
-                        total += 1;
-                        best.push((score(name, &whole, &words), self.slots[slot].entry));
+                let (mut total, mut best, mut last) = (0, Vec::new(), (u64::MAX, false));
+                // Con bastantes, los que no mejoran al peor de los guardados ni se miran.
+                let mut most = u32::MAX;
+                self.each(chunk, &wanted, |at, name, first| {
+                    if !matches!(scope, Scope::All) && !self.within(&self.entries[at as usize], &inside, &mut last) {
+                        return;
                     }
-                    slot += 1;
-                    if slot >= last {
-                        break;
+                    total += 1;
+                    if let Some(score) = wanted.score(name, first, most).filter(|score| *score <= most) {
+                        best.push((score, at));
+                        if best.len() == KEEP_PER_CHUNK * 2 {
+                            most = keep(&mut best, KEEP_PER_CHUNK);
+                        }
                     }
-                }
-                if best.len() > KEEP_PER_CHUNK {
-                    best.select_nth_unstable(KEEP_PER_CHUNK);
-                    best.truncate(KEEP_PER_CHUNK);
-                }
+                });
+                keep(&mut best, KEEP_PER_CHUNK);
                 (total, best)
             })
             .collect();
 
         let total = parts.iter().map(|p| p.0).sum();
         let mut best: Vec<_> = parts.into_iter().flat_map(|p| p.1).collect();
+        keep(&mut best, 2_000.max(limit));
         best.sort_unstable();
-        best.truncate(2_000.max(limit));
         let mut ranked: Vec<_> = best
-            .into_iter()
+            .into_par_iter()
+            .with_min_len(64)
             .filter_map(|(score, entry)| {
                 let entry = &self.entries[entry as usize];
                 let folder = self.folder(entry)?;
@@ -370,39 +499,33 @@ impl Index {
     }
 }
 
-/// Menor es mejor: nombre exacto, sin extensión, prefijo, inicio de palabra, interior.
-fn score(name: &[u8], whole: &[u8], words: &[Vec<u8>]) -> u32 {
-    let stem = name.iter().rposition(|&b| b == b'.').filter(|&i| i > 0).map_or(name, |i| &name[..i]);
-    let starts_word = |word: &Vec<u8>| {
-        memmem::find_iter(name, word).any(|i| i == 0 || !name[i - 1].is_ascii_alphanumeric() || word[0] == b'.')
-    };
-    let tier = if name == whole {
-        0
-    } else if stem == whole {
-        1
-    } else if name.starts_with(whole) {
-        2
-    } else if words.iter().all(starts_word) {
-        3
-    } else {
-        4
-    };
-    tier * 1_000 + name.len().min(999) as u32
-}
-
-fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
-    haystack.windows(needle_lower.len()).any(|w| w.eq_ignore_ascii_case(needle_lower))
+/// Deja los `count` mejores, sin ordenar, y dice los puntos del peor.
+fn keep(best: &mut Vec<(u32, u32)>, count: usize) -> u32 {
+    if best.len() <= count {
+        return u32::MAX;
+    }
+    let worst = best.select_nth_unstable(count - 1).1.0;
+    best.truncate(count);
+    worst
 }
 
 /// Carpetas que casi nunca contienen lo que alguien busca a mano.
 fn noise(folder: &str) -> u32 {
-    let bytes = folder.as_bytes();
-    if contains_ascii_ci(bytes, b"\\$recycle.bin\\") {
-        return BIN;
-    }
     // Lo que empieza por punto lo guardan los programas para ellos.
     const NOISY: [&[u8]; 7] = [b":\\windows\\", b"\\appdata\\", b"\\programdata\\", b"\\node_modules\\", b"\\target\\", b"\\$", b"\\."];
-    if NOISY.iter().any(|n| contains_ascii_ci(bytes, n)) { 5_000 } else { 0 }
+    let bytes = folder.as_bytes();
+    let starts = |at: usize, with: &[u8]| bytes[at..].get(..with.len()).is_some_and(|part| part.eq_ignore_ascii_case(with));
+    let mut noisy = 0;
+    // Todas empiezan por una de estas dos letras.
+    for at in memchr::memchr2_iter(b'\\', b':', bytes) {
+        if starts(at, b"\\$recycle.bin\\") {
+            return BIN;
+        }
+        if noisy == 0 && NOISY.iter().any(|with| starts(at, with)) {
+            noisy = 5_000;
+        }
+    }
+    noisy
 }
 
 #[cfg(test)]
@@ -462,6 +585,14 @@ mod tests {
         assert_eq!(count("C:\\Otro\\"), Some(1));
         assert_eq!(count("C:\\Otro\\Trabajo"), Some(1));
         assert_eq!(count("C:\\nada"), None);
+        // La carpeta de la última vez se recuerda, pero no si se mueve o se borra.
+        assert_eq!(count("C:\\Otro\\Trabajo"), Some(1));
+        ix.upsert(c, 40, ROOT, true, "Movida");
+        assert_eq!(ix.search_in("C:\\Otro\\Trabajo", "informe", 9).map(|f| f.total), None);
+        assert_eq!(ix.search_in("C:\\Movida", "informe", 9).map(|f| f.total), Some(1));
+        ix.remove(c, 40);
+        let count = |folder: &str| ix.search_in(folder, "informe", 9).map(|f| f.total);
+        assert_eq!(count("C:\\Movida"), None);
         assert_eq!(count("D:\\"), None);
     }
 
@@ -469,6 +600,26 @@ mod tests {
     fn system_folders_rank_last() {
         let (ix, _) = sample();
         assert_eq!(names(&ix, "informe"), ["mi informe.txt", "informe.txt"]);
+    }
+
+    #[test]
+    fn the_closest_name_goes_first() {
+        let mut ix = Index::default();
+        let c = ix.open_volume("C:\\");
+        let ordered = ["foto", "foto.jpg", "foto_1.jpg", "foto.abc.jpg", "mi foto.jpg", "fotofoto-foto.jpg", "mifoto.jpg"];
+        for (i, name) in ordered.iter().rev().enumerate() {
+            ix.upsert(c, 100 + i as u64, ROOT, false, name);
+        }
+        // «fotofoto-foto» también empieza por ella.
+        assert_eq!(names(&ix, "foto"), ["foto", "foto.jpg", "foto_1.jpg", "foto.abc.jpg", "fotofoto-foto.jpg", "mi foto.jpg", "mifoto.jpg"]);
+        assert_eq!(names(&ix, "jpg 1"), ["foto_1.jpg"]);
+        // Con más de los que se guardan por trozo, el mejor sale aunque sea el último.
+        for i in 0..5_000 {
+            ix.upsert(c, 1_000 + i, ROOT, false, &format!("una foto {i}.jpg"));
+        }
+        ix.upsert(c, 9_000, ROOT, false, "FOTO.png");
+        assert_eq!(names(&ix, "foto")[..3], ["foto", "foto.jpg", "FOTO.png"]);
+        assert_eq!(ix.search("foto", 9).total, 5_008);
     }
 
     #[test]
