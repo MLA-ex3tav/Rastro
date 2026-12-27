@@ -551,6 +551,9 @@ p {
   gap: 10px;
   font-variant-numeric: tabular-nums;
 }
+.row span {
+  white-space: nowrap;
+}
 .row b {
   font-weight: 550;
 }
