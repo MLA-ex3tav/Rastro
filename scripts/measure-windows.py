@@ -127,7 +127,7 @@ class Label(c.Structure):
 
 
 def plain_token():
-    """GitHub runs everything as administrator, where Rastro keeps no window waiting. People do not."""
+    """As administrator Rastro keeps no window waiting, and people do not run it that way."""
     if not c.windll.shell32.IsUserAnAdmin():
         return None
     adv = c.WinDLL("advapi32", use_last_error=True)

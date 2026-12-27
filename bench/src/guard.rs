@@ -56,16 +56,6 @@ fn now() -> u64 {
     unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }.max(1)
 }
 
-/// Las que tienen título: ni el escritorio ni la barra de tareas.
-unsafe extern "system" fn hide(window: HWND, _: LPARAM) -> i32 {
-    unsafe {
-        if IsWindowVisible(window) != 0 && GetWindowLongW(window, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION {
-            ShowWindowAsync(window, SW_HIDE);
-        }
-    }
-    1
-}
-
 /// Todo lo que se abre para medir. Se cierra con este programa, aunque sea de golpe.
 pub struct Job(HANDLE);
 
@@ -123,8 +113,7 @@ impl Guard {
         ui::progress(self.strip, step, done, left);
     }
 
-    /// `input`: también el teclado, el ratón y la pantalla. En GitHub no hay nadie: basta con esconder lo que el servidor
-    /// tenga abierto, que se queda delante de lo que se mide.
+    /// `input`: también el teclado, el ratón y la pantalla.
     pub fn lock(&mut self, input: bool) {
         unsafe {
             SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
@@ -136,8 +125,6 @@ impl Guard {
                 self.hooks = [SetWindowsHookExW(WH_KEYBOARD_LL, Some(keys), instance, 0), SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), instance, 0)];
                 // El puntero, a un rincón: encima de una lista la haría cambiar.
                 SetCursorPos(GetSystemMetrics(SM_CXSCREEN) - 1, 0);
-            } else if std::env::var_os("GITHUB_ACTIONS").is_some() {
-                EnumWindows(Some(hide), 0);
             }
         }
         self.since = Some(Instant::now());

@@ -61,8 +61,9 @@ fn time(ms: f32) -> String {
 pub enum View {
     /// Qué se va a medir, si hay medidas de otra vez y, si no son las publicadas, con qué programas.
     Home { parts: [bool; 2], last: bool, apps: Option<String> },
-    Prepare { step: String, done: f32 },
-    Results { rows: Vec<Row> },
+    Prepare { title: &'static str, under: &'static str, step: String, done: f32 },
+    /// `note`: cómo fue la subida. `upload`: se pueden subir a la web.
+    Results { rows: Vec<Row>, note: Option<String>, upload: bool },
     Problem(String),
 }
 
@@ -71,6 +72,7 @@ pub enum Action {
     Start,
     Toggle(usize),
     Last,
+    Upload,
     Cancel,
     Back,
     Folder,
@@ -280,19 +282,22 @@ fn draw(c: &Canvas, state: &mut State) {
                 c.button(hits, hover, [48.0, foot, 230.0, 48.0], "Ver la última medición", Action::Last, false);
             }
         }
-        View::Prepare { step, done } => {
-            header(c, "Preparando", "Puedes seguir usando el PC: todavía no se mide nada");
+        View::Prepare { title, under, step, done } => {
+            header(c, title, under);
             c.text([48.0, 230.0, WIDTH - 96.0, 130.0], &format!("{:.0} %", done * 100.0), 96.0, true, WHITE, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
             c.bar([170.0, 390.0, WIDTH - 340.0, 16.0], *done, BLUE, SKY);
             c.text([100.0, 424.0, WIDTH - 200.0, 30.0], step, 17.0, false, MUTED, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS);
             c.button(hits, hover, [WIDTH / 2.0 - 90.0, 500.0, 180.0, 46.0], "Cancelar", Action::Cancel, false);
         }
-        View::Results { rows } => {
-            header(c, "Listo", "Cuánto tardó cada cosa: menos es mejor. ± es lo que se aparta una vuelta típica");
+        View::Results { rows, note, upload } => {
+            header(c, "Listo", note.as_deref().unwrap_or("Cuánto tardó cada cosa: menos es mejor. ± es lo que se aparta una vuelta típica"));
             results(c, rows);
             c.button(hits, hover, [48.0, foot, 200.0, 48.0], "Medir otra vez", Action::Back, false);
             c.button(hits, hover, [264.0, foot, 220.0, 48.0], "Abrir las medidas", Action::Folder, false);
-            c.button(hits, hover, [WIDTH - 48.0 - 160.0, foot, 160.0, 48.0], "Cerrar", Action::Close, true);
+            c.button(hits, hover, [WIDTH - 48.0 - 160.0, foot, 160.0, 48.0], "Cerrar", Action::Close, !upload);
+            if *upload {
+                c.button(hits, hover, [WIDTH - 48.0 - 376.0, foot, 200.0, 48.0], "Subir a la web", Action::Upload, true);
+            }
         }
         View::Problem(why) => {
             header(c, "No se midió todo", "El teclado y el ratón ya están libres");
@@ -485,7 +490,7 @@ impl Window {
     /// Avance de la preparación, sin tocar lo demás.
     pub fn prepare(&self, step: Option<&str>, share: f32) {
         STATE.with_borrow_mut(|s| {
-            if let View::Prepare { step: old, done } = &mut s.view {
+            if let View::Prepare { step: old, done, .. } = &mut s.view {
                 if let Some(step) = step {
                     *old = step.to_owned();
                 }

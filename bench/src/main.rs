@@ -1,9 +1,10 @@
 //! Mide Rastro con el PC quieto: sin teclado ni ratón, sobre un fondo liso y esperando a que el procesador descanse.
-//! Las medidas las hacen `scripts/measure-windows.py` y `scripts/measure-tasks.py`, las mismas aquí y en GitHub.
+//! Las medidas las hacen `scripts/measure-windows.py` y `scripts/measure-tasks.py`, y `scripts/publish-results.py` las sube
+//! a la web cuando se pulsa el botón.
 //!
 //!     rastro-bench                        las dos últimas versiones publicadas
 //!     rastro-bench nueva.exe vieja.exe    solo abrir ventanas, con esos programas
-//!     rastro-bench --bot [...]            sin preguntar ni bloquear nada, y escribe en la web: para GitHub
+//!     rastro-bench --bot [...]            sin ventana ni bloquear nada
 //!     rastro-bench --solo ventanas|tareas una de las dos partes
 //!
 //! La franja de arriba dice cuánto falta, y al acabar enseña los tiempos. Se desbloquea solo al terminar, con Esc
@@ -44,7 +45,7 @@ enum Phase {
 }
 
 struct Bench {
-    /// En GitHub no la hay.
+    /// Con `--bot` no la hay.
     window: Option<Window>,
     guard: Guard,
     phase: Cell<Phase>,
@@ -155,10 +156,10 @@ impl Bench {
     fn measure(&mut self, [windows, chores]: [bool; 2], exes: &[String]) -> Res<Vec<Row>> {
         let job = Job::new();
         let bot = self.window.is_none();
-        let work = work(bot)?;
-        let results = work.join("resultados");
-        fs::create_dir_all(&results).map_err(|e| e.to_string())?;
-        let out = (!bot).then_some(results.as_path());
+        let work = work()?;
+        let out = results(exes)?;
+        fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+        let out = out.as_path();
 
         // Lo que tarda y no se mide va antes de bloquear nada.
         let mut tasks = None;
@@ -192,7 +193,7 @@ impl Bench {
         if rows.is_empty() { Err("No salió ninguna medida.".into()) } else { Ok(rows) }
     }
 
-    fn take(&self, job: &Job, apps: Option<&Vec<PathBuf>>, tasks: Option<[String; 2]>, work: &Path, out: Option<&Path>) -> Res<Vec<String>> {
+    fn take(&self, job: &Job, apps: Option<&Vec<PathBuf>>, tasks: Option<[String; 2]>, work: &Path, out: &Path) -> Res<Vec<String>> {
         let mut said = Vec::new();
         // Las ventanas tardan algo más que copiar y extraer.
         let share = match (apps, &tasks) {
@@ -210,34 +211,52 @@ impl Bench {
         }
         Ok(said)
     }
+
+    /// Pone en la web lo medido y dice cómo fue, en una línea. Si no salió, el botón sigue ahí.
+    fn publish(&self) -> (String, bool) {
+        self.prepare("Empezando", 0.0, 1.0, 8.0);
+        // Solo lo que se está viendo: en la carpeta puede quedar la otra parte, de otro día.
+        let rows = remembered(&[]);
+        let windows = |row: &Row| row.group.starts_with("Abrir ");
+        let files = [rows.iter().any(windows).then_some("benchmark.js"), rows.iter().any(|r| !windows(r)).then_some("tasks.js")];
+        let said = results(&[]).and_then(|folder| self.run(&Job::new(), python("publish-results.py", &folder).arg(&folder).args(files.into_iter().flatten())));
+        let line = |text: &str| text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or_default().to_owned();
+        match said {
+            Ok(said) => (line(&said.join("\n")), false),
+            Err(why) => (format!("No se subió. {}", line(&why)), true),
+        }
+    }
 }
 
-fn work(bot: bool) -> Res<PathBuf> {
-    let base = std::env::var_os(if bot { "RUNNER_TEMP" } else { "LOCALAPPDATA" }).ok_or("Falta la carpeta de trabajo")?;
+fn work() -> Res<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA").ok_or("Falta la carpeta de trabajo")?;
     Ok(PathBuf::from(base).join("RastroPruebas").join("bench"))
 }
 
-fn python(script: &str, out: Option<&Path>) -> Command {
+/// Lo medido con programas elegidos a mano va aparte: a la web solo sube lo publicado.
+fn results(exes: &[String]) -> Res<PathBuf> {
+    let folder = work()?.join("resultados");
+    Ok(if exes.is_empty() { folder } else { folder.join("a-mano") })
+}
+
+fn python(script: &str, out: &Path) -> Command {
     let mut command = Command::new("python");
-    command.arg(root().join("scripts").join(script));
-    if let Some(out) = out {
-        command.env("RASTRO_BENCH_OUT", out);
-    }
+    command.arg(root().join("scripts").join(script)).env("RASTRO_BENCH_OUT", out);
     command
 }
 
 /// Las medidas de la última vez, tal como las dijeron los medidores.
-fn last() -> Option<PathBuf> {
-    Some(work(false).ok()?.join("resultados").join("ultima.txt"))
+fn last(exes: &[String]) -> Option<PathBuf> {
+    Some(results(exes).ok()?.join("ultima.txt"))
 }
 
-fn remembered() -> Vec<Row> {
-    last().and_then(|file| fs::read_to_string(file).ok()).map_or(Vec::new(), |text| text.lines().filter_map(Row::read).collect())
+fn remembered(exes: &[String]) -> Vec<Row> {
+    last(exes).and_then(|file| fs::read_to_string(file).ok()).map_or(Vec::new(), |text| text.lines().filter_map(Row::read).collect())
 }
 
-fn remember(rows: &[Row]) {
+fn remember(exes: &[String], rows: &[Row]) {
     let text: String = rows.iter().map(|r| format!("= {}|{}|{}|{}\n", r.group, r.name, r.ms, r.spread)).collect();
-    if let Some(file) = last() {
+    if let Some(file) = last(exes) {
         let _ = fs::write(file, text);
     }
 }
@@ -250,7 +269,8 @@ fn desk(exes: &[String], mut parts: [bool; 2]) -> ExitCode {
         parts = [true, false];
     }
     let show = |bench: &Bench, view: View| bench.window.as_ref().unwrap().show(view);
-    let home = |parts: [bool; 2]| View::Home { parts, last: !remembered().is_empty(), apps: apps.clone() };
+    let home = |parts: [bool; 2]| View::Home { parts, last: !remembered(exes).is_empty(), apps: apps.clone() };
+    let seen = |rows: Vec<Row>| View::Results { rows, note: None, upload: exes.is_empty() };
     show(&bench, home(parts));
     loop {
         match bench.window.as_ref().unwrap().next() {
@@ -259,19 +279,24 @@ fn desk(exes: &[String], mut parts: [bool; 2]) -> ExitCode {
                 show(&bench, home(parts));
             }
             Action::Start => {
-                show(&bench, View::Prepare { step: "Empezando".into(), done: 0.0 });
+                show(&bench, View::Prepare { title: "Preparando", under: "Puedes seguir usando el PC: todavía no se mide nada", step: "Empezando".into(), done: 0.0 });
                 let view = match bench.measure(parts, exes) {
                     Ok(rows) => {
-                        remember(&rows);
-                        View::Results { rows }
+                        remember(exes, &rows);
+                        seen(rows)
                     }
                     Err(why) => View::Problem(why),
                 };
                 show(&bench, view);
             }
-            Action::Last => show(&bench, View::Results { rows: remembered() }),
+            Action::Last => show(&bench, seen(remembered(exes))),
+            Action::Upload => {
+                show(&bench, View::Prepare { title: "Subiendo a la web", under: "Los tiempos que acabas de ver", step: String::new(), done: 0.0 });
+                let (note, upload) = bench.publish();
+                show(&bench, View::Results { rows: remembered(exes), note: Some(note), upload });
+            }
             Action::Back | Action::Cancel => show(&bench, home(parts)),
-            Action::Folder => _ = work(false).map(|w| Command::new("explorer.exe").arg(w.join("resultados")).spawn()),
+            Action::Folder => _ = results(exes).map(|folder| Command::new("explorer.exe").arg(folder).spawn()),
             Action::Close => return ExitCode::SUCCESS,
         }
     }

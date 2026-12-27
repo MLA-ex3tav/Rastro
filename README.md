@@ -40,8 +40,8 @@ Median of 15 runs on one PC, Rastro 0.7.1 against the Windows 11 copy and extrac
 | Extract a ZIP with 500 files | 5,093 ms | 232 ms |
 
 These are the cases where Rastro gains the most. Copying one very large file is limited by the disk, and Windows can still
-be slightly faster there. The measurements come from [`scripts/measure-tasks.py`](scripts/measure-tasks.py). GitHub
-repeats them on its own servers after each release, so the numbers on the website differ; those are in
+be slightly faster there. The measurements come from [`scripts/measure-tasks.py`](scripts/measure-tasks.py). The
+website shows the latest ones, taken on a PC with [`bench/`](bench) after each release; those are in
 [`web/tasks.js`](web/tasks.js).
 
 ## Known limits
