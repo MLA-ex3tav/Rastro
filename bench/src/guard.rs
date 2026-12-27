@@ -113,13 +113,14 @@ impl Guard {
         ui::progress(self.strip, step, done, left);
     }
 
-    /// `input`: también el teclado y el ratón.
+    /// `input`: también el teclado, el ratón y la pantalla. En GitHub no hay nadie ni nada que tapar, y el fondo se
+    /// quedaría delante de las ventanas del Explorador.
     pub fn lock(&mut self, input: bool) {
         unsafe {
             SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
-            ShowWindow(self.curtain, SW_SHOW);
-            SetForegroundWindow(self.curtain);
             if input {
+                ShowWindow(self.curtain, SW_SHOW);
+                SetForegroundWindow(self.curtain);
                 ESCAPE.store(0, Relaxed);
                 let instance = GetModuleHandleW(null());
                 self.hooks = [SetWindowsHookExW(WH_KEYBOARD_LL, Some(keys), instance, 0), SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), instance, 0)];
@@ -129,7 +130,9 @@ impl Guard {
         }
         self.since = Some(Instant::now());
         self.progress(Some("Empezando"), 0.0);
-        unsafe { ShowWindow(self.strip, SW_SHOWNOACTIVATE) };
+        if input {
+            unsafe { ShowWindow(self.strip, SW_SHOWNOACTIVATE) };
+        }
     }
 
     pub fn unlock(&mut self) {
