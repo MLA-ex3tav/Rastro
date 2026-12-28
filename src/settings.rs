@@ -383,7 +383,14 @@ impl Settings {
                 }
             }),
             Choice::Thumbs => keep("Thumbs").inspect(|_| window::use_thumbs(on)),
-            Choice::Resident => keep("Resident").inspect(|_| if on { standby::prepare() } else { standby::dismiss() }),
+            Choice::Resident => keep("Resident").inspect(|_| {
+                let _ = install::set_autostart(on);
+                if on {
+                    standby::prepare();
+                } else {
+                    standby::dismiss();
+                }
+            }),
             Choice::Panel => keep("Panel").inspect(|_| window::use_panel(on)),
             Choice::AutoPanel => keep("AutoPanel"),
             Choice::FastCopy => keep("FastCopy").inspect(|_| unsafe {

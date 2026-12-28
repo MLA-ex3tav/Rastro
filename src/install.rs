@@ -35,10 +35,10 @@ use windows_sys::Win32::{
 };
 
 use crate::{
+    copier, copy,
     folder::wide,
-    shell,
+    measure, settings, shell, standby,
     style::text_of,
-    copier, copy, measure, standby,
     window::{CLASS, known_folder},
 };
 
@@ -47,6 +47,7 @@ pub const WARM: &str = "--warm";
 /// Datos propios: cuándo se buscó la última actualización.
 pub const SETTINGS: &str = r"Software\Rastro";
 const ENTRY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Rastro";
+const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 /// Carpetas, discos y el fondo de una carpeta abierta.
 const MENUS: [(&str, &str); 3] = [
     (r"Software\Classes\Directory\shell\Rastro", "%1"),
@@ -182,12 +183,14 @@ pub fn is_machine_copy() -> bool {
     std::env::current_exe().is_ok_and(|exe| exe.to_string_lossy().eq_ignore_ascii_case(&machine_target().to_string_lossy()))
 }
 
+/// Si esta ventana es la copia instalada para el usuario actual (no Store ni todos los usuarios).
+pub fn is_user_copy() -> bool {
+    std::env::current_exe().is_ok_and(|exe| exe.to_string_lossy().eq_ignore_ascii_case(&target().to_string_lossy()))
+}
+
 /// Si esta ventana es la de la copia instalada y no una suelta o en desarrollo.
 pub fn is_installed_copy() -> bool {
-    std::env::current_exe().is_ok_and(|exe| {
-        let here = exe.to_string_lossy();
-        here.eq_ignore_ascii_case(&target().to_string_lossy()) || here.eq_ignore_ascii_case(&machine_target().to_string_lossy())
-    })
+    is_user_copy() || is_machine_copy()
 }
 
 /// Versión instalada, si la hay.
@@ -222,6 +225,7 @@ pub fn install(options: Options) -> io::Result<()> {
     }
     set_desktop_at(&FOLDERID_Desktop, &exe, options.desktop)?;
     set_menu_for(&exe, options.menu)?;
+    let _ = set_autostart_in(RUN, &exe, settings::resident());
     refresh_icons();
     Ok(())
 }
@@ -240,8 +244,29 @@ pub fn install_machine(options: Options) -> io::Result<()> {
     set_menu_for(&exe, options.menu)?;
     // Las dos copias a la vez dejarían dos entradas en «Aplicaciones instaladas».
     delete_key(ENTRY);
+    let _ = delete_value(RUN, "Rastro");
     refresh_icons();
     Ok(())
+}
+
+/// Deja la ventana en espera al iniciar sesión en Windows, solo para la copia instalada del usuario.
+pub fn set_autostart(on: bool) -> io::Result<()> {
+    if on && !is_user_copy() {
+        return Ok(());
+    }
+    set_autostart_in(RUN, &target(), on)
+}
+
+fn set_autostart_in(key: &str, exe: &Path, on: bool) -> io::Result<()> {
+    if on {
+        let command = format!("\"{}\" {}", exe.display(), standby::FLAG);
+        if read_text(key, "Rastro").as_deref() == Some(command.as_str()) {
+            return Ok(());
+        }
+        write_text(key, "Rastro", &command)
+    } else {
+        delete_value(key, "Rastro")
+    }
 }
 
 /// Pone o quita el acceso directo del escritorio.
@@ -436,6 +461,7 @@ pub fn settle() -> bool {
     let updated = read_text(ENTRY, "DisplayVersion").as_deref() != Some(VERSION);
     if updated {
         let _ = register();
+        let _ = set_autostart(settings::resident());
         refresh_icons();
     }
     updated
@@ -581,6 +607,7 @@ pub fn uninstall() {
     for key in MENUS.map(|m| m.0).into_iter().chain([ENTRY, SETTINGS]) {
         delete_key(key);
     }
+    let _ = delete_value(RUN, "Rastro");
     delete_key_in(HKEY_LOCAL_MACHINE, ENTRY);
     unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, null(), null()) };
 }
@@ -759,5 +786,18 @@ mod tests {
         clean(&home);
         assert_eq!(fs::read_dir(&home).unwrap().count(), 1);
         fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn autostart_writes_and_cleans_up() {
+        let key = format!(r"Software\RastroTestRun-{}", std::process::id());
+        let exe = Path::new(r"C:\Rastro\rastro.exe");
+        set_autostart_in(&key, exe, true).unwrap();
+        assert_eq!(read_text(&key, "Rastro").as_deref(), Some(r#""C:\Rastro\rastro.exe" --standby"#));
+        set_autostart_in(&key, exe, false).unwrap();
+        assert_eq!(read_text(&key, "Rastro"), None);
+        // Borrarlo otra vez cuando ya no está no falla.
+        set_autostart_in(&key, exe, false).unwrap();
+        delete_key(&key);
     }
 }

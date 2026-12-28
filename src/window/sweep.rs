@@ -235,7 +235,7 @@ impl Ui {
     /// Se suelta: lo elegido se queda.
     pub fn sweep_end(&self) {
         let Some(sweep) = self.sweep.take() else { return };
-        let list = self.panes[sweep.pane].list;
+        let list = self.pane(sweep.pane).list;
         unsafe {
             KillTimer(list, TIMER_ROLL);
             if GetCapture() == list {

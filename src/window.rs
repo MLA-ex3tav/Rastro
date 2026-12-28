@@ -510,7 +510,7 @@ struct Ui {
     window: HWND,
     address: HWND,
     search: HWND,
-    panes: [Pane; 2],
+    panes: [OnceCell<Pane>; 2],
     /// La que manda: a ella van el teclado, los botones y la barra de dirección.
     front: Cell<usize>,
     /// De la que se está hablando. Solo es otra mientras se atiende un aviso suyo.
@@ -627,7 +627,7 @@ struct Ui {
 impl std::ops::Deref for Ui {
     type Target = Pane;
     fn deref(&self) -> &Pane {
-        &self.panes[self.at.get()]
+        self.pane(self.at.get())
     }
 }
 
@@ -749,16 +749,13 @@ unsafe fn create(home: Receiver<Known>) -> &'static Ui {
         let tree = child(WC_TREEVIEWW, t!("Panel de navegación", "Navigation pane"), WS_VISIBLE | WS_CLIPSIBLINGS | tree_style, ID_TREE);
         let list_style = LVS_REPORT | LVS_OWNERDATA | LVS_EDITLABELS | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS;
         let list = child(WC_LISTVIEWW, t!("Archivos", "Files"), WS_VISIBLE | WS_CLIPSIBLINGS | list_style, ID_LIST);
-        let second = child(WC_LISTVIEWW, t!("Archivos del otro lado", "Files on the other side"), WS_CLIPSIBLINGS | list_style, ID_SECOND);
 
         let card = child(w!("STATIC"), "", WS_CLIPSIBLINGS, 0);
         SetWindowLongPtrW(card, GWL_STYLE, GetWindowLongPtrW(card, GWL_STYLE) & !(WS_TABSTOP as isize));
 
         let extended = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_HEADERDRAGDROP | LVS_EX_LABELTIP;
-        for list in [list, second] {
-            SendMessageW(list, LVM_SETEXTENDEDLISTVIEWSTYLE, extended as usize, extended as isize);
-            SendMessageW(list, LVM_SETCALLBACKMASK, LVIS_CUT as usize, 0);
-        }
+        SendMessageW(list, LVM_SETEXTENDEDLISTVIEWSTYLE, extended as usize, extended as isize);
+        SendMessageW(list, LVM_SETCALLBACKMASK, LVIS_CUT as usize, 0);
         let extended = TVS_EX_DOUBLEBUFFER | TVS_EX_FADEINOUTEXPANDOS | TVS_EX_AUTOHSCROLL;
         SendMessageW(tree, TVM_SETEXTENDEDSTYLE, extended as usize, extended as isize);
         let target = window as isize;
@@ -773,7 +770,7 @@ unsafe fn create(home: Receiver<Known>) -> &'static Ui {
             window,
             address,
             search,
-            panes: [Pane::new(list), Pane::new(second)],
+            panes: [OnceCell::from(Pane::new(list)), OnceCell::new()],
             front: Cell::new(0),
             at: Cell::new(0),
             split: Cell::new(false),
@@ -850,7 +847,6 @@ unsafe fn create(home: Receiver<Known>) -> &'static Ui {
         UI.with(|u| u.set(ui).ok().unwrap());
 
         SetWindowSubclass(list, Some(list_procedure), 1, 0);
-        SetWindowSubclass(second, Some(list_procedure), 1, 1);
         SetWindowSubclass(card, Some(card_procedure), 1, 0);
         ui.tooltips();
         ui.apply_theme();
@@ -945,9 +941,80 @@ impl Ui {
         result
     }
 
+    fn pane(&self, index: usize) -> &Pane {
+        if index == 1 {
+            self.ensure_second()
+        } else {
+            self.panes[0].get().unwrap()
+        }
+    }
+
+    fn made_panes(&self) -> impl Iterator<Item = (usize, &Pane)> {
+        self.panes.iter().enumerate().filter_map(|(i, p)| p.get().map(|p| (i, p)))
+    }
+
+    /// La segunda lista solo se crea la primera vez que se parte la ventana.
+    fn ensure_second(&self) -> &Pane {
+        if let Some(pane) = self.panes[1].get() {
+            return pane;
+        }
+        let pane = unsafe {
+            let instance = GetModuleHandleW(null());
+            let list_style = LVS_REPORT | LVS_OWNERDATA | LVS_EDITLABELS | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS;
+            let second = CreateWindowExW(
+                0,
+                WC_LISTVIEWW,
+                wide(t!("Archivos del otro lado", "Files on the other side")).as_ptr(),
+                WS_CHILD | WS_TABSTOP | WS_CLIPSIBLINGS | list_style,
+                0,
+                0,
+                0,
+                0,
+                self.window,
+                ID_SECOND as HMENU,
+                instance,
+                null(),
+            );
+            assert!(!second.is_null(), "no se pudo crear la segunda lista");
+            // Mismo orden de tabulación que si se hubiera creado al arrancar.
+            SetWindowPos(second, self.panes[0].get().unwrap().list, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            let extended = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_HEADERDRAGDROP | LVS_EX_LABELTIP;
+            SendMessageW(second, LVM_SETEXTENDEDLISTVIEWSTYLE, extended as usize, extended as isize);
+            SendMessageW(second, LVM_SETCALLBACKMASK, LVIS_CUT as usize, 0);
+            SetWindowSubclass(second, Some(list_procedure), 1, 1);
+            let pane = Pane::new(second);
+            pane.as_thumbs.set(settings::thumbs());
+            let theme = self.theme.get();
+            style::dress(pane.list, theme.dark, (w!("DarkMode_Explorer"), w!("Explorer")));
+            style::dress(pane.header, theme.dark, (w!("DarkMode_ItemsView"), w!("ItemsView")));
+            SendMessageW(pane.list, LVM_SETBKCOLOR, 0, theme.content as isize);
+            SendMessageW(pane.list, LVM_SETTEXTBKCOLOR, 0, CLR_NONE as isize);
+            SendMessageW(pane.list, LVM_SETTEXTCOLOR, 0, theme.text as isize);
+            if let Some(fonts) = self.fonts.get() {
+                SendMessageW(pane.list, WM_SETFONT, fonts.text as usize, 1);
+            }
+            let images = self.images.get();
+            if images != 0 {
+                SendMessageW(pane.list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, images);
+            }
+            let blank = self.blank.get();
+            if blank != 0 {
+                SendMessageW(pane.list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, blank);
+            }
+            SendMessageW(pane.list, LVM_SETICONSPACING, 0, (self.px(THUMB + 46) << 16 | self.px(THUMB + 32)) as isize);
+            drop::accept(pane.list as isize, 1);
+            pane
+        };
+        let _ = self.panes[1].set(pane);
+        self.within(1, || self.set_tile_size());
+        self.panes[1].get().unwrap()
+    }
+
     fn each(&self, act: impl Fn()) {
         for pane in 0..2 {
-            self.within(pane, &act);
+            if self.panes[pane].get().is_some() {
+                self.within(pane, &act);
+            }
         }
     }
 
@@ -968,9 +1035,7 @@ impl Ui {
         if self.preview.start(self.window, self.theme.get(), self.dpi.get()) {
             self.layout();
         }
-        for (i, pane) in self.panes.iter().enumerate() {
-            drop::accept(pane.list as isize, i);
-        }
+        drop::accept(self.pane(0).list as isize, 0);
         true
     }
 
@@ -988,11 +1053,11 @@ impl Ui {
     }
 
     fn pane_of(&self, list: HWND) -> Option<usize> {
-        self.panes.iter().position(|p| p.list == list)
+        self.made_panes().find(|(_, p)| p.list == list).map(|(i, _)| i)
     }
 
     fn pane_with(&self, turn: u64) -> Option<usize> {
-        self.panes.iter().position(|p| p.turn.get() == turn || p.watched.get() == turn)
+        self.made_panes().find(|(_, p)| p.turn.get() == turn || p.watched.get() == turn).map(|(i, _)| i)
     }
 
     /// Lo de fuera de las listas solo cuenta lo que pasa en la que manda.
@@ -1125,13 +1190,13 @@ impl Ui {
         if !self.keeps.get() && tabs.len() < 2 {
             return;
         }
-        let here = |pane: &Pane| pane.heading.borrow().clone().unwrap_or_else(|| pane.history.borrow().now.clone()).folder().to_owned();
+        let here = |pane: usize| self.panes[pane].get().map_or_else(String::new, |p| p.heading.borrow().clone().unwrap_or_else(|| p.history.borrow().now.clone()).folder().to_owned());
         let visits: Vec<Visit> = tabs
             .iter()
             .enumerate()
             .map(|(i, tab)| {
                 if i == self.tab.get() {
-                    return Visit { folders: [0, 1].map(|p| here(&self.panes[p])), split: self.split.get(), front: self.front.get() };
+                    return Visit { folders: [0, 1].map(here), split: self.split.get(), front: self.front.get() };
                 }
                 let folders = [0, 1].map(|p| tab.kept[p].as_ref().map_or(String::new(), |k| k.place().folder().to_owned()));
                 Visit { folders, split: tab.split, front: tab.front }
@@ -1314,10 +1379,11 @@ impl Ui {
             let dark = theme.dark as i32;
             DwmSetWindowAttribute(self.window, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, &dark as *const _ as *const c_void, 4);
             DwmSetWindowAttribute(self.window, DWMWA_CAPTION_COLOR as u32, &theme.bar as *const _ as *const c_void, 4);
-            for control in [self.panes[0].list, self.panes[1].list, self.tree, self.address, self.search] {
+            for control in [self.tree, self.address, self.search] {
                 style::dress(control, theme.dark, (w!("DarkMode_Explorer"), w!("Explorer")));
             }
-            for pane in &self.panes {
+            for (_, pane) in self.made_panes() {
+                style::dress(pane.list, theme.dark, (w!("DarkMode_Explorer"), w!("Explorer")));
                 style::dress(pane.header, theme.dark, (w!("DarkMode_ItemsView"), w!("ItemsView")));
                 SendMessageW(pane.list, LVM_SETBKCOLOR, 0, theme.content as isize);
                 SendMessageW(pane.list, LVM_SETTEXTBKCOLOR, 0, CLR_NONE as isize);
@@ -1340,8 +1406,11 @@ impl Ui {
                 small: style::font(self.window, self.px(9), &glyphs),
             }));
             let old_fonts = self.fonts.replace(Some(fonts));
-            for control in [self.panes[0].list, self.panes[1].list, self.tree, self.address, self.search].iter().chain(&self.buttons) {
+            for control in [self.tree, self.address, self.search].iter().chain(&self.buttons) {
                 SendMessageW(*control, WM_SETFONT, fonts.text as usize, 1);
+            }
+            for (_, pane) in self.made_panes() {
+                SendMessageW(pane.list, WM_SETFONT, fonts.text as usize, 1);
             }
             // La lista toma la altura de fila de sus imágenes.
             let images = ImageList_Create(self.px(20), self.px(28), ILC_COLOR32 | ILC_MASK, 32, 64);
@@ -1477,7 +1546,7 @@ impl Ui {
             place(self.button(FILTER), a.search.right - self.px(30), a.search.top + self.px(3), self.px(27), a.search.bottom - a.search.top - self.px(6));
             let mut x = self.px(8);
             // En la papelera no se crea ni se copia: en su sitio van «Restaurar» y «Vaciar».
-            let bin = self.panes[self.front.get()].in_bin();
+            let bin = self.pane(self.front.get()).in_bin();
             self.bin_bar.set(bin);
             for id in [NEW_FOLDER, CUT, COPY, PASTE, RENAME] {
                 ShowWindow(self.button(id), if bin { SW_HIDE } else { SW_SHOWNA });
@@ -1518,7 +1587,7 @@ impl Ui {
             place(self.tree, self.px(4), first + self.px(6), a.side - self.px(8), height - self.px(6));
             ShowWindow(self.tree, if a.side > 0 { SW_SHOWNA } else { SW_HIDE });
             // Junto a las líneas queda una franja libre para poder agarrarlas.
-            for (i, pane) in self.panes.iter().enumerate() {
+            for (i, pane) in self.made_panes() {
                 let r = self.list_area(&a, i);
                 let shown = self.split.get() || i == self.front.get();
                 if shown {
@@ -1673,7 +1742,7 @@ impl Ui {
         }
         if a.middle > 0 {
             fill(dc, &RECT { left: a.middle, top: a.top, right: a.middle + 1, bottom: a.foot }, t.line);
-            for (i, pane) in self.panes.iter().enumerate() {
+            for (i, pane) in self.made_panes() {
                 let r = self.list_area(a, i);
                 let mine = i == self.front.get();
                 let head = RECT { left: r.left + self.px(14), top: a.top + 1, right: r.right - self.px(8), bottom: r.top };
@@ -2008,7 +2077,7 @@ impl Ui {
                     Some(bitmap) => drop(self.thumbs.borrow_mut().insert(key, (bitmap, self.thumb_turn.get()))),
                     None => drop(self.thumbs.borrow_mut().remove(&key)),
                 }
-                if self.panes.iter().any(|p| p.view.get() != View::List) {
+                if self.made_panes().any(|(_, p)| p.view.get() != View::List) {
                     self.repaint_lists();
                 }
             }
@@ -2043,7 +2112,7 @@ impl Ui {
     }
 
     fn repaint_lists(&self) {
-        for pane in &self.panes {
+        for (_, pane) in self.made_panes() {
             unsafe { InvalidateRect(pane.list, null(), 0) };
         }
     }
@@ -2501,8 +2570,10 @@ impl Ui {
             }
             PICK_COPIES => matches!(history.now, Place::Twins(_)) && !self.rows.borrow().is_empty(),
             COPY_ACROSS | MOVE_ACROSS => {
-                let there = &self.panes[1 - self.at.get()];
-                files && self.split.get() && matches!(there.history.borrow().now, Place::Folder(_)) && unsafe { SendMessageW(self.list, LVM_GETSELECTEDCOUNT, 0, 0) } > 0
+                files
+                    && self.split.get()
+                    && self.panes[1 - self.at.get()].get().is_some_and(|there| matches!(there.history.borrow().now, Place::Folder(_)))
+                    && unsafe { SendMessageW(self.list, LVM_GETSELECTEDCOUNT, 0, 0) } > 0
             }
             COPY | COPY_PATH | OPEN => unsafe { SendMessageW(self.list, LVM_GETSELECTEDCOUNT, 0, 0) > 0 },
             _ => true,
@@ -2629,7 +2700,7 @@ impl Ui {
                 }
             }
             COPY_ACROSS | MOVE_ACROSS => {
-                let there = self.panes[1 - self.at.get()].history.borrow().now.folder().to_owned();
+                let there = self.pane(1 - self.at.get()).history.borrow().now.folder().to_owned();
                 self.send_files(there, self.chosen_paths(), command == MOVE_ACROSS);
             }
             // Otra vez, sin elegir nada: se deja el modo.
@@ -3686,7 +3757,7 @@ impl Ui {
                 self.go_to_tab((self.tab.get() + if shift { count - 1 } else { 1 }) % count);
             }
             VK_F6 if self.split.get() => unsafe {
-                SetFocus(self.panes[1 - self.front.get()].list);
+                SetFocus(self.pane(1 - self.front.get()).list);
             },
             N if control && shift => self.command(NEW_FOLDER),
             N if control => {
@@ -4389,7 +4460,7 @@ unsafe extern "system" fn list_procedure(list: HWND, message: u32, wparam: WPARA
                 WM_MBUTTONUP => {
                     let mut hit = LVHITTESTINFO { pt: at, ..zeroed() };
                     let row = SendMessageW(list, LVM_HITTEST, 0, &mut hit as *mut _ as isize);
-                    let folder = usize::try_from(row).ok().and_then(|row| ui.panes[pane].rows.borrow().get(row).filter(|r| r.dir).map(Row::path));
+                    let folder = usize::try_from(row).ok().and_then(|row| ui.pane(pane).rows.borrow().get(row).filter(|r| r.dir).map(Row::path));
                     if let Some(folder) = folder {
                         ui.new_tab(Place::of(&folder));
                         return 0;
@@ -4397,7 +4468,7 @@ unsafe extern "system" fn list_procedure(list: HWND, message: u32, wparam: WPARA
                 }
                 WM_NOTIFY => {
                     let header = lparam as *const NMHDR;
-                    if (*header).hwndFrom == ui.panes[pane].header && (*header).code == NM_CUSTOMDRAW {
+                    if (*header).hwndFrom == ui.pane(pane).header && (*header).code == NM_CUSTOMDRAW {
                         let info = &*(header as *const NMCUSTOMDRAW);
                         match info.dwDrawStage {
                             CDDS_PREPAINT => return CDRF_NOTIFYITEMDRAW as LRESULT,
@@ -4409,7 +4480,7 @@ unsafe extern "system" fn list_procedure(list: HWND, message: u32, wparam: WPARA
                         }
                     }
                     if (*header).code == HDN_ENDTRACKW
-                        && let Some(kind) = ui.panes[pane].columns.get()
+                        && let Some(kind) = ui.pane(pane).columns.get()
                     {
                         let info = &*(header as *const NMHEADERW);
                         if !info.pitem.is_null() && (*info.pitem).mask & HDI_WIDTH != 0 {
@@ -4586,7 +4657,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 }
                 // El nombre de encima de cada carpeta también la elige.
                 if a.middle > 0 && y > a.top && y < a.foot && x > a.left() && x < a.all.right - a.panel {
-                    SetFocus(ui.panes[(x > a.middle) as usize].list);
+                    SetFocus(ui.pane((x > a.middle) as usize).list);
                     return 0;
                 }
                 let target = ui.crumb_at(lparam).map(|i| ui.crumbs.borrow()[i].1.clone());
@@ -4682,25 +4753,26 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
 /// La carpeta que recibiría lo soltado en un punto de la pantalla.
 pub fn drop_folder(pane: usize, x: i32, y: i32, keys: u32) -> Option<String> {
     let ui = ui()?;
-    if ui.panes[pane].in_bin() {
+    let target = ui.pane(pane);
+    if target.in_bin() {
         return None;
     }
     ui.drop_right.set(ui.drop_right.get() || keys & drop::RIGHT != 0);
-    let list = ui.panes[pane].list;
+    let list = target.list;
     let mut hit = LVHITTESTINFO { pt: POINT { x, y }, ..unsafe { zeroed() } };
     let row = unsafe {
         ScreenToClient(list, &mut hit.pt);
         SendMessageW(list, LVM_HITTEST, 0, &mut hit as *mut _ as isize)
     };
-    let row = usize::try_from(row).ok().filter(|row| ui.panes[pane].rows.borrow().get(*row).is_some_and(|r| r.dir));
+    let row = usize::try_from(row).ok().filter(|row| target.rows.borrow().get(*row).is_some_and(|r| r.dir));
     let mark = row.map(|row| (pane, row));
     if ui.drop_row.replace(mark) != mark {
         unsafe { InvalidateRect(list, null(), 0) };
     }
     if let Some(row) = row {
-        return ui.panes[pane].rows.borrow().get(row).map(Row::path).filter(|path| !guard::covers(path));
+        return target.rows.borrow().get(row).map(Row::path).filter(|path| !guard::covers(path));
     }
-    let Place::Folder(folder) = ui.panes[pane].history.borrow().now.clone() else { return None };
+    let Place::Folder(folder) = target.history.borrow().now.clone() else { return None };
     // Soltar donde ya estaba no hace nada, salvo que se pida una copia con Control.
     let same = ui.drag_from.borrow().as_ref().is_some_and(|from| from.eq_ignore_ascii_case(&folder));
     ((!same || pressed(VK_CONTROL)) && !guard::covers(&folder)).then_some(folder)
@@ -4711,7 +4783,7 @@ pub fn drop_over(pane: usize) {
     if let Some(ui) = ui() {
         ui.drop_right.set(false);
         if ui.drop_row.take().is_some() {
-            unsafe { InvalidateRect(ui.panes[pane].list, null(), 0) };
+            unsafe { InvalidateRect(ui.pane(pane).list, null(), 0) };
         }
     }
 }
