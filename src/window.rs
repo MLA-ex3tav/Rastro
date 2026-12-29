@@ -1569,9 +1569,10 @@ impl Ui {
                 ShowWindow(self.button(id), if fits { SW_SHOWNA } else { SW_HIDE });
                 x += if fits { self.px(40) } else { 0 };
             }
-            let mut right = a.all.right - self.px(8) - size;
-            place(self.button(SETTINGS), right, top, size, tall);
-            right -= self.px(8);
+            // Los ajustes, discretos: en la esquina de la barra de abajo.
+            let gear = self.px(24);
+            place(self.button(SETTINGS), a.all.right - self.px(6) - gear, a.foot + (a.all.bottom - a.foot - gear) / 2, gear, gear);
+            let mut right = a.all.right - self.px(8);
             let (update, wanted) = (self.button(UPDATE), self.px(160));
             let updates = self.newer.borrow().is_some() && right - x > wanted;
             place(update, right - wanted, top, wanted, tall);
@@ -1766,7 +1767,8 @@ impl Ui {
             self.paint_crumbs(dc, a);
         }
 
-        let foot = RECT { left: self.px(14), top: a.foot, right: a.all.right - self.px(14), bottom: a.all.bottom };
+        // A la derecha queda el botón de los ajustes.
+        let foot = RECT { left: self.px(14), top: a.foot, right: a.all.right - self.px(40), bottom: a.all.bottom };
         let note = self.note.borrow();
         let left = if note.is_empty() { self.count_text.borrow().clone() } else { note.clone() };
         draw(dc, fonts.text, if note.is_empty() { t.quiet } else { t.text }, &left, foot, DT_END_ELLIPSIS);
