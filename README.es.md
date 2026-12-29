@@ -10,6 +10,8 @@ Explorador de archivos rápido para Windows. Rust y Win32, un solo `.exe` sin de
 Se instala solo para tu usuario, sin permiso de administrador. El programa no está firmado: la primera vez Windows
 puede avisar, y se continúa con «Más información» y «Ejecutar de todas formas».
 
+[![Ver el video de Rastro, 35 segundos](assets/promo.jpg)](assets/promo.mp4)
+
     cargo run --release
     rastro.exe "D:\Fotos"      # abre esa carpeta
 

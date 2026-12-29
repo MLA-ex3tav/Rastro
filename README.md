@@ -10,6 +10,8 @@
 
 ![Rastro opening folders, showing thumbnails, previewing files, searching and splitting the window](assets/demo.gif)
 
+[![Watch the Rastro promo video, 35 seconds, in Spanish](assets/promo.jpg)](assets/promo.mp4)
+
 It installs for your user only, without administrator rights. The installer is not code-signed yet, so SmartScreen may
 warn you the first time: choose **More info → Run anyway**. Every release is built from this repository by GitHub Actions.
 
