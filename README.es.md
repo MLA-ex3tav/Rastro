@@ -236,9 +236,11 @@ son de la última publicada, y no toca tu rama ni lo que tengas a medias.
 
 ## Publicar una versión
 
-Cambia `version` en `Cargo.toml`, ejecuta `cargo build` para que `Cargo.lock` la recoja, haz commit y sube la etiqueta:
+La versión es la fecha y la hora, `año.mesdía.horaminuto`: la `26.1229.845` es del 29/12/2026 a las 08:45.
 
-    git tag v0.2.0 && git push origin main v0.2.0
+    .\scripts\publicar.ps1 -Ensayo    # qué número tocaría y qué commits llevaría, sin cambiar nada
+    .\scripts\publicar.ps1            # hace el commit y la etiqueta, solo en este PC
+    .\scripts\publicar.ps1 -Subir     # la sube y se publica
 
 GitHub compila, prueba y publica el instalador. Las copias instaladas lo ofrecen solas.
 

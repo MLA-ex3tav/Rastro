@@ -24,7 +24,7 @@ if (!$Exe) {
     # Cada equipo puede compilar en otro sitio (.cargo\local.toml).
     $Exe = "$((cargo metadata --format-version 1 --no-deps --manifest-path "$root\Cargo.toml" | ConvertFrom-Json).target_directory)\release\rastro.exe"
 }
-# La Store no admite versiones que empiecen por 0: 0.7.1 es la 1.7.1.0, y la 1.0.0 será la 2.0.0.0.
+# La Store no admite versiones que empiecen por 0: 0.7.1 es la 1.7.1.0, y la 26.1229.845 es la 27.1229.845.0.
 $v = [version](Select-String "$root\Cargo.toml" -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 $version = "$($v.Major + 1).$($v.Minor).$($v.Build).0"
 $dir = "$root\target\msix"
