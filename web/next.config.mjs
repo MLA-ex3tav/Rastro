@@ -7,6 +7,8 @@ for (const name of ["logo.png", "captura.png", "privacidad.html"]) {
   copyFileSync(name, "public/" + name);
 }
 cpSync("media", "public/media", { recursive: true });
+// GitHub does not play an MP4 from the repository, so the README links to this copy.
+copyFileSync("../assets/promo.mp4", "public/media/promo.mp4");
 generateLandscape();
 
 export default {

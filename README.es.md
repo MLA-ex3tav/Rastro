@@ -8,7 +8,7 @@
 
 [Página web](https://mla-ex3tav.github.io/Rastro/) · [English](README.md) · [Privacidad](PRIVACIDAD.md) · [Cómo traducir](lang/README.md)
 
-<a href="assets/promo.mp4"><img src="assets/readme/video-es.gif" width="100%" alt="Ver el video de Rastro: 35 segundos, con música"></a>
+<a href="https://mla-ex3tav.github.io/Rastro/media/promo.mp4"><img src="assets/readme/video-es.gif" width="100%" alt="Ver el video de Rastro: 35 segundos, con música"></a>
 
 </div>
 
