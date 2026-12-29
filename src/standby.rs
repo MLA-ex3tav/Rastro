@@ -74,9 +74,9 @@ fn exe() -> String {
     std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-/// Lo que la ventana lee al hacerse. Si ha cambiado, la que espera ya no vale.
+/// Lo que la ventana lee al hacerse y no se puede poner al día al despertarla. Si ha cambiado, la que espera ya no vale.
 fn made_with() -> String {
-    format!("{}|{:?}|{}|{}|{}", settings::panel(), settings::panel_width(), settings::thumbs(), lang::chosen_at(), settings::favorites().join("|"))
+    format!("{}|{}", lang::chosen_at(), settings::favorites().join("|"))
 }
 
 /// La que espera está en otra carpeta: las rutas van enteras.

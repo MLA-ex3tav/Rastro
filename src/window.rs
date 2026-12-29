@@ -667,7 +667,7 @@ pub fn run(start: Option<&str>, choose: Option<&str>, resume: bool) {
             None | Some("") => Place::Computer,
             Some(p) => Place::of(&folder::typed_path(p)),
         };
-        create(home).show_first(place, choose.map(str::to_owned), &session, start.is_none(), None);
+        create(home, w!("Rastro")).show_first(place, choose.map(str::to_owned), &session, start.is_none(), None);
         pump();
     }
 }
@@ -678,8 +678,8 @@ pub fn wait() {
         return;
     }
     unsafe {
-        let ui = create(prepare());
-        SetWindowTextW(ui.window, wide(standby::TITLE).as_ptr());
+        // Con su título desde que existe: quien abra Rastro mientras se termina la espera, en vez de hacer otra a la vez.
+        let ui = create(prepare(), wide(standby::TITLE).as_ptr());
         PostMessageW(ui.window, WM_READY, 0, 0);
         pump();
     }
@@ -714,7 +714,7 @@ unsafe fn pump() {
 }
 
 /// La ventana con todo dentro, todavía sin enseñar.
-unsafe fn create(home: Receiver<Known>) -> &'static Ui {
+unsafe fn create(home: Receiver<Known>, title: PCWSTR) -> &'static Ui {
     unsafe {
         let instance = GetModuleHandleW(null());
         let name = wide(CLASS);
@@ -730,7 +730,7 @@ unsafe fn create(home: Receiver<Known>) -> &'static Ui {
         RegisterClassExW(&class);
         let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
         let window =
-            CreateWindowExW(0, class.lpszClassName, w!("Rastro"), style, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, null_mut(), null_mut(), instance, null());
+            CreateWindowExW(0, class.lpszClassName, title, style, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, null_mut(), null_mut(), instance, null());
         assert!(!window.is_null(), "no se pudo crear la ventana");
         let dpi = GetDpiForWindow(window);
         // Con su tamaño desde el principio, lo de dentro se coloca una sola vez.
@@ -924,6 +924,12 @@ impl Ui {
         let alone = !standby::another_open();
         standby::release();
         unsafe { SetWindowTextW(self.window, w!("Rastro")) };
+        // Pueden haber cambiado mientras esperaba.
+        self.each(|| self.as_thumbs.set(settings::thumbs()));
+        let panel = (settings::panel(), settings::panel_width());
+        if (self.panel.replace(panel.0), self.panel_width.replace(panel.1)) != panel {
+            self.layout();
+        }
         let session = if ask.start.is_none() && alone && settings::resumes() { settings::session() } else { String::new() };
         let place = match ask.start.as_deref() {
             None | Some("") => Place::Computer,

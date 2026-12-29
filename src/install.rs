@@ -413,7 +413,8 @@ fn warm(exe: &Path) {
 }
 
 fn replace_at(home: &Path, bytes: &[u8]) -> io::Result<()> {
-    // La que espera es de la versión que se va.
+    // La que espera es de la versión que se va. En los tests no: sería la del Rastro instalado.
+    #[cfg(not(test))]
     standby::dismiss();
     fs::create_dir_all(home)?;
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_nanos());
