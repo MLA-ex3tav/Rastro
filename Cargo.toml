@@ -1,6 +1,6 @@
 [package]
 name = "rastro"
-version = "26.1229.548"
+version = "26.1229.2255"
 description = "Explorador de archivos rápido para Windows"
 edition = "2024"
 
