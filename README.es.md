@@ -108,7 +108,7 @@ Alt+S parte la ventana en dos y F6 cambia de lado. Con varios elegidos, F2 cambi
 El clic derecho abre un menú propio, sin esperar a otros programas. Lo que ellos añaden está en «Más opciones de Windows…» o con Mayús+clic derecho.
 En el clic derecho están «Extraer aquí», «Comprimir en ZIP» y «Añadir a favoritos», que fija la carpeta en el panel de la izquierda.
 «Extraer en…» pregunta la carpeta con una ventana propia: Entrar abre, Retroceso sube, Ctrl+Entrar acepta y la carpeta nueva pide su nombre.
-Al abrirse sin una carpeta concreta, Rastro vuelve con las pestañas de la última vez; se apaga en «Ajustes».
+Al abrirse sin una carpeta concreta, Rastro empieza en «Este equipo». Al actualizarse conserva las pestañas abiertas.
 «Ver qué ocupa espacio» y «Buscar duplicados» están en el clic derecho sobre una carpeta o su fondo.
 «Limpiar el disco» y «Desinstalar programas» están en ese mismo menú del fondo, y en el del disco de Windows.
 Ctrl+Z deshace lo último hecho en esa ventana: copiar, mover, eliminar, cambiar nombres, crear carpetas, extraer y comprimir.

@@ -1541,10 +1541,6 @@ tr: Reservado ou sem permissão para ver
 en: Restore
 tr: Restaurar
 
-# es: Restaurar las pestañas de la sesión anterior
-en: Restore tabs from the previous session
-tr: Restaurar as guias da sessão anterior
-
 # es: Restaurado donde estaba
 en: Restored to where it was
 tr: Restaurado para onde estava
@@ -2604,3 +2600,7 @@ tr: “{name}” não foi encontrado
 # ya no se usa
 en: Rename several…
 tr: Renomear vários…
+
+# ya no se usa
+en: Restore tabs from the previous session
+tr: Restaurar as guias da sessão anterior

@@ -21,7 +21,7 @@ use crate::{
     folder::{self, wide},
     install::{self, VERSION},
     lang, settings,
-    window::{self, CLASS},
+    window::CLASS,
 };
 
 pub const FLAG: &str = "--standby";
@@ -53,21 +53,6 @@ thread_local! {
 
 fn waiting() -> HWND {
     unsafe { FindWindowW(wide(CLASS).as_ptr(), wide(TITLE).as_ptr()) }
-}
-
-/// Si hay alguna ventana de Rastro además de la que espera.
-pub fn another_open() -> bool {
-    let class = wide(CLASS);
-    let mut found = null_mut();
-    loop {
-        found = unsafe { FindWindowExW(null_mut(), found, class.as_ptr(), null()) };
-        if found.is_null() {
-            return false;
-        }
-        if window::text_in(found) != TITLE {
-            return true;
-        }
-    }
 }
 
 fn exe() -> String {
@@ -147,7 +132,7 @@ pub unsafe fn receive(lparam: LPARAM) -> Answer {
     if !from.eq_ignore_ascii_case(&exe()) {
         return Answer::No;
     }
-    if version != VERSION || MADE_WITH.with(|m| *m.borrow() != made_with()) {
+    if (version != "*" && version != VERSION) || MADE_WITH.with(|m| *m.borrow() != made_with()) {
         return Answer::Stale;
     }
     Answer::Open(Ask { start: unpacked(start), choose: unpacked(choose), show: show.parse().unwrap_or(SW_SHOWNORMAL) })

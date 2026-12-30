@@ -60,6 +60,8 @@ const BEFORE: &str = r"Software\Rastro\Before";
 /// Lo mismo, para la copia de la Microsoft Store: las dos pueden estar a la vez.
 const BEFORE_STORE: &str = r"Software\Rastro\BeforeStore";
 const OLD: &str = "rastro-viejo-";
+const DELEGATE_CLSID: &str = "{8B6F4C2A-3E19-4F0D-9A7B-5C8D2E1F4A60}";
+const OPEN_DLL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rastro_open.dll"));
 /// La lleva quien ya se ha lanzado pidiendo permiso de administrador.
 pub const ELEVATED: &str = "--elevated";
 
@@ -319,25 +321,42 @@ fn set_menu_for(exe: &Path, on: bool) -> io::Result<()> {
 }
 
 /// Lo que hace que Windows abra carpetas, discos y Win+E con Rastro. Las órdenes van antes que quien las usa.
-fn takeover(exe: &Path) -> [(&'static str, &'static str, String); 9] {
+fn takeover(exe: &Path, use_delegate: bool) -> Vec<(String, &'static str, String)> {
     const WIN_E: &str = r"CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow\command";
     let open = format!("\"{}\" \"%1\"", exe.display());
-    [
-        (r"Directory\shell\open\command", "", open.clone()),
-        (r"Drive\shell\open\command", "", open.clone()),
-        (r"Directory\shell", "", "open".into()),
-        (r"Drive\shell", "", "open".into()),
-        (WIN_E, "", format!("\"{}\"", exe.display())),
-        // Vacío: tapa el de Windows, que manda más que la orden.
-        (WIN_E, "DelegateExecute", String::new()),
-        (r"Folder\shell\open\command", "", open),
-        (r"Folder\shell\open\command", "DelegateExecute", String::new()),
-        (r"Folder\shell", "", "open".into()),
-    ]
+    let mut entries = Vec::with_capacity(13);
+    let delegate_id = if use_delegate {
+        let dll = exe.with_file_name("rastro_open.dll");
+        let inproc = format!(r"CLSID\{DELEGATE_CLSID}\InprocServer32");
+        entries.push((inproc.clone(), "", dll.display().to_string()));
+        entries.push((inproc, "ThreadingModel", "Apartment".into()));
+        DELEGATE_CLSID.to_owned()
+    } else {
+        String::new()
+    };
+    entries.extend([
+        (r"Directory\shell\open\command".into(), "", open.clone()),
+        (r"Drive\shell\open\command".into(), "", open.clone()),
+        (r"Directory\shell".into(), "", "open".into()),
+        (r"Drive\shell".into(), "", "open".into()),
+        (WIN_E.into(), "", format!("\"{}\"", exe.display())),
+        // Con `DelegateExecute` en proceso (`rastro_open.dll`), Explorer despierta la ventana en espera sin crear un proceso nuevo.
+        (WIN_E.into(), "DelegateExecute", delegate_id.clone()),
+        (r"Folder\shell\open\command".into(), "", open),
+        (r"Folder\shell\open\command".into(), "DelegateExecute", delegate_id.clone()),
+        (r"Folder\shell".into(), "", "open".into()),
+    ]);
+    if use_delegate {
+        entries.push((r"Directory\shell\open\command".into(), "DelegateExecute", delegate_id.clone()));
+        entries.push((r"Drive\shell\open\command".into(), "DelegateExecute", delegate_id));
+    }
+    entries
 }
 
 pub fn opens_folders() -> bool {
-    takeover(&installed_target()).iter().all(|(key, name, ours)| read_text(&format!(r"{CLASSES}\{key}"), name).as_ref() == Some(ours))
+    let exe = installed_target();
+    let use_delegate = launcher().is_none();
+    takeover(&exe, use_delegate).iter().all(|(key, name, ours)| read_text(&format!(r"{CLASSES}\{key}"), name).as_ref() == Some(ours))
 }
 
 /// Abre las carpetas con Rastro, o vuelve a lo que hubiera antes.
@@ -345,15 +364,46 @@ pub fn set_opens_folders(on: bool) -> io::Result<()> {
     if on {
         put_launcher()?;
     }
-    let (exe, before) = (installed_target(), if launcher().is_some() { BEFORE_STORE } else { BEFORE });
-    let done = if on { take_folders(CLASSES, before, &exe) } else { give_folders_back(CLASSES, before, &exe) };
+    let use_delegate = launcher().is_none();
+    let (exe, before) = (installed_target(), if use_delegate { BEFORE } else { BEFORE_STORE });
+    if on && use_delegate && let Some(dir) = exe.parent() {
+        put_open_dll(dir)?;
+    }
+    let done = if on { take_folders(CLASSES, before, &exe, use_delegate) } else { give_folders_back(CLASSES, before, &exe, use_delegate) };
     unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, null(), null()) };
     done
 }
 
-fn take_folders(classes: &str, before: &str, exe: &Path) -> io::Result<()> {
+fn put_open_dll(home: &Path) -> io::Result<()> {
+    fs::create_dir_all(home)?;
+    let dll = home.join("rastro_open.dll");
+    if fs::read(&dll).ok().as_deref() == Some(OPEN_DLL) {
+        return Ok(());
+    }
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_nanos());
+    let (new, old) = (home.join(format!("rastro-nuevo-{stamp}.dll")), home.join(format!("{OLD}{stamp}.dll")));
+    let swap = || {
+        fs::write(&new, OPEN_DLL)?;
+        let had = dll.exists();
+        if had {
+            fs::rename(&dll, &old)?;
+        }
+        fs::rename(&new, &dll).inspect_err(|_| {
+            if had {
+                let _ = fs::rename(&old, &dll);
+            }
+        })
+    };
+    swap().inspect_err(|_| {
+        let _ = fs::remove_file(&new);
+    })?;
+    clean(home);
+    Ok(())
+}
+
+fn take_folders(classes: &str, before: &str, exe: &Path, use_delegate: bool) -> io::Result<()> {
     let take = || {
-        for (key, name, ours) in takeover(exe) {
+        for (key, name, ours) in takeover(exe, use_delegate) {
             let path = format!(r"{classes}\{key}");
             let old = read_text(&path, name);
             if old.as_ref() == Some(&ours) {
@@ -371,12 +421,12 @@ fn take_folders(classes: &str, before: &str, exe: &Path) -> io::Result<()> {
         Ok(())
     };
     // A medias, las carpetas podrían no abrirse.
-    take().inspect_err(|_| drop(give_folders_back(classes, before, exe)))
+    take().inspect_err(|_| drop(give_folders_back(classes, before, exe, use_delegate)))
 }
 
-fn give_folders_back(classes: &str, before: &str, exe: &Path) -> io::Result<()> {
+fn give_folders_back(classes: &str, before: &str, exe: &Path, use_delegate: bool) -> io::Result<()> {
     let mut done = Ok(());
-    for (key, name, ours) in takeover(exe).into_iter().rev() {
+    for (key, name, ours) in takeover(exe, use_delegate).into_iter().rev() {
         let path = format!(r"{classes}\{key}");
         // Si otro programa lo ha cambiado después, es suyo.
         if read_text(&path, name) == Some(ours) {
@@ -463,6 +513,11 @@ pub fn settle() -> bool {
     if updated {
         let _ = register();
         let _ = set_autostart(settings::resident());
+        // Si ya era explorador predeterminado de una versión anterior sin `rastro_open.dll`, actualizar las claves.
+        let open = format!("\"{}\" \"%1\"", target().display());
+        if read_text(&format!(r"{CLASSES}\Folder\shell\open\command"), "").as_deref() == Some(open.as_str()) {
+            let _ = set_opens_folders(true);
+        }
         refresh_icons();
     }
     updated
@@ -617,7 +672,7 @@ pub fn uninstall() {
 /// Solo borra nuestros ejecutables, y la carpeta si queda vacía.
 pub fn erase() {
     let Some(root) = std::env::var_os("SystemRoot") else { return };
-    let script = r"/d /c for /l %i in (1,1,30) do @if exist Rastro\rastro*.exe (ping -n 2 127.0.0.1 >nul & del /q Rastro\rastro.exe Rastro\rastro-viejo-*.exe Rastro\rastro-nuevo-*.exe) & rd Rastro";
+    let script = r"/d /c for /l %i in (1,1,30) do @if exist Rastro\rastro*.* (ping -n 2 127.0.0.1 >nul & del /q Rastro\rastro.exe Rastro\rastro_open.dll Rastro\rastro-viejo-*.* Rastro\rastro-nuevo-*.*) & rd Rastro";
     for folder in [home(), machine_home()] {
         if !folder.join("rastro.exe").exists() {
             continue;
@@ -744,17 +799,17 @@ mod tests {
         let (classes, before) = (format!(r"{root}\Classes"), format!(r"{root}\Before"));
         let exe = Path::new(r"C:\Rastro\rastro.exe");
         let at = |key: &str| format!(r"{classes}\{key}");
-        let all = || takeover(exe).map(|(key, name, _)| (has_value(&at(key), name), read_text(&at(key), name)));
+        let all = || takeover(exe, true).into_iter().map(|(key, name, _)| (has_value(&at(&key), name), read_text(&at(&key), name))).collect::<Vec<_>>();
         // Otro explorador ya puesto en las carpetas, y otra entrada en los discos.
         write_text(&at(r"Directory\shell"), "", "otro").unwrap();
         write_text(&at(r"Directory\shell\open\command"), "", "otro.exe").unwrap();
         write_text(&at(r"Drive\shell\Otro"), "", "Otro").unwrap();
         let start = all();
         // Activarlo dos veces no debe perder lo que había.
-        take_folders(&classes, &before, exe).unwrap();
-        take_folders(&classes, &before, exe).unwrap();
-        assert!(takeover(exe).iter().all(|(key, name, ours)| read_text(&at(key), name).as_ref() == Some(ours)));
-        give_folders_back(&classes, &before, exe).unwrap();
+        take_folders(&classes, &before, exe, true).unwrap();
+        take_folders(&classes, &before, exe, true).unwrap();
+        assert!(takeover(exe, true).iter().all(|(key, name, ours)| read_text(&at(key), name).as_ref() == Some(ours)));
+        give_folders_back(&classes, &before, exe, true).unwrap();
         assert_eq!(all(), start);
         assert_eq!(read_text(&at(r"Drive\shell\Otro"), "").as_deref(), Some("Otro"));
         // No quedan claves nuestras vacías: borrarlas daría «no existe».
@@ -762,13 +817,13 @@ mod tests {
             assert_eq!(unsafe { SHDeleteEmptyKeyW(HKEY_CURRENT_USER, wide(&at(key)).as_ptr()) }, 2, "{key}");
         }
         // Lo que otro programa cambie después se respeta.
-        take_folders(&classes, &before, exe).unwrap();
+        take_folders(&classes, &before, exe, true).unwrap();
         write_text(&at(r"Drive\shell"), "", "nuevo").unwrap();
-        give_folders_back(&classes, &before, exe).unwrap();
+        give_folders_back(&classes, &before, exe, true).unwrap();
         assert_eq!(read_text(&at(r"Drive\shell"), "").as_deref(), Some("nuevo"));
         // Lo que no se sabe devolver no se toca, y no queda nada a medias.
         write_number(&at(r"Drive\shell"), "", 7).unwrap();
-        assert!(take_folders(&classes, &before, exe).is_err());
+        assert!(take_folders(&classes, &before, exe, true).is_err());
         assert_eq!(all()[..3], start[..3]);
         delete_key(&root);
     }

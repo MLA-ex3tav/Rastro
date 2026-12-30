@@ -36,12 +36,11 @@ const FIRST: usize = 10;
 const WIDTH: i32 = 510;
 const HEIGHT: i32 = FOOT + 72;
 const MARGIN: i32 = 24;
-const FOOT: i32 = 548;
+const FOOT: i32 = 520;
 const BUTTON_WIDTH: i32 = 174;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Choice {
-    Resume,
     Thumbs,
     Resident,
     Panel,
@@ -56,10 +55,10 @@ enum Choice {
 
 const TITLES: [(Text, &str, i32); 5] = [
     (Text("General", "General"), "\u{E713}", 12),
-    (Text("Vista previa", "Preview"), "\u{E7B3}", 166),
-    (Text("Transferencia de archivos", "File transfers"), "\u{E8C8}", 262),
-    (Text("Integración con Windows", "Windows integration"), "\u{E770}", 358),
-    (Text("Actualizaciones", "Updates"), "\u{E72C}", 482),
+    (Text("Vista previa", "Preview"), "\u{E7B3}", 138),
+    (Text("Transferencia de archivos", "File transfers"), "\u{E8C8}", 234),
+    (Text("Integración con Windows", "Windows integration"), "\u{E770}", 330),
+    (Text("Actualizaciones", "Updates"), "\u{E72C}", 454),
 ];
 
 /// Si es la primera vez que se abre; la siguiente ya no.
@@ -68,22 +67,21 @@ pub fn first_time() -> bool {
 }
 
 /// Posiciones en unidades a 96 ppp, en orden de tabulación.
-const CHOICES: [(Choice, Text, i32); 11] = [
-    (Choice::Resume, Text("Restaurar las pestañas de la sesión anterior", "Restore tabs from the previous session"), 38),
-    (Choice::Thumbs, Text("Mostrar archivos como miniaturas", "Show files as thumbnails"), 66),
-    (Choice::Resident, Text("Dejar una ventana preparada para abrir antes", "Keep a window ready so it opens faster"), 94),
-    (Choice::Panel, Text("Mostrar siempre el panel de vista previa", "Always show the preview pane"), 192),
-    (Choice::AutoPanel, Text("Abrir el panel al seleccionar un archivo compatible", "Open the pane when a supported file is selected"), 220),
-    (Choice::FastCopy, Text("Usar Rastro para copiar y mover archivos", "Use Rastro to copy and move files"), 288),
-    (Choice::Verify, Text("Verificar la integridad de cada archivo después de copiarlo", "Verify the integrity of each file after copying"), 316),
-    (Choice::Folders, Text("Usar Rastro como explorador de carpetas predeterminado", "Use Rastro as the default file manager"), 384),
-    (Choice::Menu, Text("Añadir «Abrir en Rastro» al menú contextual de las carpetas", "Add “Open in Rastro” to the folder context menu"), 412),
-    (Choice::Desktop, Text("Crear un acceso directo en el escritorio", "Create a desktop shortcut"), 440),
-    (Choice::AutoCheck, Text("Buscar actualizaciones automáticamente", "Automatically check for updates"), 508),
+const CHOICES: [(Choice, Text, i32); 10] = [
+    (Choice::Thumbs, Text("Mostrar archivos como miniaturas", "Show files as thumbnails"), 38),
+    (Choice::Resident, Text("Dejar una ventana preparada para abrir antes", "Keep a window ready so it opens faster"), 66),
+    (Choice::Panel, Text("Mostrar siempre el panel de vista previa", "Always show the preview pane"), 164),
+    (Choice::AutoPanel, Text("Abrir el panel al seleccionar un archivo compatible", "Open the pane when a supported file is selected"), 192),
+    (Choice::FastCopy, Text("Usar Rastro para copiar y mover archivos", "Use Rastro to copy and move files"), 260),
+    (Choice::Verify, Text("Verificar la integridad de cada archivo después de copiarlo", "Verify the integrity of each file after copying"), 288),
+    (Choice::Folders, Text("Usar Rastro como explorador de carpetas predeterminado", "Use Rastro as the default file manager"), 356),
+    (Choice::Menu, Text("Añadir «Abrir en Rastro» al menú contextual de las carpetas", "Add “Open in Rastro” to the folder context menu"), 384),
+    (Choice::Desktop, Text("Crear un acceso directo en el escritorio", "Create a desktop shortcut"), 412),
+    (Choice::AutoCheck, Text("Buscar actualizaciones automáticamente", "Automatically check for updates"), 480),
 ];
 
 /// La fila del idioma, con su lista desplegable.
-const LANGUAGE_TOP: i32 = 124;
+const LANGUAGE_TOP: i32 = 96;
 
 /// Qué hace el botón de abajo.
 #[derive(Clone, Copy, PartialEq)]
@@ -94,14 +92,11 @@ pub enum Action {
     Wait,
 }
 
-/// Abrir con las pestañas de la última vez.
-pub fn resumes() -> bool {
-    install::read_number(SETTINGS, "Resume") != Some(0)
-}
-
-/// Las pestañas de la última vez, como las escribe `window`.
-pub fn session() -> String {
-    install::read_text(SETTINGS, "Session").unwrap_or_default()
+/// Las pestañas que había al actualizarse, como las escribe `window`. Una sola vez: después no se guardan.
+pub fn take_session() -> String {
+    let session = install::read_text(SETTINGS, "Session").unwrap_or_default();
+    keep_session("");
+    session
 }
 
 pub fn keep_session(text: &str) {
@@ -193,7 +188,7 @@ struct Fonts {
 
 struct Settings {
     window: HWND,
-    checks: [HWND; 11],
+    checks: [HWND; 10],
     language: HWND,
     button: HWND,
     status: RefCell<String>,
@@ -240,10 +235,9 @@ pub fn open(owner: HWND, text: &str, action: Action) {
             CreateWindowExW(0, w!("BUTTON"), wide(text).as_ptr(), style, 0, 0, 0, 0, window, id as HMENU, instance, null())
         };
         let options = install::options();
-        let mut checks = [null_mut(); 11];
+        let mut checks = [null_mut(); 10];
         for (i, (choice, text, _)) in CHOICES.into_iter().enumerate() {
             let (on, usable) = match choice {
-                Choice::Resume => (resumes(), true),
                 Choice::Thumbs => (thumbs(), true),
                 Choice::Resident => (resident() && (installed || store), installed || store),
                 Choice::Panel => (panel(), true),
@@ -267,7 +261,7 @@ pub fn open(owner: HWND, text: &str, action: Action) {
         }
         SendMessageW(language, CB_SETCURSEL, lang::chosen_at(), 0);
         // El orden de tabulación sigue al de la pantalla: va detrás de la ventana preparada.
-        SetWindowPos(language, checks[2], 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetWindowPos(language, checks[1], 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         let dpi = GetDpiForWindow(owner);
         let settings = Rc::new(Settings {
             window,
@@ -377,11 +371,6 @@ impl Settings {
         let on = unsafe { SendMessageW(self.checks[at], BM_GETCHECK, 0, 0) } == BST_CHECKED as isize;
         let keep = |name| install::write_number(SETTINGS, name, on as u32);
         let done = match CHOICES[at].0 {
-            Choice::Resume => keep("Resume").inspect(|_| {
-                if !on {
-                    keep_session("");
-                }
-            }),
             Choice::Thumbs => keep("Thumbs").inspect(|_| window::use_thumbs(on)),
             Choice::Resident => keep("Resident").inspect(|_| {
                 let _ = install::set_autostart(on);

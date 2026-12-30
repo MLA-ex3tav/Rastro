@@ -472,7 +472,7 @@ impl Kept {
     }
 }
 
-/// Lo que se recuerda de una pestaña al cerrar Rastro.
+/// Lo que se recuerda de una pestaña al actualizar Rastro.
 #[derive(Clone, PartialEq, Debug)]
 struct Visit {
     folders: [String; 2],
@@ -521,8 +521,6 @@ struct Ui {
     turns: Cell<u64>,
     tabs: RefCell<Vec<Tab>>,
     tab: Cell<usize>,
-    /// Al cerrarse apunta sus pestañas: no se abrió para una carpeta concreta.
-    keeps: Cell<bool>,
     /// Cada pestaña dibujada y su X.
     tab_areas: RefCell<Vec<(RECT, RECT)>>,
     hot_tab: Cell<Option<(usize, bool)>>,
@@ -543,9 +541,9 @@ struct Ui {
     card: HWND,
     app: &'static App,
     events: Receiver<Event>,
-    searcher: Sender<Query>,
-    icon_reader: Sender<String>,
-    thumb_reader: Sender<(ThumbKey, i32)>,
+    searcher: OnceCell<Sender<Query>>,
+    icon_reader: OnceCell<Sender<String>>,
+    thumb_reader: OnceCell<Sender<(ThumbKey, i32)>>,
 
     preview: Preview,
     settling: Cell<u8>,
@@ -641,22 +639,18 @@ fn pressed(key: u16) -> bool {
     unsafe { GetKeyState(key as i32) < 0 }
 }
 
-/// Sin carpeta, sigue donde se dejó, salvo que ya haya otra ventana abierta. `resume` lo hace de todas formas.
+/// Sin carpeta, abre «Este equipo». Con `resume`, las pestañas que había al actualizarse.
 pub fn run(start: Option<&str>, choose: Option<&str>, resume: bool) {
     // Si hay una esperando, ya está todo hecho. Tras actualizar no: sería de la versión anterior.
     if !resume && standby::hand(start, choose) {
         return;
     }
     unsafe {
-        let alone = !standby::another_open();
         let home = prepare();
         if let Some(Place::Folder(path)) = start.filter(|p| !p.is_empty()).map(|p| Place::of(&folder::typed_path(p))) {
             folder::read_ahead(path);
         }
-        let session = if start.is_none() && (resume || (alone && settings::resumes())) { settings::session() } else { String::new() };
-        if resume && !settings::resumes() {
-            settings::keep_session("");
-        }
+        let session = if resume { settings::take_session() } else { String::new() };
         let (visits, active) = read_session(&session);
         if let Some(visit) = visits.get(active)
             && let Place::Folder(path) = Place::of(&visit.folders[visit.front])
@@ -667,7 +661,7 @@ pub fn run(start: Option<&str>, choose: Option<&str>, resume: bool) {
             None | Some("") => Place::Computer,
             Some(p) => Place::of(&folder::typed_path(p)),
         };
-        create(home, w!("Rastro")).show_first(place, choose.map(str::to_owned), &session, start.is_none(), None);
+        create(home, w!("Rastro")).show_first(place, choose.map(str::to_owned), &session, None);
         pump();
     }
 }
@@ -778,7 +772,6 @@ unsafe fn create(home: Receiver<Known>, title: PCWSTR) -> &'static Ui {
             turns: Cell::new(0),
             tabs: RefCell::new(vec![Tab { title: String::new(), kept: [None, None], split: false, front: 0 }]),
             tab: Cell::new(0),
-            keeps: Cell::new(false),
             tab_areas: RefCell::default(),
             hot_tab: Cell::new(None),
             plain_drives: Cell::new(false),
@@ -792,9 +785,9 @@ unsafe fn create(home: Receiver<Known>, title: PCWSTR) -> &'static Ui {
             card,
             app,
             events,
-            searcher: app.searcher(),
-            icon_reader: app.icons(),
-            thumb_reader: app.thumbs(),
+            searcher: OnceCell::new(),
+            icon_reader: OnceCell::new(),
+            thumb_reader: OnceCell::new(),
             preview: Preview::new(),
             settling: Cell::new(0),
             panel: Cell::new(settings::panel()),
@@ -864,9 +857,8 @@ unsafe fn create(home: Receiver<Known>, title: PCWSTR) -> &'static Ui {
 // Dos listas en una ventana.
 impl Ui {
     /// Pone la carpeta y enseña la ventana. `woken` es cómo la quiere quien despertó a la que esperaba.
-    fn show_first(&self, start: Place, choose: Option<String>, session: &str, keeps: bool, woken: Option<i32>) {
+    fn show_first(&self, start: Place, choose: Option<String>, session: &str, woken: Option<i32>) {
         let window = self.window;
-        self.keeps.set(keeps);
         match read_session(session) {
             (visits, _) if visits.is_empty() => self.navigate(start, Move::New, choose),
             (visits, active) => self.resume(visits, active),
@@ -920,8 +912,6 @@ impl Ui {
     /// La que esperaba pasa a ser una ventana como las demás.
     fn wake(&self) {
         let Some(ask) = self.asked.borrow_mut().take() else { return };
-        // Antes de dejar de esperar: la sesión solo sigue donde estaba si no hay otra ventana.
-        let alone = !standby::another_open();
         standby::release();
         unsafe { SetWindowTextW(self.window, w!("Rastro")) };
         // Pueden haber cambiado mientras esperaba.
@@ -930,12 +920,11 @@ impl Ui {
         if (self.panel.replace(panel.0), self.panel_width.replace(panel.1)) != panel {
             self.layout();
         }
-        let session = if ask.start.is_none() && alone && settings::resumes() { settings::session() } else { String::new() };
         let place = match ask.start.as_deref() {
             None | Some("") => Place::Computer,
             Some(p) => Place::of(&folder::typed_path(p)),
         };
-        self.show_first(place, ask.choose, &session, ask.start.is_none(), Some(ask.show));
+        self.show_first(place, ask.choose, "", Some(ask.show));
     }
 
     /// Hace algo como si solo existiera esa lista.
@@ -1189,13 +1178,9 @@ impl Ui {
         self.navigate(place, Move::Stay, None);
     }
 
-    /// Apunta las pestañas para la próxima vez.
+    /// Apunta las pestañas para la versión nueva, que se abre en lugar de esta.
     fn keep_session(&self) {
         let tabs = self.tabs.borrow();
-        // Abrir una carpeta suelta y cerrarla no borra lo que se tenía.
-        if !self.keeps.get() && tabs.len() < 2 {
-            return;
-        }
         let here = |pane: usize| self.panes[pane].get().map_or_else(String::new, |p| p.heading.borrow().clone().unwrap_or_else(|| p.history.borrow().now.clone()).folder().to_owned());
         let visits: Vec<Visit> = tabs
             .iter()
@@ -1211,7 +1196,7 @@ impl Ui {
         settings::keep_session(&write_session(&visits, self.tab.get()));
     }
 
-    /// Vuelve a poner las pestañas de la última vez. Solo se lee la que se ve.
+    /// Vuelve a poner las pestañas que había al actualizarse. Solo se lee la que se ve.
     fn resume(&self, visits: Vec<Visit>, active: usize) {
         *self.tabs.borrow_mut() = visits
             .into_iter()
@@ -1958,7 +1943,7 @@ impl Ui {
             icons.clear();
         }
         icons.insert(path.to_owned(), None);
-        let _ = self.icon_reader.send(path.to_owned());
+        let _ = self.icon_reader.get_or_init(|| self.app.icons()).send(path.to_owned());
         None
     }
 
@@ -1989,8 +1974,10 @@ impl Ui {
             self.note.borrow_mut().clear();
             self.slow.set(false);
             // Las miniaturas de donde se estaba ya no hacen falta, y no deben retrasar lo siguiente.
-            if self.thumbs.borrow().values().any(|t| t.0.is_none()) {
-                let _ = self.thumb_reader.send(Default::default());
+            if self.thumbs.borrow().values().any(|t| t.0.is_none())
+                && let Some(thumbs) = self.thumb_reader.get()
+            {
+                let _ = thumbs.send(Default::default());
             }
             *self.heading.borrow_mut() = Some(place.clone());
             *self.opening.borrow_mut() = self.title(&place);
@@ -2010,7 +1997,7 @@ impl Ui {
                 let stop = Default::default();
                 // Al irse a otro sitio o escribir otra cosa, esta búsqueda se deja.
                 *(if step == Move::Stay { &self.watch } else { &self.next_watch }).borrow_mut() = Some(Watch::over(&stop));
-                let _ = self.searcher.send(Query { turn, step, folder, text: query, stop });
+                let _ = self.searcher.get_or_init(|| self.app.searcher()).send(Query { turn, step, folder, text: query, stop });
             }
             place if place.is_report() => {
                 let work = Some(self.app.report(turn, place, step, choose));
@@ -2169,7 +2156,6 @@ impl Ui {
                 settings::status(t!("Tienes la última versión", "You have the latest version"), Action::Check);
             }
             News::Installed => {
-                self.keeps.set(true);
                 self.keep_session();
                 let again = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg("--resume").spawn());
                 if let Ok(child) = again {
@@ -4247,7 +4233,7 @@ impl Ui {
                 let old = *ages.select_nth_unstable(half).1;
                 thumbs.retain(|_, t| t.0.is_none() || turn.wrapping_sub(t.1) < old);
             }
-            let _ = self.thumb_reader.send((key.clone(), side));
+            let _ = self.thumb_reader.get_or_init(|| self.app.thumbs()).send((key.clone(), side));
         }
         let thumb = thumbs.entry(key).or_insert((None, turn));
         thumb.1 = turn;
@@ -4283,7 +4269,7 @@ impl Ui {
         let (key, side) = ((row.path(), 0), self.px(DRIVE));
         let mut thumbs = self.thumbs.borrow_mut();
         if !thumbs.contains_key(&key) {
-            let _ = self.thumb_reader.send((key.clone(), side));
+            let _ = self.thumb_reader.get_or_init(|| self.app.thumbs()).send((key.clone(), side));
         }
         if let Some(picture) = &thumbs.entry(key).or_insert((None, 0)).0 {
             picture.blend(info.hdc, area.left + self.px(8) + (side - picture.width) / 2, (area.top + area.bottom - picture.height) / 2, false);
@@ -4743,13 +4729,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 ShowWindow(window, SW_HIDE);
                 SetTimer(window, TIMER_LEAVE, 200, None);
             }
-            WM_ENDSESSION if wparam != 0 && settings::resumes() => ui.keep_session(),
-            WM_DESTROY => {
-                if settings::resumes() {
-                    ui.keep_session();
-                }
-                PostQuitMessage(0);
-            }
+            WM_DESTROY => PostQuitMessage(0),
             _ => return DefWindowProcW(window, message, wparam, lparam),
         }
         0

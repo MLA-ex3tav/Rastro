@@ -1541,10 +1541,6 @@ tr: Réservé ou sans autorisation de lecture
 en: Restore
 tr: Restaurer
 
-# es: Restaurar las pestañas de la sesión anterior
-en: Restore tabs from the previous session
-tr: Restaurer les onglets de la session précédente
-
 # es: Restaurado donde estaba
 en: Restored to where it was
 tr: Restauré à son emplacement d’origine
@@ -2604,3 +2600,7 @@ tr: « {name} » est introuvable
 # ya no se usa
 en: Rename several…
 tr: Renommer plusieurs…
+
+# ya no se usa
+en: Restore tabs from the previous session
+tr: Restaurer les onglets de la session précédente

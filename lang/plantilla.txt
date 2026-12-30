@@ -1541,10 +1541,6 @@ tr:
 en: Restore
 tr:
 
-# es: Restaurar las pestañas de la sesión anterior
-en: Restore tabs from the previous session
-tr:
-
 # es: Restaurado donde estaba
 en: Restored to where it was
 tr:

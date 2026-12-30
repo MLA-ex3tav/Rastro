@@ -14,8 +14,8 @@ protegida, hasta que cierras esa ventana, y no cambia nada en ella.
 
 ## Lo que guarda en tu equipo
 
-- **Ajustes**, incluidas tus carpetas favoritas y las pestañas de la última vez, en el Registro de Windows
-  (`HKCU\Software\Rastro`). Recordar las pestañas se puede apagar en «Ajustes».
+- **Ajustes**, incluidas tus carpetas favoritas y, al actualizar, las pestañas abiertas, en el Registro de Windows
+  (`HKCU\Software\Rastro`). Las pestañas se borran de ahí en cuanto se abre la versión nueva.
 - **Copias y traslados**, con las rutas de los archivos, en `%LOCALAPPDATA%\Rastro\Copias`, para poder seguirlos o
   deshacerlos.
 - **Lo que ocupan tus carpetas**, con sus rutas, en `%LOCALAPPDATA%\Rastro\Tamaños.txt`, para enseñarlo sin esperar. El resumen de cada disco va con los ajustes.

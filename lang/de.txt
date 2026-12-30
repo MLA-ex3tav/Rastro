@@ -1541,10 +1541,6 @@ tr: Reserviert oder ohne Leseberechtigung
 en: Restore
 tr: Wiederherstellen
 
-# es: Restaurar las pestañas de la sesión anterior
-en: Restore tabs from the previous session
-tr: Tabs der letzten Sitzung wiederherstellen
-
 # es: Restaurado donde estaba
 en: Restored to where it was
 tr: Am ursprünglichen Ort wiederhergestellt
@@ -2604,3 +2600,7 @@ tr: „{name}“ wurde nicht gefunden
 # ya no se usa
 en: Rename several…
 tr: Mehrere umbenennen…
+
+# ya no se usa
+en: Restore tabs from the previous session
+tr: Tabs der letzten Sitzung wiederherstellen
