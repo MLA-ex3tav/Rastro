@@ -13,12 +13,13 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
       - name: La etiqueta coincide con Cargo.toml
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
           test "v$version" = "$GITHUB_REF_NAME"
           echo "version=$version" >> "$GITHUB_ENV"
-      - run: cargo test --release --locked
+      - run: cargo test --profile perf --locked
       - run: cargo build --release --locked
       # Como lo hace la Microsoft Store: si no termina, no se registra o deja más de un proceso, no se publica.
       - name: Instalar y quitar para todos los usuarios
