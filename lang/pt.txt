@@ -1609,6 +1609,10 @@ tr:
 en: Searching…
 tr: Pesquisando…
 
+# es: Buscando… ({n} revisados)
+en: Searching… ({n} scanned)
+tr:
+
 # es: Buscando… {percent} %
 en: Searching… {percent}%
 tr: Pesquisando… {percent}%

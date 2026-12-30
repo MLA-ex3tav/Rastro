@@ -503,12 +503,18 @@ impl App {
                     continue;
                 }
                 let found = self.index.read().unwrap().search_in(&folder, &filter.words, MAX_RESULTS);
-                let (rows, total) = match found {
-                    None => (Err(io::ErrorKind::Unsupported.into()), 0),
-                    Some(found) => {
-                        let row = |(i, h): (usize, crate::index::Hit)| Row { name: h.name, folder: h.folder, dir: h.dir, seq: i as u32, ..Default::default() };
-                        (Ok(found.hits.into_iter().enumerate().map(row).collect::<Vec<_>>()), found.total)
+                let Some(found) = found else {
+                    if !folder.is_empty() {
+                        waiting = self.by_walk(turn, step, folder, text, &filter, &stop, &jobs);
+                        continue;
                     }
+                    let place = Place::Search { folder, query: text };
+                    self.send(Event::Listed { turn, listing: Listing { place, step, choose: None, rows: Err(io::ErrorKind::Unsupported.into()), total: 0 } });
+                    continue;
+                };
+                let (rows, total) = {
+                    let row = |(i, h): (usize, crate::index::Hit)| Row { name: h.name, folder: h.folder, dir: h.dir, seq: i as u32, ..Default::default() };
+                    (Ok(found.hits.into_iter().enumerate().map(row).collect::<Vec<_>>()), found.total)
                 };
                 let mut pending = rows.as_ref().cloned().unwrap_or_default();
                 let place = Place::Search { folder, query: text };
@@ -535,6 +541,52 @@ impl App {
         send
     }
 
+    /// Busca por nombre recorriendo `folder` directamente en paralelo cuando el índice no cubre esa unidad/carpeta.
+    #[allow(clippy::too_many_arguments)]
+    fn by_walk(
+        &self,
+        turn: u64,
+        mut step: Move,
+        folder: String,
+        text: String,
+        filter: &Filter,
+        stop: &AtomicBool,
+        jobs: &mpsc::Receiver<Query>,
+    ) -> Option<Query> {
+        let place = Place::Search { folder: folder.clone(), query: text };
+        let send = |step, rows: io::Result<Vec<Row>>, total| {
+            self.send(Event::Listed { turn, listing: Listing { place: place.clone(), step, choose: None, rows, total } });
+        };
+        self.send(Event::Note { turn, text: t!("Buscando…", "Searching…").into() });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut newer: Option<Query> = None;
+        let max = if filter.is_plain() { MAX_RESULTS } else { MAX_FILTERED };
+        crate::grep::search_names(&folder, filter, max, &cancel, |progress| {
+            if stop.load(Ordering::Relaxed) {
+                cancel.store(true, Ordering::Relaxed);
+                return;
+            }
+            if let Ok(next) = jobs.try_recv() {
+                newer = Some(next);
+                cancel.store(true, Ordering::Relaxed);
+                return;
+            }
+            let total = progress.rows.len();
+            send(std::mem::replace(&mut step, Move::Stay), Ok(progress.rows), total);
+            let note = if progress.done {
+                filter
+                    .odd
+                    .as_ref()
+                    .map(|w| tf!("No entiendo «{w}»: no se ha tenido en cuenta", "Didn't understand “{w}”, so it was ignored", w = w))
+                    .unwrap_or_default()
+            } else {
+                tf!("Buscando… ({n} revisados)", "Searching… ({n} scanned)", n = progress.scanned)
+            };
+            self.send(Event::Note { turn, text: note });
+        });
+        newer
+    }
+
     /// Busca dentro del contenido de los archivos desde cero, sin depender del índice de nombres.
     #[allow(clippy::too_many_arguments)]
     fn by_content(
@@ -545,7 +597,7 @@ impl App {
         text: String,
         needle: &str,
         filter: &Filter,
-        stop: &Arc<AtomicBool>,
+        stop: &AtomicBool,
         jobs: &mpsc::Receiver<Query>,
     ) -> Option<Query> {
         let place = Place::Search { folder: folder.clone(), query: text };
@@ -591,15 +643,19 @@ impl App {
     #[allow(clippy::too_many_arguments)]
     fn filtered(&self, turn: u64, step: Move, folder: String, text: String, filter: &Filter, stop: &AtomicBool, jobs: &mpsc::Receiver<Query>) -> Option<Query> {
         let groups = self.index.read().unwrap().gather(&folder, &filter.words, &|name, dir| filter.accepts(name, dir));
+        let Some(mut groups) = groups else {
+            if !folder.is_empty() {
+                return self.by_walk(turn, step, folder, text, filter, stop, jobs);
+            }
+            let place = Place::Search { folder, query: text };
+            self.send(Event::Listed { turn, listing: Listing { place, step, choose: None, rows: Err(io::ErrorKind::Unsupported.into()), total: 0 } });
+            return None;
+        };
         let place = Place::Search { folder, query: text };
         if filter.needs_disk() {
             self.send(Event::Note { turn, text: t!("Buscando…", "Searching…").into() });
         }
         let send = |step, rows: io::Result<Vec<Row>>, total| self.send(Event::Listed { turn, listing: Listing { place: place.clone(), step, choose: None, rows, total } });
-        let Some(mut groups) = groups else {
-            send(step, Err(io::ErrorKind::Unsupported.into()), 0);
-            return None;
-        };
         let mut total = 0;
         if !filter.needs_disk() {
             total = groups.iter().map(|g| g.names.len()).sum();

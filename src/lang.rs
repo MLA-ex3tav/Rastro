@@ -84,11 +84,6 @@ static CURRENT: LazyLock<Current> = LazyLock::new(|| {
     Current { code, table: entries(file).filter(|(_, tr)| !tr.is_empty()).collect() }
 });
 
-/// El que está puesto: "es", "en", "fr"...
-pub fn code() -> &'static str {
-    CURRENT.code
-}
-
 pub fn pick(es: &'static str, en: &'static str) -> &'static str {
     match CURRENT.code {
         "es" => es,

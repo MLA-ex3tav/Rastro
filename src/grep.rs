@@ -32,11 +32,89 @@ const MAX_OFFICE_BYTES: u64 = 16 * 1024 * 1024;
 /// Tamaño de bloque de lectura: 64 KB caben en caché L1/L2.
 const CHUNK: usize = 64 * 1024;
 
-/// Resultado parcial o final de una búsqueda por contenido.
+/// Resultado parcial o final de una búsqueda directa en disco.
 pub struct Progress {
     pub rows: Vec<Row>,
     pub scanned: usize,
     pub done: bool,
+}
+
+/// Busca por nombre (y filtros de tipo/tamaño/fecha) recorriendo `root` en paralelo, sin índice ni permiso de administrador.
+/// Útil cuando la carpeta está en otro disco (`D:\`, USB, red) o el índice todavía no la cubre.
+pub fn search_names(
+    root: &str,
+    filter: &Filter,
+    max_results: usize,
+    stop: &AtomicBool,
+    mut report: impl FnMut(Progress),
+) {
+    let name_words: Vec<Vec<u8>> = filter.words.split_whitespace().map(fold_bytes).collect();
+    let show_hidden = folder::shows_hidden();
+    let mut dirs = vec![root.to_owned()];
+    let mut found: Vec<Row> = Vec::new();
+    let scanned = AtomicUsize::new(0);
+    let mut last_report = Instant::now();
+    let mut first_batch = true;
+
+    while !dirs.is_empty() && !stop.load(Ordering::Relaxed) && found.len() < max_results {
+        let take = dirs.len().min(256);
+        let batch: Vec<String> = dirs.drain(..take).collect();
+        let next_dirs = Mutex::new(Vec::<String>::new());
+
+        let hits: Vec<Row> = batch
+            .par_iter()
+            .flat_map_iter(|dir| {
+                if stop.load(Ordering::Relaxed) {
+                    return Vec::new();
+                }
+                let Ok(rows) = folder::read(dir, show_hidden) else {
+                    return Vec::new();
+                };
+                scanned.fetch_add(rows.len(), Ordering::Relaxed);
+                let mut sub = Vec::new();
+                let mut matched = Vec::new();
+                for row in rows {
+                    if row.dir && !Path::new(&row.path()).is_symlink() {
+                        sub.push(row.path());
+                    }
+                    let folded_name = fold_bytes(&row.name);
+                    if !name_words.iter().all(|w| memmem::find(&folded_name, w).is_some()) {
+                        continue;
+                    }
+                    if !filter.accepts(&folded_name, row.dir) || !filter.fits(row.size, row.modified) {
+                        continue;
+                    }
+                    matched.push(row);
+                }
+                if !sub.is_empty() {
+                    next_dirs.lock().unwrap().extend(sub);
+                }
+                matched
+            })
+            .collect();
+
+        dirs.extend(next_dirs.into_inner().unwrap());
+
+        let grew = !hits.is_empty();
+        for mut row in hits {
+            if found.len() >= max_results {
+                break;
+            }
+            row.seq = found.len() as u32;
+            found.push(row);
+        }
+
+        // En el primer nivel (la carpeta actual) enseña al instante lo encontrado; luego cada 150 ms.
+        if !stop.load(Ordering::Relaxed) && ((first_batch && grew) || last_report.elapsed() >= Duration::from_millis(150)) {
+            first_batch = false;
+            report(Progress { rows: found.clone(), scanned: scanned.load(Ordering::Relaxed), done: false });
+            last_report = Instant::now();
+        }
+    }
+
+    if !stop.load(Ordering::Relaxed) {
+        report(Progress { rows: found, scanned: scanned.load(Ordering::Relaxed), done: true });
+    }
 }
 
 /// Busca `needle` dentro del contenido de los archivos bajo `root`, respetando `filter`.
@@ -348,6 +426,14 @@ mod tests {
         assert_eq!(run("cancion", &plain), vec!["espanol.md"]);
         assert_eq!(run("clave_borde", &plain), vec!["borde.txt"]);
         assert_eq!(run("hola mundo", &Filter::parse("tipo:md")), Vec::<String>::new());
+
+        let mut by_name = Vec::new();
+        search_names(&root.to_string_lossy(), &Filter::parse("espanol"), 50, &stop, |p| {
+            if p.done {
+                by_name = p.rows.into_iter().map(|r| r.name).collect();
+            }
+        });
+        assert_eq!(by_name, vec!["espanol.md"]);
 
         let _ = fs::remove_dir_all(&root);
     }

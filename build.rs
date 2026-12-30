@@ -3,7 +3,7 @@ fn main() {
     translations();
     open_dll();
     // Se cargan al usarlas: ninguna hace falta para ver la ventana.
-    for library in ["d2d1", "dwrite", "winhttp", "rstrtmgr", "userenv", "msimg32", "bcrypt"] {
+    for library in ["d2d1", "d3d11", "dwrite", "winhttp", "rstrtmgr", "userenv", "msimg32", "bcrypt"] {
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{library}.dll");
     }
     println!("cargo:rustc-link-arg-bins=delayimp.lib");

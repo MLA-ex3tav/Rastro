@@ -1076,7 +1076,9 @@ impl Ui {
     /// Pone en la ventana lo que toca de la lista que manda.
     fn show_place(&self) {
         let place = self.now();
-        unsafe { SetWindowTextW(self.window, wide(&self.title(&place)).as_ptr()) };
+        if !standby::is_waiting() {
+            unsafe { SetWindowTextW(self.window, wide(&self.title(&place)).as_ptr()) };
+        }
         self.name_tab();
         self.set_search_text(&place);
         self.mark_in_tree(&place);
@@ -4070,11 +4072,13 @@ impl Ui {
 
     fn reload_drives(&self) {
         let computer = self.computer.get();
-        self.each(|| {
-            if self.now() == Place::Computer {
-                self.refresh(None);
-            }
-        });
+        if !standby::is_waiting() {
+            self.each(|| {
+                if self.now() == Place::Computer {
+                    self.refresh(None);
+                }
+            });
+        }
         let Some(item) = self.nodes.borrow()[computer].as_ref().map(|n| n.item) else { return };
         self.prune(computer);
         unsafe { SendMessageW(self.tree, TVM_EXPAND, (TVE_COLLAPSE | TVE_COLLAPSERESET) as usize, item) };

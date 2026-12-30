@@ -32,8 +32,6 @@ windows-sys = { version = "0.61", features = [
 windows-core = "0.61"
 windows-numerics = "0.2"
 zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
-resvg = { version = "0.51.0", default-features = false, features = ["raster-images", "svgz", "system-fonts", "text"] }
-image = { version = "0.25.10", default-features = false, features = ["tga", "qoi", "pnm", "hdr"] }
 # Leer RAR y 7z, siempre en el ayudante sin permisos (`archive/fast.rs`).
 rars = { version = "0.13.6", default-features = false, features = ["parallel"] }
 sevenz-rust2 = { version = "0.30", default-features = false, features = ["bzip2", "deflate", "ppmd"] }
