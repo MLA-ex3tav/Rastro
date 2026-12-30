@@ -597,6 +597,10 @@ tr: Doublons dans {folder}
 en: Eject
 tr: Éjecter
 
+# es: Expulsando unidad…
+en: Ejecting drive…
+tr:
+
 # es: Vaciar la papelera…
 en: Empty Recycle Bin…
 tr: Vider la corbeille…
@@ -1249,6 +1253,10 @@ tr: Ouvrir\tEntrée
 en: Open Rastro
 tr: Ouvrir Rastro
 
+# es: Entra en una carpeta o disco para buscar dentro de archivos
+en: Open a folder or drive to search inside files
+tr:
+
 # es: Entrar como administrador
 en: Open as administrator
 tr: Ouvrir en administrateur
@@ -1588,6 +1596,14 @@ tr: La recherche est prête sur tous les disques
 # es: Buscar en {cue}
 en: Search {cue}
 tr: Rechercher {cue}
+
+# es: Buscando dentro de archivos…
+en: Searching inside files…
+tr:
+
+# es: Buscando dentro de archivos… ({n} revisados)
+en: Searching inside files… ({n} scanned)
+tr:
 
 # es: Buscando…
 en: Searching…

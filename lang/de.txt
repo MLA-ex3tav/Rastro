@@ -597,6 +597,10 @@ tr: Duplikate in {folder}
 en: Eject
 tr: Auswerfen
 
+# es: Expulsando unidad…
+en: Ejecting drive…
+tr:
+
 # es: Vaciar la papelera…
 en: Empty Recycle Bin…
 tr: Papierkorb leeren…
@@ -1249,6 +1253,10 @@ tr: Öffnen\tEingabe
 en: Open Rastro
 tr: Rastro öffnen
 
+# es: Entra en una carpeta o disco para buscar dentro de archivos
+en: Open a folder or drive to search inside files
+tr:
+
 # es: Entrar como administrador
 en: Open as administrator
 tr: Als Administrator öffnen
@@ -1588,6 +1596,14 @@ tr: Suche auf allen Laufwerken ist bereit
 # es: Buscar en {cue}
 en: Search {cue}
 tr: {cue} durchsuchen
+
+# es: Buscando dentro de archivos…
+en: Searching inside files…
+tr:
+
+# es: Buscando dentro de archivos… ({n} revisados)
+en: Searching inside files… ({n} scanned)
+tr:
 
 # es: Buscando…
 en: Searching…

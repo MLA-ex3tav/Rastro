@@ -597,6 +597,10 @@ tr:
 en: Eject
 tr:
 
+# es: Expulsando unidad…
+en: Ejecting drive…
+tr:
+
 # es: Vaciar la papelera…
 en: Empty Recycle Bin…
 tr:
@@ -1249,6 +1253,10 @@ tr:
 en: Open Rastro
 tr:
 
+# es: Entra en una carpeta o disco para buscar dentro de archivos
+en: Open a folder or drive to search inside files
+tr:
+
 # es: Entrar como administrador
 en: Open as administrator
 tr:
@@ -1587,6 +1595,14 @@ tr:
 
 # es: Buscar en {cue}
 en: Search {cue}
+tr:
+
+# es: Buscando dentro de archivos…
+en: Searching inside files…
+tr:
+
+# es: Buscando dentro de archivos… ({n} revisados)
+en: Searching inside files… ({n} scanned)
 tr:
 
 # es: Buscando…
