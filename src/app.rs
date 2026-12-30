@@ -494,6 +494,10 @@ impl App {
             while let Some(job) = waiting.take().or_else(|| jobs.recv().ok()) {
                 let Query { turn, step, folder, text, stop } = jobs.try_iter().last().unwrap_or(job);
                 let filter = Filter::parse(&text);
+                if let Some(needle) = &filter.content {
+                    waiting = self.by_content(turn, step, folder, text, needle, &filter, &stop, &jobs);
+                    continue;
+                }
                 if !filter.is_plain() {
                     waiting = self.filtered(turn, step, folder, text, &filter, &stop, &jobs);
                     continue;
@@ -529,6 +533,57 @@ impl App {
             }
         });
         send
+    }
+
+    /// Busca dentro del contenido de los archivos desde cero, sin depender del índice de nombres.
+    #[allow(clippy::too_many_arguments)]
+    fn by_content(
+        &self,
+        turn: u64,
+        mut step: Move,
+        folder: String,
+        text: String,
+        needle: &str,
+        filter: &Filter,
+        stop: &Arc<AtomicBool>,
+        jobs: &mpsc::Receiver<Query>,
+    ) -> Option<Query> {
+        let place = Place::Search { folder: folder.clone(), query: text };
+        let send = |step, rows: io::Result<Vec<Row>>, total| {
+            self.send(Event::Listed { turn, listing: Listing { place: place.clone(), step, choose: None, rows, total } });
+        };
+        if folder.is_empty() {
+            send(step, Ok(Vec::new()), 0);
+            self.send(Event::Note { turn, text: t!("Entra en una carpeta o disco para buscar dentro de archivos", "Open a folder or drive to search inside files").into() });
+            return None;
+        }
+        self.send(Event::Note { turn, text: t!("Buscando dentro de archivos…", "Searching inside files…").into() });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut newer: Option<Query> = None;
+        crate::grep::search(&folder, needle, filter, MAX_RESULTS, &cancel, |progress| {
+            if stop.load(Ordering::Relaxed) {
+                cancel.store(true, Ordering::Relaxed);
+                return;
+            }
+            if let Ok(next) = jobs.try_recv() {
+                newer = Some(next);
+                cancel.store(true, Ordering::Relaxed);
+                return;
+            }
+            let total = progress.rows.len();
+            send(std::mem::replace(&mut step, Move::Stay), Ok(progress.rows), total);
+            let note = if progress.done {
+                filter
+                    .odd
+                    .as_ref()
+                    .map(|w| tf!("No entiendo «{w}»: no se ha tenido en cuenta", "Didn't understand “{w}”, so it was ignored", w = w))
+                    .unwrap_or_default()
+            } else {
+                tf!("Buscando dentro de archivos… ({n} revisados)", "Searching inside files… ({n} scanned)", n = progress.scanned)
+            };
+            self.send(Event::Note { turn, text: note });
+        });
+        newer
     }
 
     /// Busca con filtros. El índice solo sabe nombres: tamaño y fecha se preguntan al disco, carpeta por carpeta.

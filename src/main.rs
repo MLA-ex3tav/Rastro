@@ -15,6 +15,7 @@ mod drop;
 mod feed;
 mod filter;
 mod folder;
+mod grep;
 mod grid;
 mod guard;
 mod index;

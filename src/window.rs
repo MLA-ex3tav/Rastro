@@ -2738,21 +2738,18 @@ impl Ui {
             }
             MOUNT => {
                 if let [path] = self.chosen_paths().as_slice() {
-                    let (app, path) = (self.app, path.clone());
-                    self.say(t!("Montando imagen…", "Mounting image…"));
-                    thread::spawn(move || match mount::mount(&path) {
-                        Ok(Some(drive)) => app.send(Event::Mounted { drive: Some(drive.clone()), note: tf!("Imagen montada en {drive}", "Image mounted at {drive}", drive = drive) }),
-                        Ok(None) => app.send(Event::Mounted { drive: None, note: t!("Imagen montada", "Image mounted").into() }),
-                        Err(problem) => app.send(Event::Opened { problem: Some(problem) }),
-                    });
+                    self.mount_image(path.clone());
                 }
             }
             UNMOUNT => {
                 if let [path] = self.chosen_paths().as_slice() {
                     let (app, path) = (self.app, path.clone());
                     self.say(t!("Desmontando imagen…", "Unmounting image…"));
-                    // El vídeo que se ve puede ser de dentro de la imagen.
-                    let held = self.release_viewed();
+                    // Soltar la vista previa y cualquier panel que esté mirando dentro de la imagen.
+                    let mut held = self.release_viewed();
+                    if let Some(drive) = mount::mounted_drive(&path) {
+                        held |= self.leave_drive(&drive);
+                    }
                     thread::spawn(move || {
                         if held {
                             thread::sleep(LET_GO);
@@ -2838,11 +2835,45 @@ impl Ui {
         }
     }
 
+    fn mount_image(&self, path: String) {
+        let app = self.app;
+        self.say(t!("Montando imagen…", "Mounting image…"));
+        thread::spawn(move || match mount::mount(&path) {
+            Ok(Some(drive)) => app.send(Event::Mounted { drive: Some(drive.clone()), note: tf!("Imagen montada en {drive}", "Image mounted at {drive}", drive = drive) }),
+            Ok(None) => app.send(Event::Mounted { drive: None, note: t!("Imagen montada", "Image mounted").into() }),
+            Err(problem) => app.send(Event::Opened { problem: Some(problem) }),
+        });
+    }
+
+    /// Suelta la vista previa y saca cualquier panel que esté dentro de `drive` para cerrar sus handles antes de expulsar.
+    fn leave_drive(&self, drive: &str) -> bool {
+        let prefix = if drive.ends_with('\\') { drive.to_lowercase() } else { format!("{}\\", drive.to_lowercase()) };
+        let mut held = self.release_viewed();
+        let left = Cell::new(false);
+        self.each(|| {
+            let here = self.now().folder().to_lowercase();
+            let same_root = here == prefix.trim_end_matches('\\') || here.starts_with(&prefix);
+            if same_root {
+                self.navigate(Place::Computer, Move::New, None);
+                left.set(true);
+            }
+        });
+        held |= left.get();
+        held
+    }
+
     fn eject(&self, path: String) {
         let app = self.app;
-        thread::spawn(move || match mount::eject(&path) {
-            Ok(()) => app.send(Event::Mounted { drive: None, note: tf!("Unidad {path} expulsada", "Drive {path} ejected", path = path) }),
-            Err(problem) => app.send(Event::Opened { problem: Some(problem) }),
+        self.say(t!("Expulsando unidad…", "Ejecting drive…"));
+        let held = self.leave_drive(&path);
+        thread::spawn(move || {
+            if held {
+                thread::sleep(LET_GO);
+            }
+            match mount::eject(&path) {
+                Ok(()) => app.send(Event::Mounted { drive: None, note: tf!("Unidad {path} expulsada", "Drive {path} ejected", path = path) }),
+                Err(problem) => app.send(Event::Opened { problem: Some(problem) }),
+            }
         });
     }
 
@@ -3354,6 +3385,12 @@ impl Ui {
         }
         if matches!(rows.as_slice(), [one] if !one.dir && crate::preview::is_picture(&one.extension())) {
             return self.show_large(true);
+        }
+        if let [one] = rows.as_slice()
+            && !one.dir
+            && one.extension() == "iso"
+        {
+            return self.mount_image(one.path());
         }
         self.open(rows.iter().map(|r| (r.path(), r.dir)).collect());
     }

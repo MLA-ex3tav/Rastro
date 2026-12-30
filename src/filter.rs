@@ -104,12 +104,41 @@ enum Kind {
 pub struct Filter {
     /// Lo que se busca en el nombre.
     pub words: String,
+    /// Lo que se busca dentro del contenido de los archivos (`contenido:palabra` o `contenido:"varias palabras"`).
+    pub content: Option<String>,
     kind: Option<Kind>,
     /// Entre cuánto y cuánto, los dos incluidos.
     pub size: Option<(u64, u64)>,
     pub date: Option<(u64, u64)>,
     /// Algo que parece un filtro y no se entiende.
     pub odd: Option<String>,
+}
+
+/// Separa palabras respetando frases entre comillas (ej. `contenido:"hola mundo"`).
+fn split_terms(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        let mut quoted = false;
+        while i < bytes.len() {
+            if bytes[i] == b'"' {
+                quoted = !quoted;
+            } else if bytes[i].is_ascii_whitespace() && !quoted {
+                break;
+            }
+            i += 1;
+        }
+        out.push(&text[start..i]);
+    }
+    out
 }
 
 /// El filtro que es una palabra, y su valor.
@@ -121,6 +150,7 @@ fn token(word: &str) -> Option<(&'static str, &str)> {
         b"tipo" | b"type" => "tipo",
         b"tamano" | b"size" => "tamaño",
         b"fecha" | b"date" => "fecha",
+        b"contenido" | b"content" | b"texto" | b"text" => "contenido",
         other => MENU.iter().map(|part| part.1).find(|name| {
             let mut own = Vec::new();
             fold(written(name), &mut own);
@@ -148,13 +178,20 @@ impl Filter {
     pub fn parse(text: &str) -> Filter {
         let mut out = Filter::default();
         let mut words = Vec::new();
-        for word in text.split_whitespace() {
-            let Some((key, value)) = token(word) else {
+        for word in split_terms(text) {
+            let Some((key, raw_value)) = token(word) else {
                 words.push(word);
                 continue;
             };
+            if key == "contenido" {
+                let needle = raw_value.trim().trim_matches('"').trim();
+                if !needle.is_empty() {
+                    out.content = Some(needle.to_owned());
+                }
+                continue;
+            }
             let mut plain = Vec::new();
-            fold(value, &mut plain);
+            fold(raw_value, &mut plain);
             let value = String::from_utf8(plain).unwrap_or_default();
             let value = canonical(&value);
             // A medio escribir todavía no filtra.
@@ -185,7 +222,7 @@ impl Filter {
 
     /// Solo palabras: la búsqueda de siempre.
     pub fn is_plain(&self) -> bool {
-        self.kind.is_none() && self.size.is_none() && self.date.is_none()
+        self.content.is_none() && self.kind.is_none() && self.size.is_none() && self.date.is_none()
     }
 
     /// Si hay que preguntar al disco para decidir.

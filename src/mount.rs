@@ -1,20 +1,29 @@
 //! Imágenes de disco (ISO, IMG, VHD, VHDX): montar, desmontar, expulsar unidades y crear ISO (ISO-9660 + Joliet).
 
 use std::{
+    collections::HashSet,
     ffi::c_void,
     fs::{self, File},
     io::{self, BufWriter, Write},
     path::{Path, PathBuf},
     ptr::{null, null_mut},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use windows_sys::{
     Win32::{
-        Foundation::{CloseHandle, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE},
+        Foundation::{
+            CloseHandle, ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_SUCCESS, GENERIC_READ,
+            GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+        },
         Storage::FileSystem::{
-            CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW, GetLogicalDrives, OPEN_EXISTING, QueryDosDeviceW,
+            CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW, GetLogicalDrives, OPEN_EXISTING,
+            QueryDosDeviceW,
         },
         System::{
             IO::DeviceIoControl,
@@ -37,9 +46,18 @@ const FSCTL_LOCK_VOLUME: u32 = 0x0009_0018;
 const FSCTL_DISMOUNT_VOLUME: u32 = 0x0009_0020;
 const IOCTL_STORAGE_MEDIA_REMOVAL: u32 = 0x002D_4804;
 const IOCTL_STORAGE_EJECT_MEDIA: u32 = 0x002D_4808;
+const IOCTL_STORAGE_GET_DEVICE_NUMBER: u32 = 0x002D_1080;
 
 const DRIVE_REMOVABLE: u32 = 2;
 const DRIVE_CDROM: u32 = 5;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct StorageDeviceNumber {
+    device_type: u32,
+    device_number: u32,
+    partition_number: u32,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -60,21 +78,26 @@ struct VirtDisk {
     physical_path: GetVirtualDiskPhysicalPathFn,
 }
 
+static VIRTDISK: OnceLock<Result<VirtDisk, &'static str>> = OnceLock::new();
+
 impl VirtDisk {
-    fn load() -> Result<Self, &'static str> {
-        unsafe {
-            let lib = LoadLibraryExW(w!("virtdisk.dll"), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
-            if lib.is_null() {
-                return Err(t!("Windows no tiene disponible el soporte de discos virtuales", "Virtual disk support isn't available in this Windows"));
-            }
-            let get = |name: *const u8| GetProcAddress(lib, name).ok_or(t!("No se encontró la función de discos virtuales", "The virtual disk function wasn't found"));
-            Ok(Self {
-                open: std::mem::transmute(get(s!("OpenVirtualDisk"))?),
-                attach: std::mem::transmute(get(s!("AttachVirtualDisk"))?),
-                detach: std::mem::transmute(get(s!("DetachVirtualDisk"))?),
-                physical_path: std::mem::transmute(get(s!("GetVirtualDiskPhysicalPath"))?),
+    fn load() -> Result<&'static Self, &'static str> {
+        VIRTDISK
+            .get_or_init(|| unsafe {
+                let lib = LoadLibraryExW(w!("virtdisk.dll"), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+                if lib.is_null() {
+                    return Err(t!("Windows no tiene disponible el soporte de discos virtuales", "Virtual disk support isn't available in this Windows"));
+                }
+                let get = |name: *const u8| GetProcAddress(lib, name).ok_or(t!("No se encontró la función de discos virtuales", "The virtual disk function wasn't found"));
+                Ok(Self {
+                    open: std::mem::transmute(get(s!("OpenVirtualDisk"))?),
+                    attach: std::mem::transmute(get(s!("AttachVirtualDisk"))?),
+                    detach: std::mem::transmute(get(s!("DetachVirtualDisk"))?),
+                    physical_path: std::mem::transmute(get(s!("GetVirtualDiskPhysicalPath"))?),
+                })
             })
-        }
+            .as_ref()
+            .map_err(|e| *e)
     }
 
     fn open_handle(&self, path: &str, access: u32) -> Result<HANDLE, u32> {
@@ -83,6 +106,12 @@ impl VirtDisk {
         let mut handle: HANDLE = INVALID_HANDLE_VALUE;
         let code = unsafe { (self.open)(&storage, path_w.as_ptr(), access, 0, null(), &mut handle) };
         if code == ERROR_SUCCESS { Ok(handle) } else { Err(code) }
+    }
+
+    fn physical_path_of(&self, handle: HANDLE) -> Option<String> {
+        let mut name = [0u16; 256];
+        let mut size = size_of_val(&name) as u32;
+        (unsafe { (self.physical_path)(handle, &mut size, name.as_mut_ptr()) } == ERROR_SUCCESS).then(|| text(&name))
     }
 }
 
@@ -105,14 +134,57 @@ pub fn is_mounted(path: &str) -> bool {
     let Ok(api) = VirtDisk::load() else { return false };
     let Ok(handle) = api.open_handle(path, VIRTUAL_DISK_ACCESS_GET_INFO) else { return false };
     let _guard = OwnedHandle(handle);
-    let mut size = 512u32;
-    let mut buf = [0u16; 256];
-    unsafe { (api.physical_path)(handle, &mut size, buf.as_mut_ptr()) == ERROR_SUCCESS }
+    api.physical_path_of(handle).is_some()
+}
+
+/// Devuelve la letra de unidad (ej. `E:\`) si la imagen ya está montada.
+pub fn mounted_drive(path: &str) -> Option<String> {
+    let api = VirtDisk::load().ok()?;
+    let handle = api.open_handle(path, VIRTUAL_DISK_ACCESS_GET_INFO).ok()?;
+    let _guard = OwnedHandle(handle);
+    let phys = api.physical_path_of(handle)?;
+    drive_for_physical(&phys)
+}
+
+fn drive_for_physical(physical: &str) -> Option<String> {
+    let lower = physical.to_lowercase();
+    let mask = unsafe { GetLogicalDrives() };
+    if let Some(num) = lower.strip_prefix(r"\\.\cdrom") {
+        let expected = format!(r"\device\cdrom{num}");
+        return (0..26u8)
+            .find(|&l| mask & (1 << l) != 0 && device_of(l).is_some_and(|d| d == expected))
+            .map(|l| format!("{}:\\", (b'A' + l) as char));
+    }
+    if let Some(disk_num) = lower.strip_prefix(r"\\.\physicaldrive").and_then(|n| n.parse::<u32>().ok()) {
+        return (0..26u8)
+            .find(|&l| mask & (1 << l) != 0 && disk_number_of(l) == Some(disk_num))
+            .map(|l| format!("{}:\\", (b'A' + l) as char));
+    }
+    None
+}
+
+fn disk_number_of(letter: u8) -> Option<u32> {
+    let dev = wide(&format!(r"\\.\{}:", (b'A' + letter) as char));
+    let handle = unsafe { CreateFileW(dev.as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, null(), OPEN_EXISTING, 0, null_mut()) };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let _guard = OwnedHandle(handle);
+    let mut num = StorageDeviceNumber { device_type: 0, device_number: 0, partition_number: 0 };
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(handle, IOCTL_STORAGE_GET_DEVICE_NUMBER, null(), 0, (&raw mut num).cast(), size_of::<StorageDeviceNumber>() as u32, &mut returned, null_mut())
+    };
+    (ok != 0).then_some(num.device_number)
 }
 
 /// Monta un ISO, IMG, VHD o VHDX y devuelve la letra de unidad nueva (ej. `E:\`), si apareció.
+/// Si ya estaba montada, devuelve directamente su unidad actual en vez de fallar.
 pub fn mount(path: &str) -> Result<Option<String>, &'static str> {
     let api = VirtDisk::load()?;
+    if let Some(already) = mounted_drive(path) {
+        return Ok(Some(already));
+    }
     let ext = Path::new(path).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     let read_only = matches!(ext.as_str(), "iso" | "img");
     let before = unsafe { GetLogicalDrives() };
@@ -139,29 +211,31 @@ pub fn mount(path: &str) -> Result<Option<String>, &'static str> {
         if !read_only && attach_flags & ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY == 0 {
             let code_ro = unsafe { (api.attach)(handle, null(), ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY | ATTACH_VIRTUAL_DISK_FLAG_PERMANENT_LIFETIME, 0, null(), null()) };
             if code_ro != ERROR_SUCCESS {
+                if let Some(already) = api.physical_path_of(handle).and_then(|p| drive_for_physical(&p)) {
+                    return Ok(Some(already));
+                }
                 return Err(t!("No se pudo montar la imagen (puede requerir permisos de administrador o estar dañada)", "Couldn't mount the image (it may need administrator permission or be damaged)"));
             }
         } else {
+            if let Some(already) = api.physical_path_of(handle).and_then(|p| drive_for_physical(&p)) {
+                return Ok(Some(already));
+            }
             return Err(t!("No se pudo montar la imagen (puede que ya esté montada o dañada)", "Couldn't mount the image (it may be already mounted or damaged)"));
         }
     }
 
-    // Qué lector le ha tocado: el que se acaba de desmontar conserva su letra un momento, y con «una letra nueva» no bastaba.
-    let mut name = [0u16; 256];
-    let mut size = size_of_val(&name) as u32;
-    let known = unsafe { (api.physical_path)(handle, &mut size, name.as_mut_ptr()) } == ERROR_SUCCESS;
-    let reader = known.then(|| text(&name)).and_then(|n| n.to_lowercase().strip_prefix(r"\\.\cdrom").map(|n| format!(r"\device\cdrom{n}")));
+    // Qué lector/disco le ha tocado: el que se acaba de desmontar conserva su letra un momento, y con «una letra nueva» no bastaba.
+    let phys = api.physical_path_of(handle);
     // Windows no asigna la letra hasta que se suelta la imagen.
     drop(_guard);
 
     // Hasta 5 s, mirando cada 5 ms.
     for _ in 0..1000 {
+        if let Some(drive) = phys.as_deref().and_then(drive_for_physical) {
+            return Ok(Some(drive));
+        }
         let now = unsafe { GetLogicalDrives() };
-        let is_it = |letter: &u8| match &reader {
-            Some(reader) => now & (1 << letter) != 0 && device_of(*letter).is_some_and(|d| d == *reader),
-            None => now & !before & (1 << letter) != 0,
-        };
-        if let Some(letter) = (0..26u8).find(is_it) {
+        if let Some(letter) = (0..26u8).find(|&l| now & !before & (1 << l) != 0) {
             return Ok(Some(format!("{}:\\", (b'A' + letter) as char)));
         }
         thread::sleep(Duration::from_millis(5));
@@ -200,8 +274,11 @@ pub fn can_eject(root: &str) -> bool {
 }
 
 /// Expulsa una unidad (ISO montado, CD/DVD o USB).
+/// Reintenta el bloqueo brevemente por si el antivirus o el indexador sueltan un archivo,
+/// y en USB intenta la extracción segura real de Windows (`CM_Request_Device_EjectW`).
 pub fn eject(root: &str) -> Result<(), &'static str> {
     let letter = root.as_bytes().first().copied().filter(u8::is_ascii_alphabetic).ok_or(t!("Unidad no válida", "Invalid drive"))? as char;
+    let kind = unsafe { GetDriveTypeW(wide(&format!("{letter}:\\")).as_ptr()) };
     let dev = wide(&format!(r"\\.\{letter}:"));
     let handle = unsafe {
         let h = CreateFileW(dev.as_ptr(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, null(), OPEN_EXISTING, 0, null_mut());
@@ -216,16 +293,151 @@ pub fn eject(root: &str) -> Result<(), &'static str> {
     }
     let _guard = OwnedHandle(handle);
     let mut returned = 0u32;
-    unsafe {
-        let _ = DeviceIoControl(handle, FSCTL_LOCK_VOLUME, null(), 0, null_mut(), 0, &mut returned, null_mut());
-        let _ = DeviceIoControl(handle, FSCTL_DISMOUNT_VOLUME, null(), 0, null_mut(), 0, &mut returned, null_mut());
-        let allow = 0u8;
-        let _ = DeviceIoControl(handle, IOCTL_STORAGE_MEDIA_REMOVAL, (&raw const allow).cast(), 1, null_mut(), 0, &mut returned, null_mut());
-        if DeviceIoControl(handle, IOCTL_STORAGE_EJECT_MEDIA, null(), 0, null_mut(), 0, &mut returned, null_mut()) == 0 {
-            return Err(t!("No se pudo expulsar la unidad (puede tener archivos en uso)", "Couldn't eject the drive (it may have files in use)"));
+    let mut locked = false;
+    for attempt in 0..6 {
+        if unsafe { DeviceIoControl(handle, FSCTL_LOCK_VOLUME, null(), 0, null_mut(), 0, &mut returned, null_mut()) } != 0 {
+            locked = true;
+            break;
+        }
+        let err = unsafe { GetLastError() };
+        if err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION {
+            break;
+        }
+        if attempt < 5 {
+            thread::sleep(Duration::from_millis(50));
         }
     }
-    Ok(())
+    if locked {
+        let _ = unsafe { DeviceIoControl(handle, FSCTL_DISMOUNT_VOLUME, null(), 0, null_mut(), 0, &mut returned, null_mut()) };
+    }
+    let allow = 0u8;
+    let _ = unsafe { DeviceIoControl(handle, IOCTL_STORAGE_MEDIA_REMOVAL, (&raw const allow).cast(), 1, null_mut(), 0, &mut returned, null_mut()) };
+    let ejected = unsafe { DeviceIoControl(handle, IOCTL_STORAGE_EJECT_MEDIA, null(), 0, null_mut(), 0, &mut returned, null_mut()) != 0 };
+    if ejected {
+        return Ok(());
+    }
+    // En memorias USB (`DRIVE_REMOVABLE`), `IOCTL_STORAGE_EJECT_MEDIA` suele no bastar: pedimos extracción segura a PnP.
+    if kind == DRIVE_REMOVABLE {
+        let mut num = StorageDeviceNumber { device_type: 0, device_number: 0, partition_number: 0 };
+        let has_num = unsafe {
+            DeviceIoControl(handle, IOCTL_STORAGE_GET_DEVICE_NUMBER, null(), 0, (&raw mut num).cast(), size_of::<StorageDeviceNumber>() as u32, &mut returned, null_mut()) != 0
+        };
+        // Soltar el handle antes de pedir a PnP que retire el dispositivo.
+        drop(_guard);
+        if has_num && eject_pnp_disk(num.device_number) {
+            return Ok(());
+        }
+    }
+    Err(t!("No se pudo expulsar la unidad (puede tener archivos en uso)", "Couldn't eject the drive (it may have files in use)"))
+}
+
+/// Pide al administrador PnP de Windows (`cfgmgr32.dll` + `setupapi.dll`) la extracción segura de un disco USB.
+fn eject_pnp_disk(disk_number: u32) -> bool {
+    #[repr(C)]
+    struct Guid {
+        d1: u32,
+        d2: u16,
+        d3: u16,
+        d4: [u8; 8],
+    }
+    #[repr(C)]
+    struct DevInfoData {
+        cb_size: u32,
+        class_guid: Guid,
+        dev_inst: u32,
+        reserved: usize,
+    }
+    #[repr(C)]
+    struct DevInterfaceData {
+        cb_size: u32,
+        interface_class_guid: Guid,
+        flags: u32,
+        reserved: usize,
+    }
+    type SetupDiGetClassDevsWFn = unsafe extern "system" fn(*const Guid, *const u16, HANDLE, u32) -> HANDLE;
+    type SetupDiEnumDeviceInterfacesFn = unsafe extern "system" fn(HANDLE, *const c_void, *const Guid, u32, *mut DevInterfaceData) -> i32;
+    type SetupDiGetDeviceInterfaceDetailWFn = unsafe extern "system" fn(HANDLE, *const DevInterfaceData, *mut c_void, u32, *mut u32, *mut DevInfoData) -> i32;
+    type SetupDiDestroyDeviceInfoListFn = unsafe extern "system" fn(HANDLE) -> i32;
+    type CmGetParentFn = unsafe extern "system" fn(*mut u32, u32, u32) -> u32;
+    type CmRequestDeviceEjectWFn = unsafe extern "system" fn(u32, *mut u32, *mut u16, u32, u32) -> u32;
+
+    const GUID_DEVINTERFACE_DISK: Guid = Guid { d1: 0x53f5_6307, d2: 0xb6bf, d3: 0x11d0, d4: [0x94, 0xf2, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b] };
+    const DIGCF_PRESENT_DEVICEINTERFACE: u32 = 0x02 | 0x10;
+
+    unsafe {
+        let setupapi = LoadLibraryExW(w!("setupapi.dll"), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        let cfgmgr = LoadLibraryExW(w!("cfgmgr32.dll"), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if setupapi.is_null() || cfgmgr.is_null() {
+            return false;
+        }
+        let (Some(get_devs), Some(enum_if), Some(get_detail), Some(destroy), Some(get_parent), Some(req_eject)) = (
+            GetProcAddress(setupapi, s!("SetupDiGetClassDevsW")),
+            GetProcAddress(setupapi, s!("SetupDiEnumDeviceInterfaces")),
+            GetProcAddress(setupapi, s!("SetupDiGetDeviceInterfaceDetailW")),
+            GetProcAddress(setupapi, s!("SetupDiDestroyDeviceInfoList")),
+            GetProcAddress(cfgmgr, s!("CM_Get_Parent")),
+            GetProcAddress(cfgmgr, s!("CM_Request_Device_EjectW")),
+        ) else {
+            return false;
+        };
+        let get_devs: SetupDiGetClassDevsWFn = std::mem::transmute(get_devs);
+        let enum_if: SetupDiEnumDeviceInterfacesFn = std::mem::transmute(enum_if);
+        let get_detail: SetupDiGetDeviceInterfaceDetailWFn = std::mem::transmute(get_detail);
+        let destroy: SetupDiDestroyDeviceInfoListFn = std::mem::transmute(destroy);
+        let get_parent: CmGetParentFn = std::mem::transmute(get_parent);
+        let req_eject: CmRequestDeviceEjectWFn = std::mem::transmute(req_eject);
+
+        let list = get_devs(&GUID_DEVINTERFACE_DISK, null(), null_mut(), DIGCF_PRESENT_DEVICEINTERFACE);
+        if list == INVALID_HANDLE_VALUE || list.is_null() {
+            return false;
+        }
+        let mut idx = 0u32;
+        let mut found_inst = None;
+        loop {
+            let mut iface: DevInterfaceData = std::mem::zeroed();
+            iface.cb_size = size_of::<DevInterfaceData>() as u32;
+            if enum_if(list, null(), &GUID_DEVINTERFACE_DISK, idx, &mut iface) == 0 {
+                break;
+            }
+            idx += 1;
+            let mut needed = 0u32;
+            get_detail(list, &iface, null_mut(), 0, &mut needed, null_mut());
+            if needed <= 4 {
+                continue;
+            }
+            let mut detail = vec![0u8; needed as usize];
+            // cbSize de SP_DEVICE_INTERFACE_DETAIL_DATA_W en x64 es 8 (4 + 2 + 2 padding).
+            let cb = if cfg!(target_pointer_width = "64") { 8u32 } else { 6u32 };
+            detail[0..4].copy_from_slice(&cb.to_le_bytes());
+            let mut info: DevInfoData = std::mem::zeroed();
+            info.cb_size = size_of::<DevInfoData>() as u32;
+            if get_detail(list, &iface, detail.as_mut_ptr().cast(), needed, null_mut(), &mut info) == 0 {
+                continue;
+            }
+            let dev_path = detail.as_ptr().add(4) as *const u16;
+            let h = CreateFileW(dev_path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, null(), OPEN_EXISTING, 0, null_mut());
+            if h == INVALID_HANDLE_VALUE {
+                continue;
+            }
+            let mut num = StorageDeviceNumber { device_type: 0, device_number: 0, partition_number: 0 };
+            let mut returned = 0u32;
+            let ok = DeviceIoControl(h, IOCTL_STORAGE_GET_DEVICE_NUMBER, null(), 0, (&raw mut num).cast(), size_of::<StorageDeviceNumber>() as u32, &mut returned, null_mut()) != 0;
+            CloseHandle(h);
+            if ok && num.device_number == disk_number {
+                found_inst = Some(info.dev_inst);
+                break;
+            }
+        }
+        destroy(list);
+        let Some(dev_inst) = found_inst else { return false };
+        let mut parent = 0u32;
+        if get_parent(&mut parent, dev_inst, 0) != 0 {
+            return false;
+        }
+        let mut veto = 0u32;
+        let mut veto_name = [0u16; 256];
+        req_eject(parent, &mut veto, veto_name.as_mut_ptr(), veto_name.len() as u32, 0) == 0 && veto == 0
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -240,6 +452,7 @@ struct IsoDir {
     parent: usize,
     children: Vec<usize>,
     files: Vec<IsoFile>,
+    date: [u8; 7],
     pvd_lba: u32,
     pvd_len: u32,
     svd_lba: u32,
@@ -251,7 +464,60 @@ struct IsoFile {
     name: String,
     iso_name: String,
     size: u32,
+    date: [u8; 7],
     lba: u32,
+}
+
+fn iso_date(time: Option<SystemTime>) -> [u8; 7] {
+    let fallback = [126, 1, 1, 0, 0, 0, 0];
+    let Some(secs) = time.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()) else {
+        return fallback;
+    };
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (hour, min, sec) = ((rem / 3600) as u8, ((rem % 3600) / 60) as u8, (rem % 60) as u8);
+    // Howard Hinnant civil-from-days (UTC).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u8;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u8;
+    let year = y + (month <= 2) as i64;
+    if !(1900..=2155).contains(&year) {
+        return fallback;
+    }
+    [(year - 1900) as u8, month, day, hour, min, sec, 0]
+}
+
+fn unique_iso_name(name: &str, is_dir: bool, idx: usize, used: &mut HashSet<String>) -> String {
+    let base = sanitize_iso_name(name, is_dir, idx);
+    if used.insert(base.clone()) {
+        return base;
+    }
+    for n in 2.. {
+        let suffix = format!("_{n}");
+        let cand = if is_dir {
+            let cut = base.len().min(24usize.saturating_sub(suffix.len()));
+            format!("{}{suffix}", &base[..cut])
+        } else {
+            let no_ver = base.strip_suffix(";1").unwrap_or(&base);
+            let (stem, ext) = no_ver.rsplit_once('.').unwrap_or((no_ver, ""));
+            let cut = stem.len().min(20usize.saturating_sub(suffix.len()));
+            if ext.is_empty() {
+                format!("{}{suffix};1", &stem[..cut])
+            } else {
+                format!("{}{suffix}.{ext};1", &stem[..cut])
+            }
+        };
+        if used.insert(cand.clone()) {
+            return cand;
+        }
+    }
+    unreachable!()
 }
 
 fn sanitize_iso_name(name: &str, is_dir: bool, idx: usize) -> String {
@@ -298,7 +564,7 @@ fn write_both_u32(buf: &mut [u8], val: u32) {
     buf[4..8].copy_from_slice(&val.to_be_bytes());
 }
 
-fn dir_record(lba: u32, size: u32, is_dir: bool, id: &[u8]) -> Vec<u8> {
+fn dir_record(lba: u32, size: u32, is_dir: bool, date: [u8; 7], id: &[u8]) -> Vec<u8> {
     let mut len = 33 + id.len();
     if len % 2 == 1 {
         len += 1;
@@ -307,8 +573,7 @@ fn dir_record(lba: u32, size: u32, is_dir: bool, id: &[u8]) -> Vec<u8> {
     rec[0] = len as u8;
     write_both_u32(&mut rec[2..10], lba);
     write_both_u32(&mut rec[10..18], size);
-    // Fecha fija válida (2026-01-01 00:00:00 UTC).
-    rec[18..25].copy_from_slice(&[126, 1, 1, 0, 0, 0, 0]);
+    rec[18..25].copy_from_slice(&date);
     rec[25] = if is_dir { 2 } else { 0 };
     write_both_u16(&mut rec[28..32], 1);
     rec[32] = id.len() as u8;
@@ -342,17 +607,17 @@ fn build_dir_bytes(dirs: &[IsoDir], idx: usize, joliet: bool) -> Vec<u8> {
         (d.pvd_lba, d.pvd_len, p.pvd_lba, p.pvd_len)
     };
     let mut recs = Vec::with_capacity(2 + d.children.len() + d.files.len());
-    recs.push(dir_record(self_lba, self_len, true, &[0]));
-    recs.push(dir_record(par_lba, par_len, true, &[1]));
+    recs.push(dir_record(self_lba, self_len, true, d.date, &[0]));
+    recs.push(dir_record(par_lba, par_len, true, p.date, &[1]));
     for &c in &d.children {
         let child = &dirs[c];
         let (clba, clen) = if joliet { (child.svd_lba, child.svd_len) } else { (child.pvd_lba, child.pvd_len) };
         let id = if joliet { joliet_name(&child.name, true) } else { child.iso_name.as_bytes().to_vec() };
-        recs.push(dir_record(clba, clen, true, &id));
+        recs.push(dir_record(clba, clen, true, child.date, &id));
     }
     for f in &d.files {
         let id = if joliet { joliet_name(&f.name, false) } else { f.iso_name.as_bytes().to_vec() };
-        recs.push(dir_record(f.lba, f.size, false, &id));
+        recs.push(dir_record(f.lba, f.size, false, f.date, &id));
     }
     pack_records(&recs)
 }
@@ -386,30 +651,32 @@ fn build_path_table(dirs: &[IsoDir], joliet: bool, big_endian: bool) -> Vec<u8> 
     out
 }
 
-fn collect_tree(dirs: &mut Vec<IsoDir>, parent_idx: usize, path: &Path) -> Result<(), &'static str> {
+fn collect_tree(dirs: &mut Vec<IsoDir>, parent_idx: usize, path: &Path, parent_used: &mut HashSet<String>) -> Result<(), &'static str> {
     let meta = fs::metadata(path).map_err(|_| t!("No se pudo leer uno de los archivos elegidos", "Couldn't read one of the selected files"))?;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| t!("Archivo", "File").into());
     if name.encode_utf16().count() + 2 > LONGEST {
         return Err(t!("Hay un nombre demasiado largo para una imagen ISO: el máximo son 100 letras", "A name is too long for an ISO image: the limit is 100 characters"));
     }
+    let date = iso_date(meta.modified().ok());
     if meta.is_dir() {
         let idx = dirs.len();
-        let iso_name = sanitize_iso_name(&name, true, idx);
-        dirs.push(IsoDir { name, iso_name, parent: parent_idx, children: Vec::new(), files: Vec::new(), pvd_lba: 0, pvd_len: 0, svd_lba: 0, svd_len: 0 });
+        let iso_name = unique_iso_name(&name, true, idx, parent_used);
+        dirs.push(IsoDir { name, iso_name, parent: parent_idx, children: Vec::new(), files: Vec::new(), date, pvd_lba: 0, pvd_len: 0, svd_lba: 0, svd_len: 0 });
         dirs[parent_idx].children.push(idx);
         let mut entries: Vec<PathBuf> = fs::read_dir(path).map_err(|_| t!("No se pudo leer una carpeta", "Couldn't read a folder"))?.flatten().map(|e| e.path()).collect();
         entries.sort();
+        let mut child_used = HashSet::new();
         // Un enlace a otra carpeta podría volver a esta y no acabar nunca.
         for entry in entries.into_iter().filter(|e| !e.is_symlink()) {
-            collect_tree(dirs, idx, &entry)?;
+            collect_tree(dirs, idx, &entry, &mut child_used)?;
         }
     } else if meta.is_file() {
         if meta.len() > u32::MAX as u64 {
             return Err(t!("ISO-9660 no admite archivos individuales mayores de 4 GB", "ISO-9660 doesn't allow single files over 4 GB"));
         }
         let fidx = dirs[parent_idx].files.len();
-        let iso_name = sanitize_iso_name(&name, false, fidx);
-        dirs[parent_idx].files.push(IsoFile { src: path.to_owned(), name, iso_name, size: meta.len() as u32, lba: 0 });
+        let iso_name = unique_iso_name(&name, false, fidx, parent_used);
+        dirs[parent_idx].files.push(IsoFile { src: path.to_owned(), name, iso_name, size: meta.len() as u32, date, lba: 0 });
     }
     Ok(())
 }
@@ -442,8 +709,10 @@ pub fn create_iso(sources: &[String], folder: &str) -> Result<String, &'static s
         [one] => Path::new(one).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| t!("Imagen", "Image").into()),
         _ => Path::new(folder).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| t!("Imagen", "Image").into()),
     };
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let final_path = free_iso_path(&out_folder, &base);
-    let temp_path = out_folder.join(format!("~rastro-iso-{}.tmp", std::process::id()));
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_path = out_folder.join(format!("~rastro-iso-{}-{seq}.tmp", std::process::id()));
 
     let mut dirs = vec![IsoDir {
         name: String::new(),
@@ -451,13 +720,15 @@ pub fn create_iso(sources: &[String], folder: &str) -> Result<String, &'static s
         parent: 0,
         children: Vec::new(),
         files: Vec::new(),
+        date: iso_date(Some(SystemTime::now())),
         pvd_lba: 0,
         pvd_len: 0,
         svd_lba: 0,
         svd_len: 0,
     }];
+    let mut root_used = HashSet::new();
     for src in sources {
-        collect_tree(&mut dirs, 0, &copy::long(src))?;
+        collect_tree(&mut dirs, 0, &copy::long(src), &mut root_used)?;
     }
 
     // 1) Calcular tamaños de directorios (con LBAs temporales, el tamaño no depende del LBA).
@@ -520,7 +791,7 @@ pub fn create_iso(sources: &[String], folder: &str) -> Result<String, &'static s
         write_both_u32(&mut pvd[132..140], pt_pvd_size);
         pvd[140..144].copy_from_slice(&pt_pvd_l.to_le_bytes());
         pvd[148..152].copy_from_slice(&pt_pvd_m.to_be_bytes());
-        let root_pvd = dir_record(dirs[0].pvd_lba, dirs[0].pvd_len, true, &[0]);
+        let root_pvd = dir_record(dirs[0].pvd_lba, dirs[0].pvd_len, true, dirs[0].date, &[0]);
         pvd[156..156 + root_pvd.len()].copy_from_slice(&root_pvd);
         pvd[881] = 1;
         out.write_all(&pvd)?;
@@ -543,7 +814,7 @@ pub fn create_iso(sources: &[String], folder: &str) -> Result<String, &'static s
         write_both_u32(&mut svd[132..140], pt_svd_size);
         svd[140..144].copy_from_slice(&pt_svd_l.to_le_bytes());
         svd[148..152].copy_from_slice(&pt_svd_m.to_be_bytes());
-        let root_svd = dir_record(dirs[0].svd_lba, dirs[0].svd_len, true, &[0]);
+        let root_svd = dir_record(dirs[0].svd_lba, dirs[0].svd_len, true, dirs[0].date, &[0]);
         svd[156..156 + root_svd.len()].copy_from_slice(&root_svd);
         svd[881] = 1;
         out.write_all(&svd)?;
@@ -651,5 +922,18 @@ mod tests {
         assert!(bytes.windows(19).any(|w| w == b"contenido de prueba"));
         assert!(bytes.windows(10).any(|w| w == b"1234567890"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deduplicates_long_iso_names_and_encodes_dates() {
+        let mut used = HashSet::new();
+        let a = unique_iso_name("documento_muy_largo_proyecto_v1.pdf", false, 0, &mut used);
+        let b = unique_iso_name("documento_muy_largo_proyecto_v2.pdf", false, 1, &mut used);
+        assert_ne!(a, b);
+        assert!(a.ends_with(".PDF;1") && b.ends_with(".PDF;1"));
+
+        // 2026-12-29 23:45:00 UTC = 1798587900 s desde 1970-01-01.
+        let date = iso_date(Some(UNIX_EPOCH + Duration::from_secs(1_798_587_900)));
+        assert_eq!(date, [126, 12, 29, 23, 45, 0, 0]);
     }
 }

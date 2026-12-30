@@ -306,15 +306,36 @@ fn menu_command(exe: &Path, folder: &str) -> String {
     format!("\"{}\" \"{folder}\"", exe.display())
 }
 
+fn register_open_dll(exe: &Path) -> io::Result<()> {
+    if let Some(dir) = exe.parent() {
+        put_open_dll(dir)?;
+    }
+    let dll = exe.with_file_name("rastro_open.dll");
+    let inproc = format!(r"{CLASSES}\CLSID\{DELEGATE_CLSID}\InprocServer32");
+    write_text(&inproc, "", &dll.display().to_string())?;
+    write_text(&inproc, "ThreadingModel", "Apartment")
+}
+
 fn set_menu_for(exe: &Path, on: bool) -> io::Result<()> {
+    let use_delegate = launcher().is_none();
+    if on && use_delegate {
+        register_open_dll(exe)?;
+    }
     for (key, folder) in MENUS {
         if on {
             write_text(key, "", t!("Abrir en Rastro", "Open in Rastro"))?;
             write_text(key, "Icon", &exe.to_string_lossy())?;
-            write_text(&format!(r"{key}\command"), "", &menu_command(exe, folder))?;
+            let command = format!(r"{key}\command");
+            write_text(&command, "", &menu_command(exe, folder))?;
+            if use_delegate {
+                write_text(&command, "DelegateExecute", DELEGATE_CLSID)?;
+            }
         } else {
             delete_key(key);
         }
+    }
+    if !on && !opens_folders() {
+        delete_key(&format!(r"{CLASSES}\CLSID\{DELEGATE_CLSID}"));
     }
     unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, null(), null()) };
     Ok(())
@@ -518,6 +539,9 @@ pub fn settle() -> bool {
         if read_text(&format!(r"{CLASSES}\Folder\shell\open\command"), "").as_deref() == Some(open.as_str()) {
             let _ = set_opens_folders(true);
         }
+        if has_menu() {
+            let _ = set_menu(true);
+        }
         refresh_icons();
     }
     updated
@@ -663,6 +687,7 @@ pub fn uninstall() {
     for key in MENUS.map(|m| m.0).into_iter().chain([ENTRY, SETTINGS]) {
         delete_key(key);
     }
+    delete_key(&format!(r"{CLASSES}\CLSID\{DELEGATE_CLSID}"));
     let _ = delete_value(RUN, "Rastro");
     delete_key_in(HKEY_LOCAL_MACHINE, ENTRY);
     unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, null(), null()) };
