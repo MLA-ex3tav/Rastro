@@ -440,7 +440,7 @@ dependencies = [
 
 [[package]]
 name = "rastro"
-version = "26.1230.119"
+version = "26.1231.1849"
 dependencies = [
  "embed-resource",
  "flate2",
