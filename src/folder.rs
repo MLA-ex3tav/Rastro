@@ -180,13 +180,13 @@ fn changed(folder: &str) -> Option<SystemTime> {
 }
 
 pub fn read_ahead(folder: String) {
-    // El hilo la mira y la lee: un disco dormido no para a quien abre la ventana.
+    // El hilo la mira, la lee y la ordena por nombre mientras se crea la ventana.
     let path = folder.clone();
     let (send, when) = mpsc::channel();
     let reading = thread::spawn(move || {
         let _ = send.send(changed(&path));
-        let rows = read(&path, shows_hidden());
-        if let Ok(rows) = &rows {
+        let mut rows = read(&path, shows_hidden());
+        if let Ok(rows) = &mut rows {
             let mut kinds: Vec<String> = Vec::new();
             for row in rows.iter().take(500).filter(|r| !r.dir) {
                 let kind = row.extension();
@@ -196,6 +196,7 @@ pub fn read_ahead(folder: String) {
             }
             // Mientras se crea la ventana. Lo que Windows ya ha buscado una vez lo da al momento.
             thread::spawn(move || crate::window::ask_kinds(&kinds));
+            sort(rows, Key::Name, false);
         }
         rows
     });

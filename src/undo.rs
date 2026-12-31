@@ -16,14 +16,15 @@ use windows::{
         System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree},
         UI::{
             Shell::{Common::ITEMIDLIST, *},
-            WindowsAndMessaging::{IDRETRY, IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_ICONWARNING, MB_RETRYCANCEL, MB_YESNO, MessageBoxW},
+            WindowsAndMessaging::{IDCONTINUE, IDIGNORE, IDRETRY, IDTRYAGAIN, IDYES, MB_CANCELTRYCONTINUE, MB_DEFBUTTON2, MB_ICONQUESTION, MB_ICONWARNING, MB_RETRYCANCEL, MB_YESNO, MessageBoxW},
         },
     },
     core::{HRESULT, HSTRING, PCWSTR, Result},
 };
 use windows_core::{Ref, implement};
+use windows_sys::Win32::UI::Controls::{TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TASKDIALOGCONFIG_0, TASKDIALOGCONFIG_1, TD_WARNING_ICON, TDF_ALLOW_DIALOG_CANCELLATION, TaskDialogIndirect};
 
-use crate::{copy, rename, shell, style::thousands, trash};
+use crate::{copy, folder::wide, rename, shell, style::thousands, trash};
 
 const SSF_NOCONFIRMRECYCLE: SSF_MASK = SSF_MASK(0x8000);
 const FIXED: u32 = 3;
@@ -300,16 +301,85 @@ pub fn sure(window: isize, question: &str) -> bool {
     unsafe { MessageBoxW(Some(HWND(window as _)), &HSTRING::from(question), &HSTRING::from(t!("Eliminar", "Delete")), MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES }
 }
 
-/// Otro programa tiene abierto algo de lo que se borra: se dice cuál. Devuelve si hay que probar otra vez.
-fn retry(window: isize, files: &[String]) -> bool {
-    let Some(first) = files.first() else { return false };
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum BusyChoice {
+    Retry,
+    Skip,
+    Cancel,
+}
+
+/// Otro programa tiene abierto algo de lo que se borra: se dice cuál. Permite reintentar, omitir o cancelar.
+fn ask_busy(window: isize, files: &[String], can_skip: bool) -> BusyChoice {
+    let Some(first) = files.first() else { return BusyChoice::Cancel };
     let (name, who) = (split(first).map_or(first.clone(), |s| s.1), trash::who_has(files).join(", "));
     let text = if who.is_empty() {
         tf!("No se puede eliminar «{name}» porque otro programa lo está usando.\n\nCiérralo y pulsa Reintentar.", "“{name}” can't be deleted because another program is using it.\n\nClose it and press Retry.", name = name)
     } else {
         tf!("No se puede eliminar «{name}» porque está abierto en:\n\n{who}\n\nCiérralo y pulsa Reintentar.", "“{name}” can't be deleted because it's open in:\n\n{who}\n\nClose it and press Retry.", name = name, who = who)
     };
-    unsafe { MessageBoxW(Some(HWND(window as _)), &HSTRING::from(text), &HSTRING::from(t!("Eliminar", "Delete")), MB_RETRYCANCEL | MB_ICONWARNING) == IDRETRY }
+    if !can_skip {
+        return if unsafe { MessageBoxW(Some(HWND(window as _)), &HSTRING::from(text), &HSTRING::from(t!("Eliminar", "Delete")), MB_RETRYCANCEL | MB_ICONWARNING) } == IDRETRY {
+            BusyChoice::Retry
+        } else {
+            BusyChoice::Cancel
+        };
+    }
+    let title = wide(t!("Eliminar", "Delete"));
+    let body = wide(&text);
+    let retry_label = wide(t!("Reintentar", "Try again"));
+    let skip_label = wide(t!("Omitir", "Skip"));
+    let cancel_label = wide(t!("Cancelar", "Cancel"));
+    let buttons = [
+        TASKDIALOG_BUTTON { nButtonID: IDRETRY.0, pszButtonText: retry_label.as_ptr() },
+        TASKDIALOG_BUTTON { nButtonID: IDIGNORE.0, pszButtonText: skip_label.as_ptr() },
+        TASKDIALOG_BUTTON { nButtonID: 2, pszButtonText: cancel_label.as_ptr() },
+    ];
+    let config = TASKDIALOGCONFIG {
+        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+        hwndParent: window as _,
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION,
+        pszWindowTitle: title.as_ptr(),
+        Anonymous1: TASKDIALOGCONFIG_0 { pszMainIcon: TD_WARNING_ICON },
+        pszContent: body.as_ptr(),
+        cButtons: buttons.len() as u32,
+        pButtons: buttons.as_ptr(),
+        nDefaultButton: IDRETRY.0,
+        Anonymous2: TASKDIALOGCONFIG_1 { pszFooterIcon: std::ptr::null() },
+        ..unsafe { std::mem::zeroed() }
+    };
+    let mut chosen = 0i32;
+    if unsafe { TaskDialogIndirect(&config, &mut chosen, std::ptr::null_mut(), std::ptr::null_mut()) } == 0 {
+        return match chosen {
+            x if x == IDRETRY.0 => BusyChoice::Retry,
+            x if x == IDIGNORE.0 => BusyChoice::Skip,
+            _ => BusyChoice::Cancel,
+        };
+    }
+    match unsafe { MessageBoxW(Some(HWND(window as _)), &HSTRING::from(text), &HSTRING::from(t!("Eliminar", "Delete")), MB_CANCELTRYCONTINUE | MB_ICONWARNING) } {
+        IDTRYAGAIN => BusyChoice::Retry,
+        IDCONTINUE => BusyChoice::Skip,
+        _ => BusyChoice::Cancel,
+    }
+}
+
+/// Al omitir un archivo abierto dentro de una carpeta, baja a sus hijos para borrar todo lo demás salvo lo omitido.
+fn expand_busy(busy: &[(String, String)], skipped: &HashSet<String>) -> Vec<String> {
+    let mut next = Vec::new();
+    for (item, _) in busy {
+        if skipped.contains(&item.to_lowercase()) {
+            continue;
+        }
+        let path = copy::long(item);
+        if path.is_dir() {
+            for entry in std::fs::read_dir(&path).into_iter().flatten().flatten() {
+                let child = copy::plain(&entry.path());
+                if !skipped.contains(&child.to_lowercase()) {
+                    next.push(child);
+                }
+            }
+        }
+    }
+    next
 }
 
 /// A la papelera, preguntando solo si la persona lo tiene así en Windows, o si algo no cabe. A Windows le queda lo suyo:
@@ -320,6 +390,7 @@ pub fn recycle(window: isize, paths: &[String]) -> (bool, Vec<Step>) {
     }
     let (mut steps, mut paths) = (vec![], paths.to_vec());
     let (mut big, mut left, mut whole) = (vec![], vec![], true);
+    let mut skipped: HashSet<String> = HashSet::new();
     loop {
         let done = trash::recycle_all(window, &paths);
         steps.extend(done.steps);
@@ -328,15 +399,33 @@ pub fn recycle(window: isize, paths: &[String]) -> (bool, Vec<Step>) {
         }
         big.extend(done.big);
         left.extend(done.left);
-        let (again, files): (Vec<String>, Vec<String>) = done.busy.into_iter().unzip();
-        if again.is_empty() {
+        if done.busy.is_empty() {
             break;
         }
-        if !retry(window, &files) {
-            whole = false;
-            break;
+        // Si todos los bloqueados ya fueron omitidos al bajar por una carpeta, seguimos sin volver a preguntar.
+        let new_files: Vec<String> = done.busy.iter().map(|(_, f)| f.clone()).filter(|f| !skipped.contains(&f.to_lowercase())).collect();
+        if new_files.is_empty() {
+            paths = expand_busy(&done.busy, &skipped);
+            if paths.is_empty() {
+                break;
+            }
+            continue;
         }
-        paths = again;
+        let can_skip = !big.is_empty() || !left.is_empty() || done.busy.len() > 1 || done.busy.iter().any(|(p, f)| !p.eq_ignore_ascii_case(f) && copy::long(p).is_dir());
+        match ask_busy(window, &new_files, can_skip) {
+            BusyChoice::Retry => paths = done.busy.into_iter().map(|(p, _)| p).collect(),
+            BusyChoice::Skip => {
+                whole = false;
+                for f in &new_files {
+                    skipped.insert(f.to_lowercase());
+                }
+                paths = expand_busy(&done.busy, &skipped);
+                if paths.is_empty() {
+                    break;
+                }
+            }
+            BusyChoice::Cancel => return (false, steps),
+        }
     }
     if !big.is_empty() {
         let question = tf!("{what} no cabe en la papelera de ese disco, o está desactivada.\n\n¿Eliminar para siempre? No se puede deshacer.", "{what} won't fit in that drive's Recycle Bin, or it's turned off.\n\nDelete forever? This can't be undone.", what = called(&big));
@@ -410,7 +499,8 @@ pub fn erase(window: isize, paths: &[String]) -> bool {
             erase_by_windows(window, &done.left.iter().map(|p| copy::plain(p)).collect::<Vec<_>>());
             break;
         }
-        if !retry(window, &done.busy) {
+        let can_skip = done.left.len() > 1 || done.left.iter().any(|p| p.is_dir());
+        if ask_busy(window, &done.busy, can_skip) != BusyChoice::Retry {
             break;
         }
         wanted = done.left;
@@ -585,5 +675,17 @@ mod tests {
     fn only_the_outermost_is_kept() {
         let steps = vec![Step::Remove(r"C:\a\b\c".into()), Step::Remove(r"C:\A\b".into()), Step::Remove(r"C:\a\bc".into())];
         assert_eq!(outermost(steps.clone()), steps[1..]);
+    }
+
+    #[test]
+    fn skipping_a_busy_file_keeps_deleting_its_siblings() {
+        let folder = zone("omitir");
+        let locked = text(&folder.join("a\\x ñ.txt"));
+        let skipped = HashSet::from([locked.to_lowercase()]);
+        let next = expand_busy(&[(text(&folder.join("a")), locked.clone())], &skipped);
+        assert_eq!(next, [text(&folder.join("a\\dentro"))]);
+        // Un archivo suelto ya omitido no vuelve a entrar.
+        assert!(expand_busy(&[(locked.clone(), locked)], &skipped).is_empty());
+        fs::remove_dir_all(folder).unwrap();
     }
 }

@@ -66,6 +66,8 @@ pub struct Listing {
     pub choose: Option<String>,
     pub rows: io::Result<Vec<Row>>,
     pub total: usize,
+    /// Si ya llega ordenado con esta clave y sentido.
+    pub sorted: Option<(folder::Key, bool)>,
 }
 
 pub enum Event {
@@ -229,18 +231,25 @@ impl App {
                 let mut rows = trash::list();
                 folder::sort(&mut rows, key, down);
                 let total = rows.len();
-                return self.send(Event::Listed { turn, listing: Listing { place, step, choose, rows: Ok(rows), total } });
+                return self.send(Event::Listed { turn, listing: Listing { place, step, choose, rows: Ok(rows), total, sorted: Some((key, down)) } });
             }
             let Place::Folder(path) = &place else {
                 let mut step = step;
                 return folder::drives(|rows| {
                     let (total, choose) = (rows.len(), if step == Move::Stay { None } else { choose.clone() });
-                    self.send(Event::Listed { turn, listing: Listing { place: Place::Computer, step, choose, rows: Ok(rows), total } });
+                    self.send(Event::Listed { turn, listing: Listing { place: Place::Computer, step, choose, rows: Ok(rows), total, sorted: None } });
                     // Las siguientes entregas solo completan los datos.
                     step = Move::Stay;
                 });
             };
-            let mut rows = folder::take_ahead(path).unwrap_or_else(|| folder::read(path, folder::shows_hidden()));
+            let mut presorted = false;
+            let mut rows = match folder::take_ahead(path) {
+                Some(rows) => {
+                    presorted = (key, down) == (folder::Key::Name, false);
+                    rows
+                }
+                None => folder::read(path, folder::shows_hidden()),
+            };
             if rows.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
                 && let Some(to) = guard::leads_to(path)
             {
@@ -254,10 +263,12 @@ impl App {
                     }
                 }
                 drop(known);
-                folder::sort(list, key, down);
+                if !presorted {
+                    folder::sort(list, key, down);
+                }
             }
             let total = rows.as_ref().map_or(0, Vec::len);
-            self.send(Event::Listed { turn, listing: Listing { place, step, choose, rows, total } });
+            self.send(Event::Listed { turn, listing: Listing { place, step, choose, rows, total, sorted: Some((key, down)) } });
         });
     }
 
@@ -273,7 +284,7 @@ impl App {
                 words.iter().all(|w| memchr::memmem::find(&name, w).is_some()) && filter.accepts(&name, row.dir) && filter.fits(row.size, row.modified)
             });
             let total = rows.len();
-            self.send(Event::Listed { turn, listing: Listing { place: Place::Search { folder: folder::BIN.into(), query }, step, choose: None, rows: Ok(rows), total } });
+            self.send(Event::Listed { turn, listing: Listing { place: Place::Search { folder: folder::BIN.into(), query }, step, choose: None, rows: Ok(rows), total, sorted: None } });
         });
     }
 
@@ -304,7 +315,7 @@ impl App {
         thread::spawn(move || {
             let send = |step, choose, rows: io::Result<Vec<Row>>| {
                 let total = rows.as_ref().map_or(0, Vec::len);
-                self.send(Event::Listed { turn, listing: Listing { place: place.clone(), step, choose, rows, total } });
+                self.send(Event::Listed { turn, listing: Listing { place: place.clone(), step, choose, rows, total, sorted: None } });
             };
             let folder = place.folder().to_owned();
             let rows = match folder::read(&folder, true) {
@@ -422,53 +433,58 @@ impl App {
     }
 
     /// Miniaturas: primero las últimas pedidas, que son las que están a la vista. Una sin ruta olvida las que esperan.
+    /// Los hilos trabajadores arrancan solo cuando se pide la primera miniatura, para no cargar el inicio.
     pub fn thumbs(&'static self) -> mpsc::Sender<(ThumbKey, i32)> {
         let (send, jobs) = mpsc::channel::<(ThumbKey, i32)>();
-        let line = Arc::new((Mutex::new(Thumbs::default()), Condvar::new()));
-        let (keep, kept) = mpsc::channel::<(String, i32)>();
-        let cores = thread::available_parallelism().map_or(4, |n| n.get());
-        for hand in 0..(cores / 2).clamp(3, 6) {
-            let (line, keep) = (line.clone(), keep.clone());
-            thread::spawn(move || {
-                crate::shell::start();
-                loop {
-                    let ((key, side), film) = {
-                        let mut waiting = line.0.lock().unwrap();
-                        loop {
-                            if let Some(job) = waiting.next(hand) {
-                                break job;
-                            }
-                            waiting = line.1.wait(waiting).unwrap();
-                        }
-                    };
-                    let (picture, missing) = picture::small(&key.0, side);
-                    if film {
-                        line.0.lock().unwrap().films -= 1;
-                        line.1.notify_all();
-                    }
-                    if missing {
-                        let _ = keep.send((key.0.clone(), side));
-                    }
-                    self.send(Event::Thumb { key, picture: Some(picture) });
-                }
-            });
-        }
-        // Las hechas aquí se guardan después, sin prisa, donde las guarda Windows: la próxima vez salen al momento.
         thread::spawn(move || {
-            crate::shell::start();
-            unsafe { Threading::SetThreadPriority(Threading::GetCurrentThread(), Threading::THREAD_MODE_BACKGROUND_BEGIN) };
-            for (path, side) in kept {
-                thread::sleep(Duration::from_millis(20));
-                let _ = picture::thumbnail(&path, side, false);
-            }
-        });
-        thread::spawn(move || {
+            let line = Arc::new((Mutex::new(Thumbs::default()), Condvar::new()));
+            let mut started = false;
             let mut disks: HashMap<String, bool> = HashMap::new();
             for job in jobs {
                 if job.0.0.is_empty() {
                     let forgotten = std::mem::take(&mut line.0.lock().unwrap().waiting);
                     forgotten.into_iter().for_each(|(key, _)| self.send(Event::Thumb { key, picture: None }));
                     continue;
+                }
+                if !started {
+                    started = true;
+                    let (keep, kept) = mpsc::channel::<(String, i32)>();
+                    let cores = thread::available_parallelism().map_or(4, |n| n.get());
+                    for hand in 0..(cores / 2).clamp(3, 6) {
+                        let (line, keep) = (line.clone(), keep.clone());
+                        thread::spawn(move || {
+                            crate::shell::start();
+                            loop {
+                                let ((key, side), film) = {
+                                    let mut waiting = line.0.lock().unwrap();
+                                    loop {
+                                        if let Some(job) = waiting.next(hand) {
+                                            break job;
+                                        }
+                                        waiting = line.1.wait(waiting).unwrap();
+                                    }
+                                };
+                                let (picture, missing) = picture::small(&key.0, side);
+                                if film {
+                                    line.0.lock().unwrap().films -= 1;
+                                    line.1.notify_all();
+                                }
+                                if missing {
+                                    let _ = keep.send((key.0.clone(), side));
+                                }
+                                self.send(Event::Thumb { key, picture: Some(picture) });
+                            }
+                        });
+                    }
+                    // Las hechas aquí se guardan después, sin prisa, donde las guarda Windows: la próxima vez salen al momento.
+                    thread::spawn(move || {
+                        crate::shell::start();
+                        unsafe { Threading::SetThreadPriority(Threading::GetCurrentThread(), Threading::THREAD_MODE_BACKGROUND_BEGIN) };
+                        for (path, side) in kept {
+                            thread::sleep(Duration::from_millis(20));
+                            let _ = picture::thumbnail(&path, side, false);
+                        }
+                    });
                 }
                 let root: String = job.0.0.chars().take(3).collect();
                 let solid = root.ends_with(":\\") && *disks.entry(root.clone()).or_insert_with(|| crate::copy::disk_of(std::path::Path::new(&root)).solid);
@@ -509,7 +525,7 @@ impl App {
                         continue;
                     }
                     let place = Place::Search { folder, query: text };
-                    self.send(Event::Listed { turn, listing: Listing { place, step, choose: None, rows: Err(io::ErrorKind::Unsupported.into()), total: 0 } });
+                    self.send(Event::Listed { turn, listing: Listing { place, step, choose: None, rows: Err(io::ErrorKind::Unsupported.into()), total: 0, sorted: None } });
                     continue;
                 };
                 let (rows, total) = {
@@ -518,7 +534,7 @@ impl App {
                 };
                 let mut pending = rows.as_ref().cloned().unwrap_or_default();
                 let place = Place::Search { folder, query: text };
-                self.send(Event::Listed { turn, listing: Listing { place, step, choose: None, rows, total } });
+                self.send(Event::Listed { turn, listing: Listing { place, step, choose: None, rows, total, sorted: None } });
                 // La MFT resumida no trae tamaños ni fechas: se leen solo para lo encontrado.
                 for some in pending.chunks_mut(25) {
                     waiting = jobs.try_recv().ok();
@@ -555,7 +571,7 @@ impl App {
     ) -> Option<Query> {
         let place = Place::Search { folder: folder.clone(), query: text };
         let send = |step, rows: io::Result<Vec<Row>>, total| {
-            self.send(Event::Listed { turn, listing: Listing { place: place.clone(), step, choose: None, rows, total } });
+            self.send(Event::Listed { turn, listing: Listing { place: place.clone(), step, choose: None, rows, total, sorted: None } });
         };
         self.send(Event::Note { turn, text: t!("Buscando…", "Searching…").into() });
         let cancel = Arc::new(AtomicBool::new(false));
@@ -602,7 +618,7 @@ impl App {
     ) -> Option<Query> {
         let place = Place::Search { folder: folder.clone(), query: text };
         let send = |step, rows: io::Result<Vec<Row>>, total| {
-            self.send(Event::Listed { turn, listing: Listing { place: place.clone(), step, choose: None, rows, total } });
+            self.send(Event::Listed { turn, listing: Listing { place: place.clone(), step, choose: None, rows, total, sorted: None } });
         };
         if folder.is_empty() {
             send(step, Ok(Vec::new()), 0);
@@ -648,14 +664,14 @@ impl App {
                 return self.by_walk(turn, step, folder, text, filter, stop, jobs);
             }
             let place = Place::Search { folder, query: text };
-            self.send(Event::Listed { turn, listing: Listing { place, step, choose: None, rows: Err(io::ErrorKind::Unsupported.into()), total: 0 } });
+            self.send(Event::Listed { turn, listing: Listing { place, step, choose: None, rows: Err(io::ErrorKind::Unsupported.into()), total: 0, sorted: None } });
             return None;
         };
         let place = Place::Search { folder, query: text };
         if filter.needs_disk() {
             self.send(Event::Note { turn, text: t!("Buscando…", "Searching…").into() });
         }
-        let send = |step, rows: io::Result<Vec<Row>>, total| self.send(Event::Listed { turn, listing: Listing { place: place.clone(), step, choose: None, rows, total } });
+        let send = |step, rows: io::Result<Vec<Row>>, total| self.send(Event::Listed { turn, listing: Listing { place: place.clone(), step, choose: None, rows, total, sorted: None } });
         let mut total = 0;
         if !filter.needs_disk() {
             total = groups.iter().map(|g| g.names.len()).sum();

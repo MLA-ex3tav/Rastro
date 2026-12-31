@@ -981,6 +981,10 @@ tr: Später
 en: Left unfinished last time
 tr: Beim letzten Mal nicht abgeschlossen
 
+# es: Cargando…
+en: Loading…
+tr:
+
 # es: Disco local
 en: Local disk
 tr: Lokaler Datenträger
@@ -1669,7 +1673,7 @@ tr: Dateien als Miniaturansichten anzeigen
 en: Size
 tr: Größe
 
-# es: Saltar
+# es: Omitir | Saltar
 en: Skip
 tr: Überspringen
 

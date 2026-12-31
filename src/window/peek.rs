@@ -17,8 +17,8 @@ impl Ui {
         self.auto.take();
         self.panel.set(!open);
         *self.dismissed.borrow_mut() = open.then(|| self.now());
-        self.layout();
         self.view_chosen();
+        self.layout();
         self.drop_view();
     }
 
@@ -67,8 +67,8 @@ impl Ui {
             unsafe { SetTimer(self.window, TIMER_PEEK, 100, None) };
         } else if self.may_peek() && !self.editing() {
             *self.auto.borrow_mut() = Some(self.now());
-            self.layout();
             self.view_chosen();
+            self.layout();
         }
     }
 }

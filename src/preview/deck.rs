@@ -259,8 +259,19 @@ impl View {
     }
 
     pub fn deck_look(&self) {
-        for (font, height) in [(&self.deck.glyphs, 16), (&self.deck.large, 26), (&self.deck.small, 11)] {
-            let new = style::font(self.window, self.px(height), &["Segoe Fluent Icons", "Segoe MDL2 Assets"]);
+        let glyphs = style::font(self.window, self.px(16), &["Segoe Fluent Icons", "Segoe MDL2 Assets"]);
+        let face = unsafe {
+            let mut got = [0u16; 64];
+            let dc = GetDC(self.window);
+            let old = SelectObject(dc, glyphs);
+            GetTextFaceW(dc, 64, got.as_mut_ptr());
+            SelectObject(dc, old);
+            ReleaseDC(self.window, dc);
+            style::text_of(&got)
+        };
+        unsafe { DeleteObject(self.deck.glyphs.replace(glyphs)) };
+        for (font, height) in [(&self.deck.large, 26), (&self.deck.small, 11)] {
+            let new = style::font(self.window, self.px(height), &[face.as_str()]);
             unsafe { DeleteObject(font.replace(new)) };
         }
     }

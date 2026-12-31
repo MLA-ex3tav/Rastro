@@ -4,14 +4,15 @@
 
 use std::{
     cell::{Cell, OnceCell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs::File,
     io::Read,
     os::windows::fs::MetadataExt,
+    path::Path,
     ptr::{null, null_mut},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     },
     thread,
@@ -77,9 +78,9 @@ const DRAG: usize = 7;
 const HANDLER_LIMIT: u64 = 100 * 1024 * 1024;
 
 enum Command {
-    /// El archivo, y el que quizá se pida después.
-    Show(Box<Row>, Option<Box<Row>>),
-    Clear(&'static str),
+    /// El archivo, el turno que lo pidió y el que quizá se pida después.
+    Show(u64, Box<Row>, Option<Box<Row>>),
+    Clear(u64, &'static str),
     Look(Theme, u32),
     Loaded(u64, Loaded),
     /// Una página de un PDF, a un ancho.
@@ -169,6 +170,8 @@ pub struct Preview {
     /// Lo que espera su hilo hasta que arranca.
     waiting: Cell<Option<Receiver<Command>>>,
     send: Sender<Command>,
+    /// Último turno pedido: permite cancelar cargas o recorridos de carpeta en curso al cambiar de archivo.
+    latest: Arc<AtomicU64>,
     /// Un visor tiene abierto el archivo: hay que soltarlo antes de borrarlo o moverlo.
     pub holds: Arc<AtomicBool>,
     /// Hay un vídeo o una canción puestos, aunque estén en pausa.
@@ -178,7 +181,7 @@ pub struct Preview {
 impl Preview {
     pub fn new() -> Preview {
         let (send, commands) = channel();
-        Preview { window: Cell::new(null_mut()), waiting: Cell::new(Some(commands)), send, holds: Arc::default(), plays: Arc::default() }
+        Preview { window: Cell::new(null_mut()), waiting: Cell::new(Some(commands)), send, latest: Arc::default(), holds: Arc::default(), plays: Arc::default() }
     }
 
     /// Nula hasta que arranca.
@@ -190,8 +193,8 @@ impl Preview {
     pub fn start(&self, parent: HWND, theme: Theme, dpi: u32) -> bool {
         let Some(commands) = self.waiting.take() else { return false };
         let (ready, window) = channel();
-        let (parent, again, held, plays) = (parent as isize, self.send.clone(), self.holds.clone(), self.plays.clone());
-        thread::spawn(move || run(parent, theme, dpi, again, commands, [held, plays], ready));
+        let (parent, again, latest, held, plays) = (parent as isize, self.send.clone(), self.latest.clone(), self.holds.clone(), self.plays.clone());
+        thread::spawn(move || run(parent, theme, dpi, again, commands, latest, [held, plays], ready));
         // Crear una ventana hija avisa a la madre: hay que atenderla mientras se espera.
         let window = loop {
             match window.recv_timeout(Duration::from_millis(1)) {
@@ -225,7 +228,8 @@ impl Preview {
     pub fn show(&self, row: Row, next: Option<Row>) {
         // Desde ya: el vídeo se va, aunque siga hasta que llegue lo nuevo.
         self.plays.store(false, Ordering::SeqCst);
-        self.tell(Command::Show(Box::new(row), next.map(Box::new)));
+        let turn = self.latest.fetch_add(1, Ordering::Relaxed) + 1;
+        self.tell(Command::Show(turn, Box::new(row), next.map(Box::new)));
     }
 
     /// La canción siguiente: empieza sola. `then` es la de después, para tenerla ya medida.
@@ -238,11 +242,15 @@ impl Preview {
 
     pub fn clear(&self, note: &'static str) {
         self.plays.store(false, Ordering::SeqCst);
-        self.tell(Command::Clear(note));
+        let turn = self.latest.fetch_add(1, Ordering::Relaxed) + 1;
+        self.tell(Command::Clear(turn, note));
     }
 
     pub fn look(&self, theme: Theme, dpi: u32) {
-        self.tell(Command::Look(theme, dpi));
+        // Antes de arrancar no hace falta encolarlo: `start()` ya pasa el tema y los ppp actuales.
+        if !self.window.get().is_null() {
+            self.tell(Command::Look(theme, dpi));
+        }
     }
 }
 
@@ -256,6 +264,10 @@ struct View {
     holds: Arc<AtomicBool>,
     plays: Arc<AtomicBool>,
     content: RefCell<Content>,
+    /// Marca del archivo en `content`, para reutilizar fotos recientes al ir y volver sin releer del disco.
+    mark: RefCell<Option<Mark>>,
+    pending_mark: RefCell<Option<Mark>>,
+    cache: RefCell<VecDeque<(Mark, String, Photo)>>,
     name: RefCell<String>,
     path: RefCell<String>,
     info: RefCell<String>,
@@ -278,10 +290,8 @@ struct View {
 
 thread_local!(static VIEW: OnceCell<&'static View> = const { OnceCell::new() });
 
-fn run(parent: isize, theme: Theme, dpi: u32, send: Sender<Command>, commands: Receiver<Command>, [holds, plays]: [Arc<AtomicBool>; 2], ready: Sender<isize>) {
-    shell::start();
+fn run(parent: isize, theme: Theme, dpi: u32, send: Sender<Command>, commands: Receiver<Command>, latest: Arc<AtomicU64>, [holds, plays]: [Arc<AtomicBool>; 2], ready: Sender<isize>) {
     unsafe {
-        BufferedPaintInit();
         let instance = GetModuleHandleW(null());
         let class = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -296,7 +306,7 @@ fn run(parent: isize, theme: Theme, dpi: u32, send: Sender<Command>, commands: R
         let child = |class, parent, style: u32| CreateWindowExW(0, class, w!(""), WS_CHILD | style, 0, 0, 0, 0, parent, null_mut(), instance, null());
         let window = child(class.lpszClassName, parent as HWND, WS_CLIPCHILDREN | WS_CLIPSIBLINGS);
         let host = child(w!("STATIC"), window, WS_CLIPCHILDREN);
-        let loader = loader(window as isize, send.clone());
+        let loader = loader(window as isize, send.clone(), latest);
         let view: &'static View = Box::leak(Box::new(View {
             window,
             parent: parent as HWND,
@@ -307,6 +317,9 @@ fn run(parent: isize, theme: Theme, dpi: u32, send: Sender<Command>, commands: R
             holds,
             plays,
             content: RefCell::new(Content::Empty),
+            mark: RefCell::default(),
+            pending_mark: RefCell::default(),
+            cache: RefCell::default(),
             name: RefCell::default(),
             path: RefCell::default(),
             info: RefCell::default(),
@@ -323,8 +336,11 @@ fn run(parent: isize, theme: Theme, dpi: u32, send: Sender<Command>, commands: R
             font: Cell::new(null_mut()),
         }));
         VIEW.with(|v| v.set(view).ok().unwrap());
-        view.look(theme, dpi);
+        // Soltamos la ventana principal ya: OLE, fuentes y tema terminan antes del primer mensaje.
         let _ = ready.send(window as isize);
+        shell::start();
+        BufferedPaintInit();
+        view.look(theme, dpi);
         let mut message: MSG = std::mem::zeroed();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
             let key = if message.message == WM_KEYDOWN { message.wParam as u16 } else { 0 };
@@ -344,12 +360,17 @@ type Job = (u64, Option<Row>, u32, Option<Row>);
 /// Lo que identifica a una foto ya leída: si el archivo cambia, no vale.
 type Mark = (String, Option<u64>, Option<u64>, u32);
 
-/// Lee los archivos aparte. Si se pasa rápido de uno a otro, salta al último.
-fn loader(window: isize, send: Sender<Command>) -> Sender<Job> {
+/// Lee los archivos aparte. Si se pasa rápido de uno a otro, salta al último y cancela lo viejo.
+fn loader(window: isize, send: Sender<Command>, latest: Arc<AtomicU64>) -> Sender<Job> {
     let (ask, jobs) = channel::<Job>();
     thread::spawn(move || {
         shell::start();
         let mark = |row: &Row, back: u32| -> Mark { (row.path(), row.modified, row.size, back) };
+        let mut solid_disk: HashMap<String, bool> = HashMap::new();
+        let is_solid = |path: &str, cache: &mut HashMap<String, bool>| {
+            let root: String = path.chars().take(3).collect();
+            root.ends_with(":\\") && *cache.entry(root.clone()).or_insert_with(|| crate::copy::disk_of(Path::new(&root)).solid)
+        };
         // La foto siguiente, ya leída: al pasar de una a otra no se espera.
         let mut ready: Option<(Mark, String, Photo)> = None;
         let mut waiting = None;
@@ -359,11 +380,18 @@ fn loader(window: isize, send: Sender<Command>) -> Sender<Job> {
                 ready = None;
                 continue;
             };
+            if latest.load(Ordering::Relaxed) != turn {
+                continue;
+            }
+            let solid = is_solid(&row.path(), &mut solid_disk);
             let known = ready.take().filter(|r| r.0 == mark(&row, back) && row.modified.is_some());
             let loaded = match known {
                 Some((_, info, photo)) => Loaded { info, found: Found::Ready(photo) },
-                None => prepare(&row, back),
+                None => prepare(&row, back, solid, || latest.load(Ordering::Relaxed) != turn),
             };
+            if latest.load(Ordering::Relaxed) != turn {
+                continue;
+            }
             let tell = |command| {
                 if send.send(command).is_ok() {
                     unsafe { PostMessageW(window as HWND, WM_COMMANDS, 0, 0) };
@@ -377,10 +405,10 @@ fn loader(window: isize, send: Sender<Command>) -> Sender<Job> {
                 later = (0..raw.len()).filter(|i| !first.iter().any(|f| f.0 == *i)).collect();
             }
             tell(Command::Loaded(turn, Loaded { info, found }));
-            // Solo se adelanta si no hay nada pedido.
+            // Solo se adelanta si no hay nada pedido; en HDD se evita precargar fotos enormes que bloqueen otro cambio.
             waiting = jobs.try_recv().ok();
             for some in later.chunks(8) {
-                if waiting.is_some() {
+                if waiting.is_some() || latest.load(Ordering::Relaxed) != turn {
                     break;
                 }
                 for (index, levels) in Raw::open_all(&raw, some) {
@@ -388,9 +416,11 @@ fn loader(window: isize, send: Sender<Command>) -> Sender<Job> {
                 }
                 waiting = jobs.try_recv().ok();
             }
+            let max_prefetch = if solid { 64 << 20 } else { 8 << 20 };
             if waiting.is_none()
-                && let Some(next) = next.filter(|n| picture::is_photo(&n.extension()) && n.size.is_some_and(|s| s < 64 << 20))
-                && let Loaded { info, found: Found::Ready(photo) } = prepare(&next, back)
+                && latest.load(Ordering::Relaxed) == turn
+                && let Some(next) = next.filter(|n| picture::is_photo(&n.extension()) && n.size.is_some_and(|s| s < max_prefetch))
+                && let Loaded { info, found: Found::Ready(photo) } = prepare(&next, back, solid, || latest.load(Ordering::Relaxed) != turn)
             {
                 ready = Some((mark(&next, back), info, photo));
             }
@@ -399,13 +429,19 @@ fn loader(window: isize, send: Sender<Command>) -> Sender<Job> {
     ask
 }
 
-fn prepare(row: &Row, back: u32) -> Loaded {
+fn prepare(row: &Row, back: u32, solid: bool, stop: impl Fn() -> bool + std::panic::RefUnwindSafe) -> Loaded {
     // Un documento que rompa un lector solo se queda sin vista previa.
-    let mut loaded = std::panic::catch_unwind(|| load(row))
+    let mut loaded = std::panic::catch_unwind(|| load(row, solid, &stop))
         .unwrap_or_else(|_| Loaded { info: String::new(), found: Found::Badge(None, t!("Este archivo parece dañado", "This file seems to be damaged").into()) });
+    if stop() {
+        return loaded;
+    }
     loaded.found = match loaded.found {
         Found::Photo(mut p) => {
             p.flatten(p.legible(back));
+            if stop() {
+                return Loaded { info: String::new(), found: Found::Badge(None, String::new()) };
+            }
             Photo::new(p).map_or(Found::Badge(None, t!("No hay memoria para verla", "Not enough memory to show it").into()), Found::Ready)
         }
         Found::Badge(Some(mut p), note) => {
@@ -450,7 +486,7 @@ pub fn viewable(extension: &str) -> bool {
         )
 }
 
-fn load(row: &Row) -> Loaded {
+fn load(row: &Row, solid: bool, stop: &dyn Fn() -> bool) -> Loaded {
     let (path, extension) = (row.path(), row.extension());
     let kind = row.modified.map(style::date).unwrap_or_default();
     let size = row.size.map(style::short_size).unwrap_or_default();
@@ -462,7 +498,7 @@ fn load(row: &Row) -> Loaded {
             if row.folder.is_empty() {
                 return badge("");
             }
-            return match listing::Listing::folder(&path) {
+            return match listing::Listing::folder(&path, solid, stop) {
                 Ok(list) => {
                     info = format!("{}   {info}", list.summary);
                     Found::Listing(list)
@@ -588,8 +624,20 @@ fn load(row: &Row) -> Loaded {
 
 /// El principio de un archivo de texto, o `None` si es otra cosa.
 fn read_text(path: &str, limit: usize, note: bool) -> Option<String> {
-    let mut bytes = Vec::new();
-    File::open(path).ok()?.take(limit as u64 + 1).read_to_end(&mut bytes).ok()?;
+    let mut file = File::open(path).ok()?;
+    // Sondeo corto (4 KB): en un HDD evita leer 256 KB de un binario antes de descartarlo.
+    let probe_len = limit.min(4096);
+    let mut bytes = Vec::with_capacity(probe_len + 1);
+    (&mut file).take(probe_len as u64).read_to_end(&mut bytes).ok()?;
+    if !bytes.starts_with(&[0xFF, 0xFE]) {
+        let check = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+        if check.iter().any(|b| *b < 32 && !matches!(b, b'\t' | b'\n' | b'\r' | 0x0C | 0x1B)) {
+            return None;
+        }
+    }
+    if bytes.len() == probe_len && limit > probe_len {
+        file.take((limit - probe_len) as u64 + 1).read_to_end(&mut bytes).ok()?;
+    }
     let cut = bytes.len() > limit;
     let mut out = as_text(&bytes, cut)?;
     if cut && note {
@@ -732,8 +780,19 @@ impl View {
         self.tabs.set(matches!(&content, Content::Pages(pages) if pages.grids.len() > 1));
         self.grab.set(None);
         let old = self.content.replace(content);
-        if let Content::Handler(handler) = old {
-            let _ = unsafe { handler.Unload() };
+        match old {
+            Content::Handler(handler) => {
+                let _ = unsafe { handler.Unload() };
+            }
+            Content::Photo(photo) => {
+                if let Some(mark) = self.mark.borrow().clone() {
+                    let mut cache = self.cache.borrow_mut();
+                    cache.retain(|(m, _, _)| *m != mark);
+                    cache.push_front((mark, self.info.borrow().clone(), photo));
+                    cache.truncate(6);
+                }
+            }
+            _ => {}
         }
         self.holds.store(false, Ordering::SeqCst);
         self.plays.store(self.deck_goes(), Ordering::SeqCst);
@@ -746,6 +805,7 @@ impl View {
         unsafe {
             ShowWindow(self.host, if matches!(*content, Content::Handler(_)) { SW_SHOWNA } else { SW_HIDE });
             InvalidateRect(self.window, null(), 0);
+            UpdateWindow(self.window);
         }
     }
 
@@ -754,28 +814,63 @@ impl View {
             Command::Look(theme, dpi) => self.look(theme, dpi),
             Command::Go => self.deck_will_go(),
             Command::Measured(turn) if turn == self.turn.get() => self.deck_measured(),
-            Command::Clear(note) => {
+            Command::Clear(turn, note) => {
                 self.deck_forget();
-                self.turn.set(self.turn.get() + 1);
+                self.turn.set(turn);
                 self.name.borrow_mut().clear();
                 self.info.borrow_mut().clear();
-                let _ = self.loader.send((self.turn.get(), None, 0, None));
+                let _ = self.loader.send((turn, None, 0, None));
                 self.set(if note.is_empty() { Content::Empty } else { Content::Badge(None, note.into()) });
+                self.mark.take();
             }
-            Command::Show(row, next) => {
-                self.turn.set(self.turn.get() + 1);
+            Command::Show(turn, row, next) => {
+                self.turn.set(turn);
                 self.deck_forget();
                 self.deck_songs(&row, next.as_deref());
                 *self.name.borrow_mut() = row.shown().to_owned();
                 *self.path.borrow_mut() = row.path();
-                self.info.borrow_mut().clear();
+                let mark = (row.path(), row.modified, row.size, self.theme.get().content);
+                // Si ya estaba en la caché reciente de fotos, se muestra al instante sin tocar el disco.
+                let cached = row.modified.and_then(|_| {
+                    let mut cache = self.cache.borrow_mut();
+                    let pos = cache.iter().position(|(m, _, _)| *m == mark)?;
+                    cache.remove(pos)
+                });
+                if let Some((mark, info, photo)) = cached {
+                    self.set(Content::Photo(photo));
+                    *self.mark.borrow_mut() = Some(mark);
+                    *self.info.borrow_mut() = info;
+                    unsafe {
+                        InvalidateRect(self.window, null(), 0);
+                        UpdateWindow(self.window);
+                    }
+                    return;
+                }
+                let placeholder = matches!(&*self.content.borrow(), Content::Empty | Content::Badge(None, _));
+                if placeholder {
+                    *self.content.borrow_mut() = Content::Empty;
+                    self.mark.take();
+                    *self.info.borrow_mut() = t!("Cargando…", "Loading…").into();
+                } else {
+                    self.info.borrow_mut().clear();
+                }
+                let next_mark = mark;
+                *self.pending_mark.borrow_mut() = row.modified.map(|_| next_mark.clone());
                 // La foto anterior se queda hasta que llega la nueva: sin parpadeo al pasar de una a otra.
-                let _ = self.loader.send((self.turn.get(), Some(*row), self.theme.get().content, next.map(|n| *n)));
-                // Solo cambia el nombre: repintar la foto que se va retrasaría la que llega.
-                self.repaint_from(if self.tabs.get() { self.strip().bottom } else { self.area().bottom });
+                let _ = self.loader.send((turn, Some(*row), next_mark.3, next.map(|n| *n)));
+                if placeholder {
+                    unsafe {
+                        InvalidateRect(self.window, null(), 0);
+                        UpdateWindow(self.window);
+                    }
+                } else {
+                    // Solo cambia el nombre: repintar la foto que se va retrasaría la que llega.
+                    self.repaint_from(if self.tabs.get() { self.strip().bottom } else { self.area().bottom });
+                }
             }
             Command::Loaded(turn, loaded) if turn == self.turn.get() => {
-                *self.info.borrow_mut() = loaded.info;
+                let next_info = loaded.info;
+                let next_mark = self.pending_mark.take();
                 match loaded.found {
                     Found::Photo(p) => self.set(Photo::new(p).map_or(Content::Empty, Content::Photo)),
                     Found::Ready(photo) => self.set(Content::Photo(photo)),
@@ -815,6 +910,12 @@ impl View {
                         self.set(Content::Media(p.and_then(|p| Bitmap::new(&p)), None));
                         self.deck_opened();
                     }
+                }
+                *self.mark.borrow_mut() = next_mark;
+                *self.info.borrow_mut() = next_info;
+                unsafe {
+                    InvalidateRect(self.window, null(), 0);
+                    UpdateWindow(self.window);
                 }
             }
             Command::Sheet(turn, page, width, picture) if turn == self.turn.get() => {

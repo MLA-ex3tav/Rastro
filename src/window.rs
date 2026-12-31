@@ -67,12 +67,12 @@ const WM_STEM: u32 = WM_APP + 2;
 const WM_OPEN: u32 = WM_APP + 4;
 /// Un paso más de lo que se adelanta mientras se espera.
 const WM_READY: u32 = WM_APP + 5;
+const WM_COUNT: u32 = WM_APP + 6;
 /// Preguntar a Windows el icono y el nombre de cada tipo es lo que más tarda al pintar la primera lista.
 const COMMON: [&str; 40] = [
     "/", "", "txt", "pdf", "docx", "xlsx", "pptx", "csv", "jpg", "jpeg", "png", "gif", "webp", "svg", "mp4", "mkv", "mp3", "wav", "zip", "rar",
     "7z", "iso", "exe", "msi", "lnk", "url", "html", "css", "js", "ts", "json", "xml", "md", "py", "rs", "toml", "dll", "ini", "log", "bat",
 ];
-const TIMER_COUNT: usize = 1;
 const TIMER_RETRY: usize = 2;
 const TIMER_SLOW: usize = 3;
 const TIMER_DELETE: usize = 4;
@@ -547,6 +547,7 @@ struct Ui {
 
     preview: Preview,
     settling: Cell<u8>,
+    count_pending: Cell<bool>,
     /// Panel lateral y vista grande: qué está abierto.
     panel: Cell<bool>,
     /// Ancho elegido para el panel, sin escalar. `None`: el de siempre.
@@ -790,6 +791,7 @@ unsafe fn create(home: Receiver<Known>, title: PCWSTR) -> &'static Ui {
             thumb_reader: OnceCell::new(),
             preview: Preview::new(),
             settling: Cell::new(0),
+            count_pending: Cell::new(false),
             panel: Cell::new(settings::panel()),
             panel_width: Cell::new(settings::panel_width()),
             dragging: Cell::new(None),
@@ -2184,7 +2186,7 @@ impl Ui {
     }
 
     fn listed(&self, turn: u64, listing: Listing) {
-        let Listing { place, step, choose, rows, total } = listing;
+        let Listing { place, step, choose, rows, total, sorted } = listing;
         // Las filas cambian de número.
         self.sweep_end();
         if self.editing() {
@@ -2213,7 +2215,9 @@ impl Ui {
         let same = self.history.borrow().now == place && self.columns.get().is_some();
         let kept = if same { self.selection() } else { (HashSet::new(), None, 0) };
         let (key, down) = self.sorts.get()[kind];
-        folder::sort(&mut rows, key, down);
+        if sorted != Some((key, down)) {
+            folder::sort(&mut rows, key, down);
+        }
 
         self.heading.take();
         self.history.borrow_mut().commit(step, place.clone());
@@ -3291,8 +3295,8 @@ impl Ui {
             self.pick(row);
         }
         self.large.set(on);
-        self.layout();
         self.view_chosen();
+        self.layout();
         self.drop_view();
     }
 
@@ -4178,8 +4182,10 @@ impl Ui {
                 }
                 LVN_COLUMNCLICK => self.sort_by((*(header as *const NMLISTVIEW)).iSubItem as usize),
                 LVN_ITEMCHANGED | LVN_ODSTATECHANGED => {
-                    // Elegir mil filas avisa mil veces: se cuenta una sola.
-                    SetTimer(self.window, TIMER_COUNT, 30, None);
+                    // Elegir mil filas avisa mil veces: se agrupan en un solo mensaje al instante, sin esperar a un temporizador.
+                    if !self.count_pending.replace(true) {
+                        PostMessageW(self.window, WM_COUNT, 0, 0);
+                    }
                 }
                 LVN_BEGINLABELEDITW => {
                     let item = &(*(header as *const NMLVDISPINFOW)).item;
@@ -4570,6 +4576,10 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             }
             WM_TASK => ui.run_tasks(),
             WM_STEM => ui.select_stem(),
+            WM_COUNT => {
+                ui.count_pending.set(false);
+                ui.each(|| ui.count());
+            }
             WM_VIEW if matches!(wparam, ask::NEXT_SONG | ask::LAST_SONG) => ui.other_song(wparam == ask::NEXT_SONG),
             WM_VIEW => {
                 SetFocus(ui.list);
@@ -4582,7 +4592,6 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             WM_TIMER => {
                 KillTimer(window, wparam);
                 match wparam {
-                    TIMER_COUNT => ui.each(|| ui.count()),
                     TIMER_SLOW => ui.each(|| ui.still_opening()),
                     TIMER_DELETE => ui.delete_now(),
                     peek::TIMER_PEEK => ui.peek_now(),

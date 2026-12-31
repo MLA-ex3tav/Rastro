@@ -123,6 +123,13 @@ pub fn allow_dark_menus() {
 /// La primera fuente de la lista que esté instalada.
 pub fn font(window: HWND, height: i32, faces: &[&str]) -> HFONT {
     unsafe {
+        if let [only] = faces {
+            return CreateFontW(
+                -height, 0, 0, 0, FW_NORMAL as i32, 0, 0, 0,
+                DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32,
+                0, wide(only).as_ptr(),
+            );
+        }
         let mut font = null_mut();
         for face in faces {
             DeleteObject(font);

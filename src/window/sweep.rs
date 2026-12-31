@@ -243,7 +243,9 @@ impl Ui {
             }
             InvalidateRect(list, null(), 0);
             // La vista previa ha esperado hasta saber qué se elegía.
-            SetTimer(self.window, TIMER_COUNT, 30, None);
+            if !self.count_pending.replace(true) {
+                PostMessageW(self.window, WM_COUNT, 0, 0);
+            }
         }
     }
 

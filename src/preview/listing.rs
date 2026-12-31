@@ -81,11 +81,12 @@ impl Listing {
     }
 
     /// Lo de dentro de una carpeta. Se abre por niveles mientras haya tiempo y sitio: lo suyo sale siempre, por muy llenas que estén las de dentro.
-    pub(super) fn folder(path: &str) -> std::io::Result<Self> {
-        Self::folder_within(path, folder::shows_hidden(), PATIENCE)
+    pub(super) fn folder(path: &str, solid: bool, stop: &dyn Fn() -> bool) -> std::io::Result<Self> {
+        let patience = if solid { PATIENCE } else { Duration::from_millis(80) };
+        Self::folder_within(path, folder::shows_hidden(), patience, stop)
     }
 
-    fn folder_within(path: &str, hidden: bool, patience: Duration) -> std::io::Result<Self> {
+    fn folder_within(path: &str, hidden: bool, patience: Duration, stop: &dyn Fn() -> bool) -> std::io::Result<Self> {
         let start = Instant::now();
         let mut top = folder::read(path, hidden)?;
         folder::sort(&mut top, Key::Name, false);
@@ -95,7 +96,7 @@ impl Listing {
         let mut waiting: VecDeque<String> = top.iter().filter(|r| r.dir).map(Row::path).collect();
         let mut inside = HashMap::from([(path.to_owned(), top)]);
         while let Some(next) = waiting.pop_front() {
-            if left == 0 || start.elapsed() > patience {
+            if left == 0 || start.elapsed() > patience || stop() {
                 break;
             }
             // Ni enlaces, que pueden dar vueltas, ni lo que habría que bajar de la nube.
@@ -256,15 +257,15 @@ mod tests {
         }
         let path = base.to_string_lossy().into_owned();
         let names = |list: &Listing| list.rows.iter().map(|r| format!("{}{}", r.name, if r.folder { r.size.as_str() } else { "" })).collect::<Vec<_>>();
-        let whole = Listing::folder_within(&path, false, Duration::from_secs(60)).unwrap();
-        let hasty = Listing::folder_within(&path, false, Duration::ZERO).unwrap();
-        let empty = Listing::folder_within(&base.join("vacía").to_string_lossy(), false, Duration::ZERO).unwrap();
+        let whole = Listing::folder_within(&path, false, Duration::from_secs(60), &|| false).unwrap();
+        let hasty = Listing::folder_within(&path, false, Duration::ZERO, &|| false).unwrap();
+        let empty = Listing::folder_within(&base.join("vacía").to_string_lossy(), false, Duration::ZERO, &|| false).unwrap();
         std::fs::remove_dir_all(&base).unwrap();
         assert_eq!(names(&whole), ["z.txt", "vacía/", "viaje2/", "a.txt", "viaje10/", "viaje10/fotos/", "b.jpg"]);
         assert_eq!(names(&hasty), ["z.txt", "vacía/…", "viaje2/…", "viaje10/…"]);
         assert_eq!(whole.summary, summary(4, false));
         assert!(empty.rows.is_empty());
-        assert!(Listing::folder_within(&path, false, Duration::ZERO).is_err());
+        assert!(Listing::folder_within(&path, false, Duration::ZERO, &|| false).is_err());
     }
 
     #[test]
