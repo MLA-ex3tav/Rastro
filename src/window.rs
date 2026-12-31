@@ -725,13 +725,15 @@ unsafe fn create(home: Receiver<Known>, title: PCWSTR) -> &'static Ui {
         RegisterClassExW(&class);
         let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
         let window =
-            CreateWindowExW(0, class.lpszClassName, title, style, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, null_mut(), null_mut(), instance, null());
+            CreateWindowExW(0, class.lpszClassName, title, style, CW_USEDEFAULT, CW_USEDEFAULT, 1120, 700, null_mut(), null_mut(), instance, null());
         assert!(!window.is_null(), "no se pudo crear la ventana");
         let dpi = GetDpiForWindow(window);
         // Con su tamaño desde el principio, lo de dentro se coloca una sola vez.
-        let mut r: RECT = zeroed();
-        GetWindowRect(window, &mut r);
-        SetWindowPos(window, null_mut(), r.left, r.top, 1120 * dpi as i32 / 96, 700 * dpi as i32 / 96, SWP_NOZORDER | SWP_NOACTIVATE);
+        if dpi != 96 {
+            let mut r: RECT = zeroed();
+            GetWindowRect(window, &mut r);
+            SetWindowPos(window, null_mut(), r.left, r.top, 1120 * dpi as i32 / 96, 700 * dpi as i32 / 96, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
         let child = |class: PCWSTR, text: &str, style: u32, id: usize| {
             CreateWindowExW(0, class, wide(text).as_ptr(), WS_CHILD | WS_TABSTOP | style, 0, 0, 0, 0, window, id as HMENU, instance, null())
         };
@@ -843,11 +845,9 @@ unsafe fn create(home: Receiver<Known>, title: PCWSTR) -> &'static Ui {
 
         SetWindowSubclass(list, Some(list_procedure), 1, 0);
         SetWindowSubclass(card, Some(card_procedure), 1, 0);
-        ui.tooltips();
-        ui.apply_theme();
+        ui.apply_theme_now(false);
         ui.apply_dpi();
         ui.fill_tree(&home);
-        AddClipboardFormatListener(window);
         ui.update_buttons();
         if settings::thumbs() {
             ui.each(|| ui.as_thumbs.set(true));
@@ -1017,7 +1017,7 @@ impl Ui {
 
     /// La carpeta suele estar ya leída: un momento de espera y la ventana sale llena, en vez de vacía y repintada.
     fn wait_list(&self) {
-        let end = Instant::now() + Duration::from_millis(15);
+        let end = Instant::now() + Duration::from_millis(60);
         while self.loading.get() && let Ok(event) = self.events.recv_timeout(end.saturating_duration_since(Instant::now())) {
             self.event(event);
         }
@@ -1029,7 +1029,13 @@ impl Ui {
         if self.loading.get() && self.settling.get() < 10 {
             return false;
         }
-        if self.preview.start(self.window, self.theme.get(), self.dpi.get()) {
+        unsafe {
+            if self.tip.get().is_null() {
+                self.tooltips();
+            }
+            AddClipboardFormatListener(self.window);
+        }
+        if (self.panel_open() || self.large.get()) && self.preview.start(self.window, self.theme.get(), self.dpi.get()) {
             self.layout();
         }
         drop::accept(self.pane(0).list as isize, 0);
@@ -1352,7 +1358,11 @@ impl Ui {
             lpszText: text.as_mut_ptr(),
             ..unsafe { zeroed() }
         };
-        unsafe { SendMessageW(self.tip.get(), how, 0, &tool as *const _ as isize) };
+        let tip = self.tip.get();
+        if tip.is_null() {
+            return;
+        }
+        unsafe { SendMessageW(tip, how, 0, &tool as *const _ as isize) };
     }
 
     unsafe fn tooltips(&self) {
@@ -1367,8 +1377,17 @@ impl Ui {
     }
 
     fn apply_theme(&self) {
-        let theme = style::theme();
-        self.theme.set(theme);
+        self.apply_theme_now(true);
+    }
+
+    fn apply_theme_now(&self, reload: bool) {
+        let theme = if reload {
+            let theme = style::theme();
+            self.theme.set(theme);
+            theme
+        } else {
+            self.theme.get()
+        };
         unsafe {
             DeleteObject(self.field.replace(CreateSolidBrush(theme.field)));
             let dark = theme.dark as i32;
@@ -1387,7 +1406,9 @@ impl Ui {
             SendMessageW(self.tree, TVM_SETBKCOLOR, 0, theme.content as isize);
             SendMessageW(self.tree, TVM_SETTEXTCOLOR, 0, theme.text as isize);
             self.preview.look(theme, self.dpi.get());
-            RedrawWindow(self.window, null(), null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+            if IsWindowVisible(self.window) != 0 {
+                RedrawWindow(self.window, null(), null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+            }
         }
     }
 
@@ -1395,17 +1416,25 @@ impl Ui {
         unsafe {
             let faces = ["Segoe UI Variable Text", "Segoe UI"];
             let glyphs = ["Segoe Fluent Icons", "Segoe MDL2 Assets"];
+            let glyph = style::font(self.window, self.px(16), &glyphs);
+            let mut got = [0u16; 64];
+            let dc = GetDC(self.window);
+            let old = SelectObject(dc, glyph);
+            GetTextFaceW(dc, 64, got.as_mut_ptr());
+            SelectObject(dc, old);
+            ReleaseDC(self.window, dc);
+            let glyph_face = text_of(&got);
             let fonts: &'static Fonts = Box::leak(Box::new(Fonts {
                 text: style::font(self.window, self.px(12), &faces),
-                glyph: style::font(self.window, self.px(16), &glyphs),
-                small: style::font(self.window, self.px(9), &glyphs),
+                glyph,
+                small: style::font(self.window, self.px(9), &[glyph_face.as_str()]),
             }));
             let old_fonts = self.fonts.replace(Some(fonts));
             for control in [self.tree, self.address, self.search].iter().chain(&self.buttons) {
-                SendMessageW(*control, WM_SETFONT, fonts.text as usize, 1);
+                SendMessageW(*control, WM_SETFONT, fonts.text as usize, 0);
             }
             for (_, pane) in self.made_panes() {
-                SendMessageW(pane.list, WM_SETFONT, fonts.text as usize, 1);
+                SendMessageW(pane.list, WM_SETFONT, fonts.text as usize, 0);
             }
             // La lista toma la altura de fila de sus imágenes.
             let images = ImageList_Create(self.px(20), self.px(28), ILC_COLOR32 | ILC_MASK, 32, 64);
@@ -1434,7 +1463,9 @@ impl Ui {
             self.each(|| self.set_tile_size());
             self.thumbs.borrow_mut().clear();
             self.preview.look(self.theme.get(), self.dpi.get());
-            self.tree_icons();
+            if !self.nodes.borrow().is_empty() {
+                self.tree_icons();
+            }
             self.each(|| {
                 if let Some(kind) = self.columns.take() {
                     self.set_columns(kind);
@@ -1527,79 +1558,91 @@ impl Ui {
             // se llevaría la imagen del que acaba de ponerse encima.
             let jumps = self.strip_was.replace(strip) != strip;
             let fresh = if jumps { SWP_NOCOPYBITS } else { 0 };
-            let place = |control, x, y, w: i32, h: i32| {
-                SetWindowPos(control, null_mut(), x, y, w.max(0), h.max(0), SWP_NOZORDER | SWP_NOACTIVATE | fresh);
+            let mut batch = BeginDeferWindowPos(32);
+            let mut place = |control, x, y, w: i32, h: i32, vis: Option<bool>| {
+                let mut flags = SWP_NOZORDER | SWP_NOACTIVATE | fresh;
+                if let Some(show) = vis {
+                    flags |= if show { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
+                }
+                if !batch.is_null() {
+                    batch = DeferWindowPos(batch, control, null_mut(), x, y, w.max(0), h.max(0), flags);
+                } else {
+                    SetWindowPos(control, null_mut(), x, y, w.max(0), h.max(0), flags);
+                }
             };
             let (size, tall, top) = (self.px(36), self.px(32), strip + self.px(52));
             for (i, button) in self.buttons[..4].iter().enumerate() {
-                place(*button, self.px(8) + i as i32 * self.px(38), strip + self.px(8), size, tall);
+                place(*button, self.px(8) + i as i32 * self.px(38), strip + self.px(8), size, tall, None);
             }
             let line = self.px(18);
             let inside = |r: &RECT| r.top + (r.bottom - r.top - line) / 2;
-            place(self.address, a.address.left + self.px(10), inside(&a.address), a.address.right - a.address.left - self.px(20), line);
-            place(self.search, a.search.left + self.px(34), inside(&a.search), a.search.right - a.search.left - self.px(70), line);
-            place(self.button(FILTER), a.search.right - self.px(30), a.search.top + self.px(3), self.px(27), a.search.bottom - a.search.top - self.px(6));
+            place(self.address, a.address.left + self.px(10), inside(&a.address), a.address.right - a.address.left - self.px(20), line, None);
+            place(self.search, a.search.left + self.px(34), inside(&a.search), a.search.right - a.search.left - self.px(70), line, None);
+            place(self.button(FILTER), a.search.right - self.px(30), a.search.top + self.px(3), self.px(27), a.search.bottom - a.search.top - self.px(6), None);
             let mut x = self.px(8);
             // En la papelera no se crea ni se copia: en su sitio van «Restaurar» y «Vaciar».
             let bin = self.pane(self.front.get()).in_bin();
             self.bin_bar.set(bin);
-            for id in [NEW_FOLDER, CUT, COPY, PASTE, RENAME] {
-                ShowWindow(self.button(id), if bin { SW_HIDE } else { SW_SHOWNA });
-            }
-            for id in [RESTORE, EMPTY_BIN] {
-                ShowWindow(self.button(id), if bin { SW_SHOWNA } else { SW_HIDE });
-            }
-            place(self.button(if bin { RESTORE } else { NEW_FOLDER }), x, top, self.px(130), tall);
+            place(self.button(NEW_FOLDER), x, top, self.px(130), tall, Some(!bin));
+            place(self.button(RESTORE), x, top, self.px(130), tall, Some(bin));
             x += self.px(130) + self.px(13);
-            place(self.button(EMPTY_BIN), x, top, self.px(152), tall);
+            place(self.button(EMPTY_BIN), x, top, self.px(152), tall, Some(bin));
             for id in CUT..=DELETE {
-                place(self.button(id), x, top, size, tall);
+                place(self.button(id), x, top, size, tall, if id == DELETE { None } else { Some(!bin) });
                 x += self.px(40);
             }
             x += self.px(13);
             for id in THUMBS..=NEW_TAB {
                 // En una ventana estrecha quedan el teclado y los menús.
                 let fits = id <= PANEL || a.all.right > self.px(620);
-                place(self.button(id), x, top, size, tall);
-                ShowWindow(self.button(id), if fits { SW_SHOWNA } else { SW_HIDE });
+                place(self.button(id), x, top, size, tall, Some(fits));
                 x += if fits { self.px(40) } else { 0 };
             }
             // Los ajustes, discretos: en la esquina de la barra de abajo.
             let gear = self.px(24);
-            place(self.button(SETTINGS), a.all.right - self.px(6) - gear, a.foot + (a.all.bottom - a.foot - gear) / 2, gear, gear);
+            place(self.button(SETTINGS), a.all.right - self.px(6) - gear, a.foot + (a.all.bottom - a.foot - gear) / 2, gear, gear, None);
             let mut right = a.all.right - self.px(8);
             let (update, wanted) = (self.button(UPDATE), self.px(160));
             let updates = self.newer.borrow().is_some() && right - x > wanted;
-            place(update, right - wanted, top, wanted, tall);
-            ShowWindow(update, if updates { SW_SHOWNA } else { SW_HIDE });
+            place(update, right - wanted, top, wanted, tall, Some(updates));
             if updates {
                 right -= wanted + self.px(8);
             }
             let (ask, wanted) = (self.button(EVERYWHERE), self.px(210));
             let asks = self.app.status().phase == Phase::Limited && right - x > wanted + self.px(8);
-            place(ask, right - wanted, top, wanted, tall);
-            ShowWindow(ask, if asks { SW_SHOWNA } else { SW_HIDE });
+            place(ask, right - wanted, top, wanted, tall, Some(asks));
             let (first, height) = (a.top + 1, a.foot - a.top - 2);
-            place(self.tree, self.px(4), first + self.px(6), a.side - self.px(8), height - self.px(6));
-            ShowWindow(self.tree, if a.side > 0 { SW_SHOWNA } else { SW_HIDE });
+            place(self.tree, self.px(4), first + self.px(6), a.side - self.px(8), height - self.px(6), Some(a.side > 0));
             // Junto a las líneas queda una franja libre para poder agarrarlas.
             for (i, pane) in self.made_panes() {
                 let r = self.list_area(&a, i);
                 let shown = self.split.get() || i == self.front.get();
                 if shown {
-                    place(pane.list, r.left, r.top, r.right - r.left, r.bottom - r.top);
+                    place(pane.list, r.left, r.top, r.right - r.left, r.bottom - r.top, Some(true));
+                } else {
+                    place(pane.list, r.left, r.top, 0, 0, Some(false));
                 }
-                ShowWindow(pane.list, if shown { SW_SHOWNA } else { SW_HIDE });
+            }
+            if !batch.is_null() {
+                EndDeferWindowPos(batch);
             }
             let shown = self.large.get() || a.panel > 0;
-            let from = if self.large.get() { 0 } else { a.all.right - a.panel + self.px(6) };
-            // La vista previa vive en otro hilo: se le pide que se coloque, sin esperarla.
-            let flags = SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS | if shown { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
-            SetWindowPos(self.preview.window(), HWND_TOP, from, first, (a.all.right - from).max(0), height.max(0), flags);
+            if shown && IsWindowVisible(self.window) != 0 {
+                self.preview.start(self.window, self.theme.get(), self.dpi.get());
+            }
+            let preview_window = self.preview.window();
+            if !preview_window.is_null() {
+                let from = if self.large.get() { 0 } else { a.all.right - a.panel + self.px(6) };
+                // La vista previa vive en otro hilo: se le pide que se coloque, sin esperarla.
+                let flags = SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS | if shown { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
+                SetWindowPos(preview_window, HWND_TOP, from, first, (a.all.right - from).max(0), height.max(0), flags);
+            }
             self.place_card(a.all.right - a.panel, a.foot);
-            InvalidateRect(self.window, null(), 0);
-            if jumps {
-                RedrawWindow(self.window, null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
+            if IsWindowVisible(self.window) != 0 {
+                InvalidateRect(self.window, null(), 0);
+                if jumps {
+                    RedrawWindow(self.window, null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
+                }
             }
         }
     }

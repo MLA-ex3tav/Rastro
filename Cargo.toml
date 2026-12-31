@@ -46,6 +46,18 @@ codegen-units = 1
 lto = true
 strip = true
 
+# Dependencias pesadas fuera del camino crítico de arranque/copia: priorizan tamaño para acelerar carga PE y Defender.
+[profile.release.package.rars]
+opt-level = "z"
+[profile.release.package.sevenz-rust2]
+opt-level = "z"
+[profile.release.package.pulldown-cmark]
+opt-level = "z"
+[profile.release.package.roxmltree]
+opt-level = "z"
+[profile.release.package.unicode-normalization]
+opt-level = "z"
+
 # Perfil para pruebas de rendimiento: misma optimización que release pero compila y enlaza mucho más rápido.
 [profile.perf]
 inherits = "release"
