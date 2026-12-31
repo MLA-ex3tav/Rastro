@@ -3,6 +3,7 @@ import { Demo, Charts, Release } from "./widgets";
 import { results } from "./results";
 
 const repo = "https://github.com/MLA-ex3tav/Rastro";
+const support = repo + "/issues";
 const download = repo + "/releases/latest/download/Rastro-Instalador.exe";
 function Brand() {
   return (
@@ -174,7 +175,8 @@ export default function Page() {
               <p>
                 Rastro does not send your files, file names or searches
                 anywhere. You can disable GitHub update checks in Settings.{" "}
-                <a href="./privacidad.html">Privacy policy</a>.
+                <a href="./privacidad.html">Privacy policy</a> ·{" "}
+                <a href={support}>Support</a>.
               </p>
             </details>
           </div>
@@ -187,6 +189,9 @@ export default function Page() {
       <footer className="wrap">
         <Brand />
         <a href="./privacidad.html">Privacidad</a>
+        <a href={support}>
+          Soporte <ArrowUpRight size={16} />
+        </a>
         <a href={repo + "/releases"}>
           Todas las versiones <ArrowUpRight size={16} />
         </a>
