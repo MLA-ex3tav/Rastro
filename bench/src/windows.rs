@@ -213,6 +213,10 @@ fn measure(path: &str, slot: Slot) -> Res<f64> {
             if !title.contains(&name) && !(path == PATHS[0] && title.contains("usuarios")) {
                 continue;
             }
+            let curtain = unsafe { FindWindowW(w!("RastroBenchFondo"), null()) };
+            if !curtain.is_null() {
+                unsafe { SetWindowPos(curtain, window, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+            }
             let took = settled(window, start);
             unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
             pause(500);
