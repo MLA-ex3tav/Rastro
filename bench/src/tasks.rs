@@ -36,6 +36,9 @@ pub fn build(work: &Path, tag: &str) -> Res<()> {
     if !copy.join("Cargo.toml").exists() {
         plain(fs::create_dir_all(&copy))?;
         let pack = work.join(format!("{tag}.tar"));
+        if call(Command::new("git").args(["rev-parse", "--verify", "--quiet", &format!("{tag}^{{commit}}")]).current_dir(root())).is_err() {
+            call(Command::new("git").args(["fetch", "--quiet", "origin", "tag", tag]).env("GIT_TERMINAL_PROMPT", "0").current_dir(root()))?;
+        }
         call(Command::new("git").args(["archive", "-o"]).arg(&pack).arg(tag).current_dir(root()))?;
         // El de Windows: el de Git entiende `C:` como el nombre de otra máquina.
         let tar = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or("C:\\Windows".into())).join("System32\\tar.exe");
